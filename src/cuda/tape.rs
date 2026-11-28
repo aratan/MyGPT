@@ -23,11 +23,33 @@ struct TapeEntry {
 /// La cinta no conoce el modelo ni el backend: solo conserva tensores y su
 /// etiqueta. Vive durante un forward/backward y se libera al salir de ámbito.
 #[derive(Default)]
-pub struct ActivationTape {
-    entries: Vec<TapeEntry>,
+struct TapeMemoryUsage {
     live_bytes: usize,
     peak_bytes: usize,
     released_bytes: usize,
+}
+
+impl TapeMemoryUsage {
+    fn record(&mut self, bytes: usize) {
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
+        self.peak_bytes = self.peak_bytes.max(self.live_bytes);
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        self.released_bytes = self.released_bytes.saturating_add(bytes);
+    }
+
+    fn clear(&mut self) {
+        self.released_bytes = self.released_bytes.saturating_add(self.live_bytes);
+        self.live_bytes = 0;
+    }
+}
+
+#[derive(Default)]
+pub struct ActivationTape {
+    entries: Vec<TapeEntry>,
+    memory: TapeMemoryUsage,
 }
 
 impl ActivationTape {
@@ -38,8 +60,7 @@ impl ActivationTape {
     /// Registra un tensor y devuelve su referencia estable.
     pub fn record(&mut self, label: impl Into<String>, tensor: CudaTensor) -> TapeRef {
         let bytes = tensor.len() * std::mem::size_of::<f32>();
-        self.live_bytes += bytes;
-        self.peak_bytes = self.peak_bytes.max(self.live_bytes);
+        self.memory.record(bytes);
         self.entries.push(TapeEntry {
             label: label.into(),
             tensor: Some(tensor),
@@ -86,8 +107,7 @@ impl ActivationTape {
             ))
         })?;
         let bytes = tensor.len() * std::mem::size_of::<f32>();
-        self.live_bytes = self.live_bytes.saturating_sub(bytes);
-        self.released_bytes += bytes;
+        self.memory.release(bytes);
         Ok(())
     }
 
@@ -110,25 +130,24 @@ impl ActivationTape {
 
     /// Bytes FP32 retenidos actualmente.
     pub fn live_bytes(&self) -> usize {
-        self.live_bytes
+        self.memory.live_bytes
     }
 
     /// Máximo de bytes retenidos simultáneamente.
     pub fn peak_bytes(&self) -> usize {
-        self.peak_bytes
+        self.memory.peak_bytes
     }
 
     /// Bytes liberados explícitamente.
     pub fn released_bytes(&self) -> usize {
-        self.released_bytes
+        self.memory.released_bytes
     }
 
     /// Libera todas las activaciones y vacía el registro.
     /// Los bytes vivos pasan al contador acumulado de bytes liberados.
     pub fn clear(&mut self) {
-        self.released_bytes = self.released_bytes.saturating_add(self.live_bytes);
+        self.memory.clear();
         self.entries.clear();
-        self.live_bytes = 0;
     }
 }
 
@@ -137,6 +156,22 @@ mod tests {
     use super::*;
     use crate::cuda::tensor::CudaBackend;
     use crate::cuda::CudaRuntime;
+
+    #[test]
+    fn clearing_tape_memory_counts_all_remaining_bytes_as_released() {
+        let mut memory = TapeMemoryUsage::default();
+        memory.record(24);
+        memory.record(16);
+        memory.release(24);
+        assert_eq!(memory.live_bytes, 16);
+        assert_eq!(memory.peak_bytes, 40);
+        assert_eq!(memory.released_bytes, 24);
+
+        memory.clear();
+        assert_eq!(memory.live_bytes, 0);
+        assert_eq!(memory.peak_bytes, 40);
+        assert_eq!(memory.released_bytes, 40);
+    }
 
     #[test]
     fn rejects_invalid_references_without_cuda() {
