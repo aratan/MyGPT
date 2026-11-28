@@ -16,6 +16,32 @@ el motor todavía no hace.
 | AdamW 8-bit | **No implementado**. |
 | Offload del optimizador a RAM | **No implementado**. `CudaOptimizerState` mantiene los momentos en VRAM; existen export/import para checkpoints, no para cada paso. |
 
+## Auditoría de contabilidad de VRAM
+
+La contabilidad de `ActivationTape` mide únicamente los payloads FP32 que la
+cinta conserva: bytes vivos, pico y bytes liberados. No representa el consumo
+total del proceso CUDA. Quedan fuera pesos, gradientes, momentos AdamW, KV cache,
+workspaces, módulos y memoria del driver.
+
+Además, al soltar un `CudaBuffer`, el allocator puede reciclar su bloque en el
+pool del contexto. El pool conserva hasta 256 MiB de bloques libres por contexto
+para reutilización. Por eso una activación puede dejar de estar viva en la cinta
+sin que `nvidia-smi` muestre una reducción inmediata de VRAM reservada.
+
+La KV cache CUDA usa K y V FP32 por capa. Su coste aproximado es:
+
+```text
+bytes = 2 × capas × batch × contexto_cache × embedding_dim × 4
+```
+
+Por ejemplo, 6 capas, batch 1, contexto 256 y dimensión 256 consumen unos
+24 MiB. El tamaño crece linealmente con batch, contexto y dimensión; en
+generación con ventanas largas puede ser un componente relevante del presupuesto.
+
+El modo BF16 actual es de inferencia y mantiene pesos maestros FP32 además de
+las copias BF16 de las matrices proyectadas. No debe contarse como una técnica
+de ahorro de VRAM para entrenamiento.
+
 ## Presupuesto de memoria de un 1B
 
 Para 1.15B parámetros:
