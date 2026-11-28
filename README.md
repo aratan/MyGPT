@@ -11,7 +11,7 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock` y `CudaGPT::forward`. La generación autoregresiva CUDA está propuesta en la PR #17. Todavía no existe validación física confirmada en la RTX 4060. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA; el CLI todavía no expone `--device cuda`. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente el Driver API, NVRTC y cuBLAS, y compila kernels CUDA C en
@@ -166,13 +166,15 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 
 - Rust estable reciente (`cargo`, `rustc`).
 
-**CUDA (inferencia experimental)**
+**CUDA (experimental)**
 
 - GPU NVIDIA compatible con CUDA; objetivo de validación: RTX 4060 de 8 GB (compute capability 8.9).
 - Driver NVIDIA y bibliotecas CUDA Driver API, NVRTC y cuBLAS disponibles en runtime.
 - La CI estándar usa `ubuntu-latest` sin GPU garantizada: comprueba compilación, Clippy y tests host; no demuestra ejecución CUDA física.
 - La inferencia CPU sigue disponible como referencia y fallback.
-- La generación CUDA inicial (PR #17) descarga logits para sampling host y recalcula el contexto completo en cada paso. KV cache y sampling residente en GPU siguen pendientes.
+- El entrenamiento GPU mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM; solo salen de la GPU el escalar de pérdida y, explícitamente, los checkpoints.
+- La generación descarga logits para sampling host y recalcula el contexto completo en cada paso. KV cache y sampling residente en GPU siguen pendientes.
+- `gpt_train`/`gpt_chat` aún no aceptan `--device`; el entrenamiento y la inferencia GPU se usan desde la API (`CudaGPT`, `CudaOptimizerState`).
 
 ## 6. Compilación
 
@@ -696,9 +698,10 @@ Se comprobó además:
 
 - El backend CUDA experimental ofrece operaciones FP32 residentes en VRAM
   (embeddings, linear/cuBLAS, bias, embeddings posicionales, elementwise,
-  softmax, LayerNorm y GELU). Aún no está conectado a `GPT::forward`,
-  `gpt_train` ni `gpt_chat`; por tanto, el modelo completo sigue ejecutándose
-  en CPU. La CI no sustituye la validación en una GPU NVIDIA física.
+  softmax, LayerNorm, GELU, backward y AdamW). `CudaGPT` ejecuta forward,
+  loss, backward y entrenamiento en GPU, pero `gpt_train` y `gpt_chat`
+  todavía no seleccionan dispositivo: el CLI sigue ejecutándose en CPU.
+  Hay validación física en una RTX 4060 Laptop; la CI no la sustituye.
 - No hay precisión mixta (fp16/bf16). La acumulación de gradientes sí está
   disponible (`--grad-accum`) para aumentar el batch efectivo sin multiplicar
   la memoria de activaciones.

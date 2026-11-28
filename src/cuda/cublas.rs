@@ -5,13 +5,14 @@
 //! column-major. Puede usar el stream predeterminado o uno explícito asociado
 //! mediante `CudaContext::create_blas_on_stream`.
 
-use super::{dynamic, CudaBuffer, CudaContext, ContextInner, Error, Result};
+use super::{dynamic, ContextInner, CudaBuffer, CudaContext, Error, Result};
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
 const CUBLAS_SUCCESS: c_int = 0;
 const CUBLAS_OP_N: c_int = 0;
+const CUBLAS_OP_T: c_int = 1;
 
 type CublasCreate = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type CublasDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -60,7 +61,9 @@ impl CudaContext {
         stream: &'stream super::CudaStream,
     ) -> Result<CudaBlas<'stream>> {
         if !Arc::ptr_eq(&self.inner, &stream.context) {
-            return Err(Error::new("El stream cuBLAS debe pertenecer al mismo contexto CUDA"));
+            return Err(Error::new(
+                "El stream cuBLAS debe pertenecer al mismo contexto CUDA",
+            ));
         }
         self.create_blas_internal(Some(stream))
     }
@@ -81,13 +84,15 @@ impl CudaContext {
 
         let mut raw_handle = std::ptr::null_mut();
         check_cublas(unsafe { create(&mut raw_handle) }, "cublasCreate_v2")?;
-        let handle = NonNull::new(raw_handle)
-            .ok_or_else(|| Error::new("cuBLAS devolvió un handle nulo"))?;
+        let handle =
+            NonNull::new(raw_handle).ok_or_else(|| Error::new("cuBLAS devolvió un handle nulo"))?;
 
         if let Some(stream) = stream {
             let status = unsafe { set_stream(handle.as_ptr(), stream.raw.as_ptr()) };
             if let Err(error) = check_cublas(status, "cublasSetStream_v2") {
-                unsafe { destroy(handle.as_ptr()); }
+                unsafe {
+                    destroy(handle.as_ptr());
+                }
                 return Err(error);
             }
         }
@@ -117,14 +122,53 @@ impl CudaBlas<'_> {
         inner: usize,
         columns: usize,
     ) -> Result<()> {
-        if rows == 0 || inner == 0 || columns == 0 {
-            return Err(Error::new("Las dimensiones de matmul CUDA deben ser mayores que cero"));
+        self.matmul_row_major_stored(a, b, c, rows, inner, inner, columns, false, false)
+    }
+
+    /// Multiplica matrices row-major permitiendo transponer operandos.
+    ///
+    /// `a_shape` y `b_shape` son las formas almacenadas; la multiplicación usa
+    /// `A^T` si `transpose_a` y `B^T` si `transpose_b`. Permite calcular
+    /// `dX = dY · W^T` y `dW = X^T · dY` sin materializar transposiciones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_row_major_stored(
+        &self,
+        a: &CudaBuffer,
+        b: &CudaBuffer,
+        c: &mut CudaBuffer,
+        a_rows: usize,
+        a_columns: usize,
+        b_rows: usize,
+        b_columns: usize,
+        transpose_a: bool,
+        transpose_b: bool,
+    ) -> Result<()> {
+        let (logical_a_rows, logical_a_columns) = if transpose_a {
+            (a_columns, a_rows)
+        } else {
+            (a_rows, a_columns)
+        };
+        let (logical_b_rows, logical_b_columns) = if transpose_b {
+            (b_columns, b_rows)
+        } else {
+            (b_rows, b_columns)
+        };
+        let rows = logical_a_rows;
+        let inner = logical_a_columns;
+        let columns = logical_b_columns;
+        if rows == 0 || inner == 0 || columns == 0 || logical_b_rows != inner {
+            return Err(Error::new(
+                "Dimensiones incompatibles en matmul CUDA con transposición",
+            ));
         }
-        let a_len = rows.checked_mul(inner)
+        let a_len = a_rows
+            .checked_mul(a_columns)
             .ok_or_else(|| Error::new("Dimensiones de A fuera de rango"))?;
-        let b_len = inner.checked_mul(columns)
+        let b_len = b_rows
+            .checked_mul(b_columns)
             .ok_or_else(|| Error::new("Dimensiones de B fuera de rango"))?;
-        let c_len = rows.checked_mul(columns)
+        let c_len = rows
+            .checked_mul(columns)
             .ok_or_else(|| Error::new("Dimensiones de C fuera de rango"))?;
         if a.len() != a_len || b.len() != b_len || c.len() != c_len {
             return Err(Error::new(format!(
@@ -136,34 +180,49 @@ impl CudaBlas<'_> {
             || !Arc::ptr_eq(&self.context, &b.context)
             || !Arc::ptr_eq(&self.context, &c.context)
         {
-            return Err(Error::new("Todos los buffers de matmul deben pertenecer al mismo contexto CUDA"));
+            return Err(Error::new(
+                "Todos los buffers de matmul deben pertenecer al mismo contexto CUDA",
+            ));
         }
-        let (m, n, k, ld_b, ld_a, ld_c) = row_major_sgemm_dimensions(rows, inner, columns);
-        if [m, n, k].iter().any(|&value| value > c_int::MAX as usize) {
-            return Err(Error::new("Dimensiones de matmul superan el límite de cuBLAS"));
+        if [rows, columns, inner]
+            .iter()
+            .any(|&value| value > c_int::MAX as usize)
+        {
+            return Err(Error::new(
+                "Dimensiones de matmul superan el límite de cuBLAS",
+            ));
         }
-
+        let op_b = if transpose_b {
+            CUBLAS_OP_T
+        } else {
+            CUBLAS_OP_N
+        };
+        let op_a = if transpose_a {
+            CUBLAS_OP_T
+        } else {
+            CUBLAS_OP_N
+        };
         self.context.make_current()?;
         let alpha = 1.0f32;
         let beta = 0.0f32;
-        // A_row[m,k] y B_row[k,n] se ven como A_col[k,m] y B_col[n,k].
-        // C_row[m,n] se ve como C_col[n,m], por eso SGEMM calcula B_col × A_col.
+        // La memoria row-major de A es A^T column-major y la de B es B^T.
+        // C_row[m,n] = C_col^T[n,m] = B'^T · A'^T, y cuBLAS usa B primero.
         let status = unsafe {
             (self.sgemm)(
                 self.handle.as_ptr(),
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                m as c_int,
-                n as c_int,
-                k as c_int,
+                op_b,
+                op_a,
+                columns as c_int,
+                rows as c_int,
+                inner as c_int,
                 &alpha,
                 b.pointer as *const f32,
-                ld_b as c_int,
+                b_columns as c_int,
                 a.pointer as *const f32,
-                ld_a as c_int,
+                a_columns as c_int,
                 &beta,
                 c.pointer as *mut f32,
-                ld_c as c_int,
+                columns as c_int,
             )
         };
         check_cublas(status, "cublasSgemm_v2")
@@ -187,28 +246,5 @@ fn check_cublas(status: c_int, operation: &str) -> Result<()> {
         Err(Error::new(format!(
             "cuBLAS: {operation} falló con código {status}"
         )))
-    }
-}
-
-/// Convierte dimensiones row-major a la llamada column-major de cuBLAS.
-fn row_major_sgemm_dimensions(
-    rows: usize,
-    inner: usize,
-    columns: usize,
-) -> (usize, usize, usize, usize, usize, usize) {
-    // SGEMM: B_col[columns, inner] × A_col[inner, rows] = C_col[columns, rows].
-    (columns, rows, inner, columns, inner, columns)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::row_major_sgemm_dimensions;
-
-    #[test]
-    fn row_major_dimensions_are_transposed_for_cublas() {
-        assert_eq!(
-            row_major_sgemm_dimensions(2, 3, 4),
-            (4, 2, 3, 4, 3, 4)
-        );
     }
 }

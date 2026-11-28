@@ -16,8 +16,9 @@ use std::sync::Arc;
 const CUDA_SUCCESS: c_int = 0;
 
 pub mod cublas;
-pub mod kernels;
 pub mod gpt;
+pub mod kernels;
+pub mod tape;
 pub mod tensor;
 pub mod training;
 pub mod transformer;
@@ -58,9 +59,14 @@ impl CudaRuntime {
         check_cuda(unsafe { (api.init)(0) }, "cuInit")?;
 
         let mut count = 0;
-        check_cuda(unsafe { (api.device_get_count)(&mut count) }, "cuDeviceGetCount")?;
+        check_cuda(
+            unsafe { (api.device_get_count)(&mut count) },
+            "cuDeviceGetCount",
+        )?;
         if count <= 0 {
-            return Err(Error::new("CUDA está instalado, pero no hay dispositivos NVIDIA disponibles"));
+            return Err(Error::new(
+                "CUDA está instalado, pero no hay dispositivos NVIDIA disponibles",
+            ));
         }
 
         let mut devices = Vec::with_capacity(count as usize);
@@ -218,8 +224,8 @@ impl CudaContext {
             unsafe { (self.inner.api.stream_create)(&mut raw_stream, 0) },
             "cuStreamCreate",
         )?;
-        let stream = NonNull::new(raw_stream)
-            .ok_or_else(|| Error::new("CUDA devolvió un stream nulo"))?;
+        let stream =
+            NonNull::new(raw_stream).ok_or_else(|| Error::new("CUDA devolvió un stream nulo"))?;
         Ok(CudaStream {
             context: Arc::clone(&self.inner),
             raw: stream,
@@ -302,6 +308,22 @@ impl CudaBuffer {
         )
     }
 
+    /// Copia dispositivo→dispositivo sin pasar por RAM.
+    pub fn copy_from_device(&mut self, source: &CudaBuffer) -> Result<()> {
+        if source.len != self.len {
+            return Err(Error::new(format!(
+                "Tamaño D2D incorrecto: destino {}, origen {}",
+                self.len, source.len
+            )));
+        }
+        let bytes = self.len * std::mem::size_of::<f32>();
+        self.context.make_current()?;
+        check_cuda(
+            unsafe { (self.context.api.memcpy_dtod)(self.pointer, source.pointer, bytes) },
+            "cuMemcpyDtoD_v2",
+        )
+    }
+
     /// Copia el contenido completo de VRAM a RAM de forma explícita.
     pub fn copy_to_host(&self) -> Result<Vec<f32>> {
         let mut values = vec![0.0f32; self.len];
@@ -368,15 +390,26 @@ type CuMemAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
 type CuMemFree = unsafe extern "C" fn(u64) -> c_int;
 type CuMemcpyHtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
 type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
+type CuMemcpyDtoD = unsafe extern "C" fn(u64, u64, usize) -> c_int;
 type CuStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
 type CuStreamDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
 type CuStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
 type CuModuleLoadData = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int;
 type CuModuleUnload = unsafe extern "C" fn(*mut c_void) -> c_int;
-type CuModuleGetFunction = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int;
+type CuModuleGetFunction =
+    unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int;
 type CuLaunchKernel = unsafe extern "C" fn(
-    *mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
-    *mut c_void, *mut *mut c_void, *mut *mut c_void
+    *mut c_void,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut *mut c_void,
 ) -> c_int;
 
 struct DriverApi {
@@ -396,6 +429,7 @@ struct DriverApi {
     mem_free: CuMemFree,
     memcpy_htod: CuMemcpyHtoD,
     memcpy_dtoh: CuMemcpyDtoH,
+    memcpy_dtod: CuMemcpyDtoD,
     stream_create: CuStreamCreate,
     stream_destroy: CuStreamDestroy,
     stream_synchronize: CuStreamSynchronize,
@@ -424,6 +458,7 @@ impl DriverApi {
             mem_free: library.symbol("cuMemFree_v2")?,
             memcpy_htod: library.symbol("cuMemcpyHtoD_v2")?,
             memcpy_dtoh: library.symbol("cuMemcpyDtoH_v2")?,
+            memcpy_dtod: library.symbol("cuMemcpyDtoD_v2")?,
             stream_create: library.symbol("cuStreamCreate")?,
             stream_destroy: library.symbol("cuStreamDestroy_v2")?,
             stream_synchronize: library.symbol("cuStreamSynchronize")?,
@@ -490,7 +525,8 @@ mod dynamic {
         }
 
         pub unsafe fn symbol<T: Copy>(&self, name: &str) -> Result<T> {
-            let name = CString::new(name).map_err(|_| Error::new("Nombre de símbolo CUDA inválido"))?;
+            let name =
+                CString::new(name).map_err(|_| Error::new("Nombre de símbolo CUDA inválido"))?;
             let pointer = dlsym(self.handle.as_ptr(), name.as_ptr());
             if pointer.is_null() {
                 return Err(Error::new(format!(
@@ -511,6 +547,7 @@ mod dynamic {
     }
 }
 
-pub use transformer::CudaTransformerBlock;
 pub use gpt::CudaGPT;
-pub use training::{CudaParameterState, CudaTrainingState};
+pub use tape::{ActivationTape, TapeRef};
+pub use training::{CudaOptimizerState, CudaParameterState, CudaTrainingState};
+pub use transformer::{CudaTransformerBlock, TransformerBlockGradients, TransformerBlockTape};

@@ -23,11 +23,18 @@
 ## [Unreleased]
 
 ### Added
-- CUDA GPT autoregressive generation proposal in PR #17: reuses the existing sampling configuration, repetition penalty, deterministic seed and EOT/END stopping conditions.
+- CUDA backward end-to-end: activations stay resident in VRAM through an `ActivationTape`, and gradients are accumulated in per-parameter device buffers with the same canonical order as the CPU model.
+- CUDA kernels for linear backward (transposed cuBLAS), GELU, LayerNorm, causal attention, cross-entropy with mask, embedding scatter-add, accumulation and in-place scaling.
+- `CudaOptimizerState`: AdamW moments resident in VRAM, operating directly on `CudaGPT` parameters and gradients, plus global gradient norm and clipping.
+- `CudaGPT::copy_parameters_to_cpu` for explicit GPU→CPU checkpoint export.
+- Physical validation on an RTX 4060 Laptop GPU (sm_89, driver 13.5): CPU/CUDA weight-gradient parity below `2e-4`, AdamW step parity below `2e-5`, GPU loss reduction over 30 steps, and inference parity with the repository checkpoint (logits max diff `1e-6`, identical greedy generation).
+
+### Fixed
+- `add_position_embeddings_f32` did not declare its output pointer, so the kernel wrote into the embedding buffer and left the output uninitialized. This broke full GPT forward on real hardware and is now covered by the CPU/CUDA parity tests.
 
 ### Notes
-- CUDA inference currently includes full GPT forward and TransformerBlock execution; physical NVIDIA GPU validation is still pending.
-- The initial autoregressive path transfers logits to host for sampling and recomputes the full context per generated token. KV cache and GPU-side sampling are not included yet.
+- CUDA inference includes full GPT forward, TransformerBlock execution and autoregressive generation; the generation path still transfers logits to host for sampling and recomputes the full context per generated token (no KV cache yet).
+- `gpt_train` and `gpt_chat` do not expose `--device cuda` yet; GPU training and inference are available through the `CudaGPT`/`CudaOptimizerState` API.
 
 ## [v0.1.11] - 2026-11-28
 

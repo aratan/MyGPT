@@ -24,9 +24,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .ok_or_else(|| Error::new(format!("Invalid output path: {}", path.display())))?;
 
     let (temporary_path, mut file) = create_temporary_file(parent, file_name)?;
-    let write_result = file
-        .write_all(contents)
-        .and_then(|()| file.sync_all());
+    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
     drop(file);
 
     if let Err(error) = write_result {

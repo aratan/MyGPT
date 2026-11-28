@@ -8,10 +8,11 @@
 //! Cada parámetro mantiene cuatro buffers FP32 en VRAM: valor, gradiente,
 //! primer momento y segundo momento. Las copias CPU/GPU son explícitas.
 
+use super::gpt::CudaGPT;
 use super::tensor::{CudaBackend, CudaTensor};
+use crate::adamw::AdamWConfig;
 use crate::error::{Error, Result};
 use crate::gpt::GPT;
-use crate::adamw::AdamWConfig;
 
 /// Un parámetro y su estado de optimización residente en GPU.
 pub struct CudaParameterState {
@@ -75,7 +76,9 @@ impl CudaTrainingState {
 
         for index in 0..count {
             let (parameter, gradient) = model.parameter(index).ok_or_else(|| {
-                Error::new(format!("GPT no expone el parámetro CUDA con índice {index}"))
+                Error::new(format!(
+                    "GPT no expone el parámetro CUDA con índice {index}"
+                ))
             })?;
             let (name, weight_decay) = model.parameter_spec(index).ok_or_else(|| {
                 Error::new(format!("GPT no expone metadatos del parámetro {index}"))
@@ -104,7 +107,10 @@ impl CudaTrainingState {
             });
         }
 
-        Ok(Self { parameters, step_count: 0 })
+        Ok(Self {
+            parameters,
+            step_count: 0,
+        })
     }
 
     /// Número de pasos AdamW CUDA completados desde la creación del estado.
@@ -119,13 +125,18 @@ impl CudaTrainingState {
     /// no se realiza backward ni se importa gradiente desde CPU.
     pub fn adamw_step(&mut self, backend: &CudaBackend, config: AdamWConfig) -> Result<()> {
         validate_adamw_config(config)?;
-        let next_step = self.step_count.checked_add(1)
+        let next_step = self
+            .step_count
+            .checked_add(1)
             .ok_or_else(|| Error::new("AdamW CUDA step counter overflow"))?;
         let step = next_step as f64;
         let first_correction = (1.0 - f64::from(config.beta1).powf(step)) as f32;
         let second_correction = (1.0 - f64::from(config.beta2).powf(step)) as f32;
-        if !first_correction.is_finite() || first_correction <= 0.0
-            || !second_correction.is_finite() || second_correction <= 0.0 {
+        if !first_correction.is_finite()
+            || first_correction <= 0.0
+            || !second_correction.is_finite()
+            || second_correction <= 0.0
+        {
             return Err(Error::new("Bias correction inválida en AdamW CUDA"));
         }
 
@@ -169,11 +180,7 @@ impl CudaTrainingState {
     ///
     /// Es un puente temporal para validar el layout; el entrenamiento CUDA
     /// real deberá escribir directamente en estos buffers desde backward.
-    pub fn refresh_gradients_from_cpu(
-        &mut self,
-        backend: &CudaBackend,
-        model: &GPT,
-    ) -> Result<()> {
+    pub fn refresh_gradients_from_cpu(&mut self, backend: &CudaBackend, model: &GPT) -> Result<()> {
         if model.parameter_count_refs() != self.parameters.len() {
             return Err(Error::new(
                 "El número de parámetros del GPT cambió después de crear CudaTrainingState",
@@ -194,11 +201,7 @@ impl CudaTrainingState {
     ///
     /// Útil para checkpointing/interoperabilidad; no se debe llamar dentro de
     /// cada paso de entrenamiento porque provoca transferencias D2H.
-    pub fn copy_parameters_to_cpu(
-        &self,
-        backend: &CudaBackend,
-        model: &mut GPT,
-    ) -> Result<()> {
+    pub fn copy_parameters_to_cpu(&self, backend: &CudaBackend, model: &mut GPT) -> Result<()> {
         if model.parameter_count_refs() != self.parameters.len() {
             return Err(Error::new(
                 "El número de parámetros del GPT no coincide con el estado CUDA",
@@ -206,9 +209,9 @@ impl CudaTrainingState {
         }
 
         for (index, state) in self.parameters.iter().enumerate() {
-            let (host_parameter, _) = model.parameter_mut(index).ok_or_else(|| {
-                Error::new(format!("Falta el parámetro host con índice {index}"))
-            })?;
+            let (host_parameter, _) = model
+                .parameter_mut(index)
+                .ok_or_else(|| Error::new(format!("Falta el parámetro host con índice {index}")))?;
             validate_shape(&state.name, state.shape(), host_parameter.shape())?;
             let restored = backend.to_host(&state.value)?;
             *host_parameter = restored;
@@ -218,23 +221,184 @@ impl CudaTrainingState {
 
     /// Calcula el tamaño FP32 de los cuatro grupos de buffers en bytes.
     pub fn state_bytes(&self) -> Option<usize> {
-        self.total_elements().checked_mul(4 * std::mem::size_of::<f32>())
+        self.total_elements()
+            .checked_mul(4 * std::mem::size_of::<f32>())
+    }
+}
+
+/// Estado AdamW ligado a un `CudaGPT` residente.
+///
+/// A diferencia de `CudaTrainingState`, no duplica los valores del modelo:
+/// solo mantiene los dos momentos por parámetro en VRAM y actualiza los
+/// buffers del modelo in situ, de modo que forward y backward usan siempre
+/// los pesos ya actualizados.
+pub struct CudaOptimizerState {
+    first_moments: Vec<CudaTensor>,
+    second_moments: Vec<CudaTensor>,
+    step_count: usize,
+}
+
+impl CudaOptimizerState {
+    /// Reserva momentos a cero con el orden canónico de parámetros del GPT.
+    pub fn new(backend: &CudaBackend, model: &CudaGPT) -> Result<Self> {
+        let parameter_count = model.parameter_count_refs();
+        let mut first_moments = Vec::with_capacity(parameter_count);
+        let mut second_moments = Vec::with_capacity(parameter_count);
+        for index in 0..parameter_count {
+            let (parameter, _) = model
+                .parameter(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} inexistente")))?;
+            first_moments.push(backend.zeros(parameter.shape().to_vec())?);
+            second_moments.push(backend.zeros(parameter.shape().to_vec())?);
+        }
+        Ok(Self {
+            first_moments,
+            second_moments,
+            step_count: 0,
+        })
+    }
+
+    /// Ejecuta un paso AdamW completo en GPU sobre los parámetros del modelo.
+    /// Los gradientes deben haberse acumulado con `CudaGPT::backward`.
+    pub fn step(
+        &mut self,
+        backend: &CudaBackend,
+        model: &mut CudaGPT,
+        config: AdamWConfig,
+    ) -> Result<()> {
+        validate_adamw_config(config)?;
+        if self.first_moments.len() != model.parameter_count_refs() {
+            return Err(Error::new("El estado AdamW CUDA no coincide con el modelo"));
+        }
+        let next_step = self
+            .step_count
+            .checked_add(1)
+            .ok_or_else(|| Error::new("AdamW CUDA step counter overflow"))?;
+        let step = next_step as f64;
+        let first_correction = (1.0 - f64::from(config.beta1).powf(step)) as f32;
+        let second_correction = (1.0 - f64::from(config.beta2).powf(step)) as f32;
+        if !first_correction.is_finite()
+            || first_correction <= 0.0
+            || !second_correction.is_finite()
+            || second_correction <= 0.0
+        {
+            return Err(Error::new("Bias correction inválida en AdamW CUDA"));
+        }
+        for index in 0..self.first_moments.len() {
+            let decay = model
+                .parameter_spec(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} sin metadatos")))?
+                .1;
+            let (parameter, gradient) = model
+                .parameter_mut(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} inexistente")))?;
+            backend.adamw_update(
+                parameter,
+                gradient,
+                &mut self.first_moments[index],
+                &mut self.second_moments[index],
+                config.learning_rate,
+                config.beta1,
+                config.beta2,
+                config.epsilon,
+                config.weight_decay,
+                first_correction,
+                second_correction,
+                decay,
+            )?;
+        }
+        self.step_count = next_step;
+        Ok(())
+    }
+
+    pub fn step_count(&self) -> usize {
+        self.step_count
+    }
+
+    pub fn len(&self) -> usize {
+        self.first_moments.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.first_moments.is_empty()
+    }
+
+    /// Norma L2 global de los gradientes residentes, sin descargarlos.
+    pub fn gradient_global_norm(&self, backend: &CudaBackend, model: &CudaGPT) -> Result<f64> {
+        let mut total = backend.zeros(vec![1])?;
+        for index in 0..model.parameter_count_refs() {
+            let (_, gradient) = model
+                .parameter(index)
+                .ok_or_else(|| Error::new(format!("Gradiente CUDA {index} inexistente")))?;
+            backend.sum_squares_into(&mut total, gradient, index != 0)?;
+        }
+        let norm = f64::from(backend.to_host(&total)?.data()[0]).sqrt();
+        if !norm.is_finite() {
+            return Err(Error::new("Norma global de gradientes no finita"));
+        }
+        Ok(norm)
+    }
+
+    /// Recorta los gradientes residentes por norma global y devuelve la norma
+    /// previa. Si no excede `max_norm`, no escala nada.
+    pub fn clip_gradients(
+        &self,
+        backend: &CudaBackend,
+        model: &mut CudaGPT,
+        max_norm: f64,
+    ) -> Result<f64> {
+        if !max_norm.is_finite() || max_norm <= 0.0 {
+            return Err(Error::new(
+                "La norma máxima de recorte debe ser finita y positiva",
+            ));
+        }
+        let norm = self.gradient_global_norm(backend, model)?;
+        if norm > max_norm {
+            let factor = (max_norm / norm) as f32;
+            for index in 0..model.parameter_count_refs() {
+                let gradient = model
+                    .gradient_mut(index)
+                    .ok_or_else(|| Error::new(format!("Gradiente CUDA {index} inexistente")))?;
+                backend.scale_in_place(gradient, factor)?;
+            }
+        }
+        Ok(norm)
+    }
+
+    /// Bytes FP32 de los momentos AdamW residentes.
+    pub fn state_bytes(&self) -> Option<usize> {
+        let values: usize = self
+            .first_moments
+            .iter()
+            .chain(self.second_moments.iter())
+            .map(CudaTensor::len)
+            .sum();
+        values.checked_mul(std::mem::size_of::<f32>())
     }
 }
 
 fn validate_adamw_config(config: AdamWConfig) -> Result<()> {
     if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
-        return Err(Error::new("AdamW CUDA learning_rate debe ser finito y mayor que cero"));
+        return Err(Error::new(
+            "AdamW CUDA learning_rate debe ser finito y mayor que cero",
+        ));
     }
-    if !config.beta1.is_finite() || !(0.0..1.0).contains(&config.beta1)
-        || !config.beta2.is_finite() || !(0.0..1.0).contains(&config.beta2) {
+    if !config.beta1.is_finite()
+        || !(0.0..1.0).contains(&config.beta1)
+        || !config.beta2.is_finite()
+        || !(0.0..1.0).contains(&config.beta2)
+    {
         return Err(Error::new("AdamW CUDA beta1 y beta2 deben estar en [0, 1)"));
     }
     if !config.epsilon.is_finite() || config.epsilon <= 0.0 {
-        return Err(Error::new("AdamW CUDA epsilon debe ser finito y mayor que cero"));
+        return Err(Error::new(
+            "AdamW CUDA epsilon debe ser finito y mayor que cero",
+        ));
     }
     if !config.weight_decay.is_finite() || config.weight_decay < 0.0 {
-        return Err(Error::new("AdamW CUDA weight_decay debe ser finito y no negativo"));
+        return Err(Error::new(
+            "AdamW CUDA weight_decay debe ser finito y no negativo",
+        ));
     }
     Ok(())
 }
@@ -250,7 +414,12 @@ fn validate_shape(name: &str, expected: &[usize], actual: &[usize]) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::validate_shape;
+    use super::{validate_shape, CudaOptimizerState};
+    use crate::adamw::{AdamW, AdamWConfig};
+    use crate::cuda::gpt::CudaGPT;
+    use crate::cuda::tensor::CudaBackend;
+    use crate::cuda::CudaRuntime;
+    use crate::gpt::GPT;
 
     #[test]
     fn accepts_matching_parameter_shapes() {
@@ -262,5 +431,111 @@ mod tests {
         let error = validate_shape("embedding.token", &[8, 4], &[4, 8])
             .expect_err("un shape distinto debe rechazarse");
         assert!(error.to_string().contains("embedding.token"));
+    }
+
+    #[test]
+    fn cuda_adamw_step_matches_cpu_optimizer_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let pristine = GPT::new(32, 8, 2, 1, 16, 8, 11, 1.0e-5).unwrap();
+        let mut cpu_model = pristine.clone();
+        let mut gpu_model = CudaGPT::from_cpu(&backend, &pristine).unwrap();
+        let config = AdamWConfig {
+            learning_rate: 0.001,
+            beta1: 0.9,
+            beta2: 0.999,
+            epsilon: 1.0e-8,
+            weight_decay: 0.01,
+        };
+        let tokens = [1u32, 4, 7, 2, 9, 3];
+        let inputs = &tokens[..tokens.len() - 1];
+        let targets = &tokens[1..];
+
+        cpu_model
+            .backward(inputs, 1, inputs.len(), targets, &[])
+            .unwrap();
+        let mut cpu_optimizer = AdamW::new(&pristine, config).unwrap();
+        cpu_optimizer.step(&mut cpu_model).unwrap();
+
+        gpu_model
+            .backward(&backend, inputs, 1, inputs.len(), targets, None)
+            .unwrap();
+        let mut optimizer = CudaOptimizerState::new(&backend, &gpu_model).unwrap();
+        optimizer.step(&backend, &mut gpu_model, config).unwrap();
+        backend.synchronize().unwrap();
+
+        assert_eq!(optimizer.step_count(), 1);
+        assert_eq!(optimizer.len(), gpu_model.parameter_count_refs());
+        let mut worst = (String::new(), 0.0f32);
+        for index in 0..pristine.parameter_count_refs() {
+            let (name, _) = pristine.parameter_spec(index).unwrap();
+            let expected = cpu_model.parameter(index).unwrap().0;
+            let actual = backend
+                .to_host(gpu_model.parameter(index).unwrap().0)
+                .unwrap();
+            for (got, want) in actual.data().iter().zip(expected.data()) {
+                let difference = (got - want).abs();
+                if difference > worst.1 {
+                    worst = (name.clone(), difference);
+                }
+            }
+        }
+        assert!(
+            worst.1 < 2.0e-5,
+            "parámetro {} difiere en {}",
+            worst.0,
+            worst.1
+        );
+    }
+
+    #[test]
+    fn cuda_training_reduces_loss_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let model = GPT::new(24, 8, 1, 1, 16, 8, 7, 1.0e-5).unwrap();
+        let mut gpu_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let mut optimizer = CudaOptimizerState::new(&backend, &gpu_model).unwrap();
+        let config = AdamWConfig {
+            learning_rate: 0.01,
+            beta1: 0.9,
+            beta2: 0.999,
+            epsilon: 1.0e-8,
+            weight_decay: 0.0,
+        };
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let inputs = &tokens[..tokens.len() - 1];
+        let targets = &tokens[1..];
+
+        let mut first_loss = f32::NAN;
+        let mut last_loss = f32::NAN;
+        for step in 0..30 {
+            gpu_model.zero_grad(&backend).unwrap();
+            let loss = gpu_model
+                .backward(&backend, inputs, 1, inputs.len(), targets, None)
+                .unwrap();
+            if step == 0 {
+                first_loss = loss;
+            }
+            last_loss = loss;
+            if step != 29 {
+                optimizer
+                    .clip_gradients(&backend, &mut gpu_model, 1.0)
+                    .unwrap();
+                optimizer.step(&backend, &mut gpu_model, config).unwrap();
+            }
+        }
+        backend.synchronize().unwrap();
+        assert!(first_loss.is_finite() && last_loss.is_finite());
+        assert!(
+            last_loss < first_loss * 0.9,
+            "la pérdida no bajó: {first_loss} -> {last_loss}"
+        );
+        assert_eq!(optimizer.step_count(), 29);
     }
 }

@@ -271,7 +271,6 @@ fn activation_trace_reports_attention_and_logit_lens() {
     assert!(html.contains("\"tokens\":[1,2,3,4,5]"));
 }
 
-
 #[test]
 fn binary_reader_rejects_truncated_arrays_before_allocating() {
     let mut reader = mini_gpt::serialize::BytesReader::from_bytes(vec![0; 4]);
@@ -292,7 +291,6 @@ fn binary_writer_replaces_checkpoint_after_complete_write() {
     let _ = std::fs::remove_file(path);
 }
 
-
 #[test]
 fn output_projection_gradient_matches_finite_differences() {
     let mut model = tiny_model();
@@ -301,7 +299,9 @@ fn output_projection_gradient_matches_finite_differences() {
     let mask = [1u8; 4];
 
     model.zero_grad();
-    model.backward(&tokens, 1, tokens.len(), &targets, &mask).unwrap();
+    model
+        .backward(&tokens, 1, tokens.len(), &targets, &mask)
+        .unwrap();
 
     let parameter_index = model.parameter_count_refs() - 1;
     let (_, gradient) = model.parameter(parameter_index).unwrap();
@@ -339,7 +339,6 @@ fn output_projection_gradient_matches_finite_differences() {
     );
 }
 
-
 fn assert_parameter_gradient_matches_finite_differences(parameter_index: usize, name: &str) {
     let mut model = tiny_model();
     let tokens = [1u32, 2, 3, 4];
@@ -347,7 +346,9 @@ fn assert_parameter_gradient_matches_finite_differences(parameter_index: usize, 
     let mask = [1u8; 4];
 
     model.zero_grad();
-    model.backward(&tokens, 1, tokens.len(), &targets, &mask).unwrap();
+    model
+        .backward(&tokens, 1, tokens.len(), &targets, &mask)
+        .unwrap();
 
     let (coordinate, &analytic) = model
         .parameter(parameter_index)
@@ -361,8 +362,7 @@ fn assert_parameter_gradient_matches_finite_differences(parameter_index: usize, 
     let original = model.parameter(parameter_index).unwrap().0.data()[coordinate];
     let epsilon = 2.0e-2;
 
-    model.parameter_mut(parameter_index).unwrap().0.data_mut()[coordinate] =
-        original + epsilon;
+    model.parameter_mut(parameter_index).unwrap().0.data_mut()[coordinate] = original + epsilon;
     let plus = cross_entropy(
         &model.forward(&tokens, 1, tokens.len()).unwrap(),
         &targets,
@@ -370,8 +370,7 @@ fn assert_parameter_gradient_matches_finite_differences(parameter_index: usize, 
     )
     .unwrap();
 
-    model.parameter_mut(parameter_index).unwrap().0.data_mut()[coordinate] =
-        original - epsilon;
+    model.parameter_mut(parameter_index).unwrap().0.data_mut()[coordinate] = original - epsilon;
     let minus = cross_entropy(
         &model.forward(&tokens, 1, tokens.len()).unwrap(),
         &targets,

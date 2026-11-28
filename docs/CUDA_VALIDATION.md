@@ -54,9 +54,20 @@ Si una prueba CUDA indica que no hay dispositivo o se omite, revisar primero el 
 - `CudaTransformerBlock`: importa parámetros de un bloque CPU y ejecuta LayerNorm, atención causal multi-cabeza, residuales y MLP/GELU en CUDA.
 - `CudaGPT::from_cpu`: copia embeddings, bloques, normalización final y proyección de salida a VRAM.
 - `CudaGPT::forward`: devuelve logits del GPT completo en un tensor CUDA.
-- PR #17 añade `CudaGPT::generate`: reutiliza la configuración de sampling del proyecto, pero descarga logits a CPU en cada paso y vuelve a calcular el contexto completo.
+- `CudaGPT::generate`: reutiliza la configuración de sampling del proyecto, pero descarga logits a CPU en cada paso y vuelve a calcular el contexto completo.
+- `CudaGPT::backward`: cinta de activaciones en VRAM, cross-entropy con máscara y gradientes residentes por parámetro.
+- `CudaOptimizerState`: momentos AdamW en VRAM, norma global y recorte de gradientes; `copy_parameters_to_cpu` exporta el checkpoint.
 
-La generación actual todavía no dispone de KV cache ni sampling residente en GPU. Tampoco se ha confirmado aquí una ejecución física en RTX 4060.
+### Resultados medidos (RTX 4060 Laptop, sm_89, driver 13.5)
+
+- Paridad de logits forward CPU/CUDA: máximo `1e-6`; `cargo test --all-features cuda` completo en verde.
+- Paridad de gradientes del bloque y del GPT completo frente a CPU: por debajo de `2e-4`.
+- Paso AdamW GPU frente a `AdamW` CPU: diferencia máxima de parámetros por debajo de `2e-5`.
+- Entrenamiento GPU de 30 pasos: la pérdida desciende más del 10 % y `step_count` avanza correctamente.
+- Inferencia con `artifacts/model.bin`: logits máximos `1.073e-6` de diferencia y generación greedy idéntica a CPU.
+- Entrenamiento con `data/synthetic.txt` (vocab 512, dim 64, 2 capas, contexto 32, batch 2): pérdida `6.26 → 5.07` en 20 pasos, ~13 000 tokens/s por paso tras el calentamiento.
+
+La generación actual todavía no dispone de KV cache ni sampling residente en GPU. `gpt_train` y `gpt_chat` aún no aceptan `--device`, así que estos resultados se obtienen desde la API y los tests.
 
 ## 5. Datos que deben registrarse en la prueba RTX 4060
 
