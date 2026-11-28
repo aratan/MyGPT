@@ -37,6 +37,7 @@
 - Benchmark reproducible CPU/CUDA en `examples/inference_bench.rs` y `docs/BENCHMARKS.md`.
 - BF16 de inferencia para proyecciones lineales CUDA (`--dtype bf16`) con pesos maestros FP32, `cublasGemmEx` y acumulación FP32; validación de logits contra FP32 en `docs/MIXED-PRECISION.md`.
 - Caché de buffers por contexto (hasta 256 MiB) para reutilizar asignaciones exactas y evitar `cuMemAlloc`/`cuMemFree` por operación.
+- Flujo documentado de entrenamiento con TinyStories: descarga, tokenizador BPE de 1024, 5000 pasos en CUDA y métricas (perplejidad 13,8). Artefactos en `artifacts/tinystories/` (ignorados por Git).
 
 ### Fixed
 - Rollback del monitor restaura también el estado del data loader cuando el checkpoint lo contiene, evitando saltar batches tras volver a pesos anteriores.

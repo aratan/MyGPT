@@ -180,6 +180,7 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 - El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
 
 Consulta [docs/CUDA-TRAINING.md](docs/CUDA-TRAINING.md) para compilar, seleccionar dispositivo, entrenar/reanudar en GPU y ejecutar las pruebas físicas, y [docs/BENCHMARKS.md](docs/BENCHMARKS.md) para la metodología y los resultados CPU/CUDA; [docs/MIXED-PRECISION.md](docs/MIXED-PRECISION.md) detalla BF16 y sus límites.
+El flujo de entrenamiento con TinyStories (descarga, tokenizador, hiperparámetros y métricas) está en [docs/DATASET-TINYSTORIES.md](docs/DATASET-TINYSTORIES.md).
 
 ## 6. Compilación
 
