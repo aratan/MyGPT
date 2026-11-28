@@ -11,6 +11,7 @@
 use super::tensor::{CudaBackend, CudaTensor};
 use crate::error::{Error, Result};
 use crate::gpt::GPT;
+use crate::adamw::AdamWConfig;
 
 /// Un parámetro y su estado de optimización residente en GPU.
 pub struct CudaParameterState {
@@ -62,6 +63,7 @@ impl CudaParameterState {
 /// porque el orden forma parte del contrato de serialización y sincronización.
 pub struct CudaTrainingState {
     parameters: Vec<CudaParameterState>,
+    step_count: usize,
 }
 
 impl CudaTrainingState {
@@ -102,7 +104,49 @@ impl CudaTrainingState {
             });
         }
 
-        Ok(Self { parameters })
+        Ok(Self { parameters, step_count: 0 })
+    }
+
+    /// Número de pasos AdamW CUDA completados desde la creación del estado.
+    pub fn step_count(&self) -> usize {
+        self.step_count
+    }
+
+    /// Ejecuta un paso AdamW completo en GPU para todos los parámetros.
+    ///
+    /// Esta operación actualiza valores y momentos directamente en VRAM.
+    /// El gradiente debe haber sido escrito previamente en cada buffer CUDA;
+    /// no se realiza backward ni se importa gradiente desde CPU.
+    pub fn adamw_step(&mut self, backend: &CudaBackend, config: AdamWConfig) -> Result<()> {
+        validate_adamw_config(config)?;
+        let next_step = self.step_count.checked_add(1)
+            .ok_or_else(|| Error::new("AdamW CUDA step counter overflow"))?;
+        let step = next_step as f64;
+        let first_correction = (1.0 - f64::from(config.beta1).powf(step)) as f32;
+        let second_correction = (1.0 - f64::from(config.beta2).powf(step)) as f32;
+        if !first_correction.is_finite() || first_correction <= 0.0
+            || !second_correction.is_finite() || second_correction <= 0.0 {
+            return Err(Error::new("Bias correction inválida en AdamW CUDA"));
+        }
+
+        for parameter in &mut self.parameters {
+            backend.adamw_update(
+                &mut parameter.value,
+                &parameter.gradient,
+                &mut parameter.first_moment,
+                &mut parameter.second_moment,
+                config.learning_rate,
+                config.beta1,
+                config.beta2,
+                config.epsilon,
+                config.weight_decay,
+                first_correction,
+                second_correction,
+                parameter.weight_decay,
+            )?;
+        }
+        self.step_count = next_step;
+        Ok(())
     }
 
     pub fn parameters(&self) -> &[CudaParameterState] {
@@ -176,6 +220,23 @@ impl CudaTrainingState {
     pub fn state_bytes(&self) -> Option<usize> {
         self.total_elements().checked_mul(4 * std::mem::size_of::<f32>())
     }
+}
+
+fn validate_adamw_config(config: AdamWConfig) -> Result<()> {
+    if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
+        return Err(Error::new("AdamW CUDA learning_rate debe ser finito y mayor que cero"));
+    }
+    if !config.beta1.is_finite() || !(0.0..1.0).contains(&config.beta1)
+        || !config.beta2.is_finite() || !(0.0..1.0).contains(&config.beta2) {
+        return Err(Error::new("AdamW CUDA beta1 y beta2 deben estar en [0, 1)"));
+    }
+    if !config.epsilon.is_finite() || config.epsilon <= 0.0 {
+        return Err(Error::new("AdamW CUDA epsilon debe ser finito y mayor que cero"));
+    }
+    if !config.weight_decay.is_finite() || config.weight_decay < 0.0 {
+        return Err(Error::new("AdamW CUDA weight_decay debe ser finito y no negativo"));
+    }
+    Ok(())
 }
 
 fn validate_shape(name: &str, expected: &[usize], actual: &[usize]) -> Result<()> {
