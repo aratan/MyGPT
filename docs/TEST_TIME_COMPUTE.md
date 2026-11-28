@@ -85,9 +85,10 @@ El propio análisis lo recomienda para un motor desde cero:
   estados recurrentes por capa, imposibles de validar contra la referencia CPU
   sin una implementación completa paralela.
 
-La base densa actual (GQA + SwiGLU + RMSNorm + RoPE) sigue siendo la referencia
-numérica y la ruta de entrenamiento. El TTC recurrente es el único paradigma de
-la lista que se puede añadir sin tocar pesos, optimizer ni checkpoints.
+La arquitectura actual de MyGPT es un GPT denso con self-attention causal multi-cabeza,
+LayerNorm y MLP Linear → GELU → Linear. No implementa GQA, SwiGLU, RMSNorm ni RoPE.
+El TTC recurrente se integra sobre los bloques existentes sin añadir parámetros
+ni cambiar el formato de pesos u optimizer.
 
 ## Limitaciones
 
