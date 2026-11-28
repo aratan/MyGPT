@@ -178,6 +178,8 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 - `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. `auto` usa CUDA si el binario se compiló con `--features cuda` y hay dispositivo; `cuda` falla de forma explícita si no está disponible (nunca hay fallback silencioso).
 - El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
 
+Consulta [docs/CUDA-TRAINING.md](docs/CUDA-TRAINING.md) para compilar, seleccionar dispositivo, entrenar/reanudar en GPU y ejecutar las pruebas físicas.
+
 ## 6. Compilación
 
 ```bash
