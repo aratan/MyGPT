@@ -97,10 +97,13 @@ fn main() -> Result<()> {
             let mut cache = gpu_model.new_kv_cache(&backend, 1)?;
             let context = prompt.clone();
             let _ = gpu_model.forward_cached(&backend, &context, 1, context.len(), &mut cache)?;
+            // Evita medir trabajo CUDA que siga encolado fuera del intervalo.
+            backend.synchronize()?;
             let decode_start = Instant::now();
             for _ in 0..32 {
                 let _ = gpu_model.forward_cached(&backend, &[1], 1, 1, &mut cache)?;
             }
+            backend.synchronize()?;
             let decode = decode_start.elapsed();
             println!(
                 "CUDA {label} decode: {:8.1} tok/s ({:?} para 32 tokens, sin sampling)",
