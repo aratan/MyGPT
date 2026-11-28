@@ -456,3 +456,47 @@ mod attention_composition_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod adamw_kernel_tests {
+    use super::*;
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn adamw_update_matches_scalar_reference_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let shape = vec![4];
+        let mut parameter = backend.upload(&Tensor::new(shape.clone(), vec![1.0, -2.0, 0.5, 3.0]).unwrap()).unwrap();
+        let gradient = backend.upload(&Tensor::new(shape.clone(), vec![0.1, -0.2, 0.3, -0.4]).unwrap()).unwrap();
+        let mut first = backend.zeros(shape.clone()).unwrap();
+        let mut second = backend.zeros(shape).unwrap();
+        let (lr, beta1, beta2, epsilon, decay) = (0.0003f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.01f32);
+        let first_correction = 1.0 - f64::from(beta1);
+        let second_correction = 1.0 - f64::from(beta2);
+        backend.adamw_update(
+            &mut parameter, &gradient, &mut first, &mut second,
+            lr, beta1, beta2, epsilon, decay,
+            first_correction as f32, second_correction as f32, true,
+        ).unwrap();
+        backend.synchronize().unwrap();
+
+        let actual = backend.to_host(&parameter).unwrap();
+        let input = [1.0f64, -2.0, 0.5, 3.0];
+        let gradients = [0.1f64, -0.2, 0.3, -0.4];
+        for i in 0..input.len() {
+            let g = gradients[i];
+            let m = (1.0 - f64::from(beta1)) * g;
+            let v = (1.0 - f64::from(beta2)) * g * g;
+            let update = f64::from(lr) * m / (v.sqrt() + f64::from(epsilon))
+                + f64::from(lr) * f64::from(decay) * input[i];
+            let expected = (input[i] - update) as f32;
+            assert!((actual.data()[i] - expected).abs() < 2.0e-6,
+                "CUDA {} != CPU reference {}", actual.data()[i], expected);
+        }
+    }
+}
+
