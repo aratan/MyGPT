@@ -23,6 +23,11 @@
 ## [Unreleased]
 
 ### Added
+- `--device auto|cpu|cuda` en `gpt_train` y `gpt_chat`: entrenamiento GPU completo (backward, clipping, AdamW, evaluación y checkpoints/reanudación) y generación GPU, con error explícito si se pide CUDA sin soporte.
+- `TrainingMonitor` (`src/monitor.rs`): EMA de pérdida con desviación estándar, detección de NaN/Inf y picos, límite de norma de gradientes, divergencia de validación y colapso de entropía, con `SkipStep`, `Rollback`, `EarlyStop` y `Abort`.
+- Entropía de la softmax final: helper CPU `mean_softmax_entropy` y kernel CUDA `softmax_entropy_rows_f32`, con test de paridad.
+- Rollback del monitor al último checkpoint de disco con reducción del learning rate, y early stopping por validación/entropía en `gpt_train`.
+- `AdamW::moments`/`moments_mut`, `set_learning_rate` y sincronización de momentos GPU↔host para reanudar AdamW sin reiniciar contadores.
 - CUDA backward end-to-end: activations stay resident in VRAM through an `ActivationTape`, and gradients are accumulated in per-parameter device buffers with the same canonical order as the CPU model.
 - CUDA kernels for linear backward (transposed cuBLAS), GELU, LayerNorm, causal attention, cross-entropy with mask, embedding scatter-add, accumulation and in-place scaling.
 - `CudaOptimizerState`: AdamW moments resident in VRAM, operating directly on `CudaGPT` parameters and gradients, plus global gradient norm and clipping.
@@ -34,7 +39,8 @@
 
 ### Notes
 - CUDA inference includes full GPT forward, TransformerBlock execution and autoregressive generation; the generation path still transfers logits to host for sampling and recomputes the full context per generated token (no KV cache yet).
-- `gpt_train` and `gpt_chat` do not expose `--device cuda` yet; GPU training and inference are available through the `CudaGPT`/`CudaOptimizerState` API.
+- `gpt_train` and `gpt_chat` accept `--device auto|cpu|cuda`; CUDA is used only when built with `--features cuda` and a device is available.
+- The training monitor checks loss and gradients every step, and validation/entropy every `--eval-every`; rollbacks restore the last on-disk checkpoint.
 
 ## [v0.1.11] - 2026-11-28
 

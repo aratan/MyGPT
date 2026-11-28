@@ -11,7 +11,7 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA; el CLI todavía no expone `--device cuda`. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente el Driver API, NVRTC y cuBLAS, y compila kernels CUDA C en
@@ -175,7 +175,8 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 - La inferencia CPU sigue disponible como referencia y fallback.
 - El entrenamiento GPU mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM; solo salen de la GPU el escalar de pérdida y, explícitamente, los checkpoints.
 - La generación descarga logits para sampling host y recalcula el contexto completo en cada paso. KV cache y sampling residente en GPU siguen pendientes.
-- `gpt_train`/`gpt_chat` aún no aceptan `--device`; el entrenamiento y la inferencia GPU se usan desde la API (`CudaGPT`, `CudaOptimizerState`).
+- `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. `auto` usa CUDA si el binario se compiló con `--features cuda` y hay dispositivo; `cuda` falla de forma explícita si no está disponible (nunca hay fallback silencioso).
+- El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
 
 ## 6. Compilación
 
@@ -521,6 +522,27 @@ Batch efectivo grande sin multiplicar la memoria de activaciones:
 ./target/release/gpt_train ... --batch-size 2 --grad-accum 8
 ```
 
+Entrenamiento en GPU (requiere `cargo build --release --features cuda`):
+
+```bash
+./target/release/gpt_train \
+  --corpus artifacts/synthetic.txt --tokenizer artifacts/tokenizer.bpe \
+  --device cuda --steps 200 --batch-size 4 --context-length 64 \
+  --eval-every 25 --save-every 50 \
+  --output-model artifacts/model.bin \
+  --output-optimizer artifacts/model_adamw.bin \
+  --output-state artifacts/model.bin.data
+```
+
+El monitor está activo por defecto y se puede ajustar o desactivar:
+
+```bash
+./target/release/gpt_train ... --loss-sigma 4.0 --grad-limit 10.0 \
+  --min-entropy-ratio 0.05 --early-stop-patience 3 --max-rollbacks 3
+# o desactivarlo:
+./target/release/gpt_train ... --no-monitor
+```
+
 | Opción | Defecto | Descripción |
 |---|---|---|
 | `--corpus`, `--tokenizer` | obligatorios al empezar | Datos de entrenamiento |
@@ -532,6 +554,10 @@ Batch efectivo grande sin multiplicar la memoria de activaciones:
 | `--embedding-dim`, `--num-heads`, `--num-layers`, `--mlp-hidden-dim` | `256/4/4/1024` | Arquitectura (solo desde cero) |
 | `--max-seq-len` | `128` | Longitud máxima (≤ 256) |
 | `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización |
+| `--device` | `cpu` | `auto`, `cpu` o `cuda` |
+| `--loss-sigma`, `--grad-limit` | `4.0/10.0` | Umbrales del monitor |
+| `--min-entropy-ratio`, `--early-stop-patience`, `--max-rollbacks` | `0.05/3/3` | Parada de emergencia |
+| `--no-monitor` | desactivado | Desactiva el monitor |
 | `--eval-every`, `--save-every` | `10/50` | Evaluación y checkpoints; `0` desactiva |
 | `--overwrite` | desactivado | Permite reemplazar salidas |
 
@@ -590,6 +616,7 @@ Ver la traza interna en terminal o en HTML:
 | Opción | Defecto | Descripción |
 |---|---|---|
 | `--model`, `--tokenizer` | obligatorios | Checkpoint y vocabulario |
+| `--device` | `cpu` | `auto`, `cpu` o `cuda`; los análisis y la traza usan la referencia CPU |
 | `--mode` | `chat` | `chat` o `completion` |
 | `--strategy` | `greedy` | `greedy` o `sampling` |
 | `--temperature` | `1.0` | Temperatura de muestreo |
@@ -699,10 +726,10 @@ Se comprobó además:
 
 - El backend CUDA experimental ofrece operaciones FP32 residentes en VRAM
   (embeddings, linear/cuBLAS, bias, embeddings posicionales, elementwise,
-  softmax, LayerNorm, GELU, backward y AdamW). `CudaGPT` ejecuta forward,
-  loss, backward y actualización de pesos en GPU mediante la API. Sin embargo,
-  `gpt_train` y `gpt_chat` todavía no seleccionan dispositivo: el CLI sigue
-  ejecutándose en CPU. La validación física en una RTX 4060 Laptop confirma
+  softmax, entropía, LayerNorm, GELU, backward y AdamW). `CudaGPT` ejecuta
+  forward, loss, backward y entrenamiento en GPU, y `gpt_train`/`gpt_chat`
+  lo seleccionan con `--device cuda` cuando el binario se compila con
+  `--features cuda`. La validación física en una RTX 4060 Laptop confirma
   los kernels y la paridad CPU/CUDA; la CI host no la sustituye.
 - No hay precisión mixta (fp16/bf16). La acumulación de gradientes sí está
   disponible (`--grad-accum`) para aumentar el batch efectivo sin multiplicar
@@ -714,6 +741,11 @@ Se comprobó además:
   la lógica de aplicación permanece en Rust y CUDA se limita a kernels del backend.
 - `gpt_train` no captura Ctrl+C; usa `--save-every` para checkpoints
   periódicos.
+- Los rollbacks del monitor restauran el último checkpoint escrito en disco;
+  con `--save-every 0` no hay checkpoint al que volver y solo se descarta el
+  paso. Consulta `docs/TRAINING-MONITOR.md`.
+- La monitorización de entropía y validación se ejecuta con `--eval-every`;
+  con `--eval-every 0` solo se comprueban pérdida y gradientes por paso.
 
 ## 13. Licencia
 

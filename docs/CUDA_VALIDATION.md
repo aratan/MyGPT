@@ -67,7 +67,15 @@ Si una prueba CUDA indica que no hay dispositivo o se omite, revisar primero el 
 - Inferencia con `artifacts/model.bin`: logits máximos `1.073e-6` de diferencia y generación greedy idéntica a CPU.
 - Entrenamiento con `data/synthetic.txt` (vocab 512, dim 64, 2 capas, contexto 32, batch 2): pérdida `6.26 → 5.07` en 20 pasos, ~13 000 tokens/s por paso tras el calentamiento.
 
-La generación actual todavía no dispone de KV cache ni sampling residente en GPU. `gpt_train` y `gpt_chat` aún no aceptan `--device`, así que estos resultados se obtienen desde la API y los tests.
+La generación actual todavía no dispone de KV cache ni sampling residente en GPU.
+
+Validación del CLI en la misma RTX 4060 Laptop (modelo de 2 capas, dim 64, contexto 32, batch 2):
+
+- `gpt_train --device cuda`: 4 pasos con evaluación y checkpoints; pérdida `6.25 → 6.11`, entropía softmax `6.23` nats, AdamW total 4.
+- Reanudación `--resume ... --device cuda`: importa los momentos AdamW (paso 4) y continúa en el paso 5 con pérdida `5.86`.
+- `gpt_chat --device cuda --prompt ...`: generación GPU idéntica a la ruta CPU.
+- `--device auto` selecciona CUDA en esta máquina; `--device cuda` sin `--features cuda` devuelve un error explícito.
+- Monitor: con `--lr 2.0 --grad-limit 1000 --save-every 1` se observaron rollbacks al checkpoint y aborto tras superar `--max-rollbacks`; con la configuración normal no se activó ningún falso positivo en 4 pasos.
 
 ## 5. Datos que deben registrarse en la prueba RTX 4060
 

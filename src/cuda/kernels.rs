@@ -624,6 +624,52 @@ impl CudaKernelModule {
         }
     }
 
+    /// Entropía de la softmax por fila, escrita en un buffer de `rows` valores.
+    pub fn softmax_entropy_rows(
+        &self,
+        input: &CudaBuffer,
+        output: &mut CudaBuffer,
+        rows: usize,
+        columns: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let total = rows
+            .checked_mul(columns)
+            .ok_or_else(|| Error::new("Dimensiones de entropía fuera de rango"))?;
+        if rows == 0 || columns < 2 || input.len < total || output.len < rows {
+            return Err(Error::new(
+                "Buffers o dimensiones incompatibles en entropía CUDA",
+            ));
+        }
+        self.validate_contexts(&[input, output], stream)?;
+        let mut input_arg = input.pointer;
+        let mut output_arg = output.pointer;
+        let mut rows_arg = u64::try_from(rows).map_err(|_| Error::new("Filas fuera de rango"))?;
+        let mut columns_arg =
+            u64::try_from(columns).map_err(|_| Error::new("Columnas fuera de rango"))?;
+        let mut args = [
+            (&mut input_arg as *mut u64).cast::<c_void>(),
+            (&mut output_arg as *mut u64).cast::<c_void>(),
+            (&mut rows_arg as *mut u64).cast::<c_void>(),
+            (&mut columns_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("softmax_entropy_rows_f32")?;
+        unsafe {
+            kernel.launch(
+                [
+                    u32::try_from(rows)
+                        .map_err(|_| Error::new("Grid de entropía fuera de rango"))?,
+                    1,
+                    1,
+                ],
+                [256, 1, 1],
+                256 * 2 * 4,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
     /// LayerNorm por fila: (x - mean) / sqrt(var + epsilon) * gamma + beta.
     pub fn layer_norm_rows(
         &self,
@@ -1512,6 +1558,49 @@ extern "C" __global__ void softmax_rows_f32(
     float denominator = sums[0];
     for (unsigned long long col = tid; col < columns; col += blockDim.x)
         output[row * columns + col] /= denominator;
+}
+extern "C" __global__ void softmax_entropy_rows_f32(
+    const float* input, float* output, unsigned long long rows, unsigned long long columns
+) {
+    unsigned long long row = blockIdx.x;
+    if (row >= rows) return;
+    extern __shared__ float shared[];
+    float* maxima = shared;
+    float* sums = shared + blockDim.x;
+    unsigned int tid = threadIdx.x;
+    float local_max = -3.402823466e+38F;
+    for (unsigned long long col = tid; col < columns; col += blockDim.x)
+        local_max = fmaxf(local_max, input[row * columns + col]);
+    maxima[tid] = local_max;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) maxima[tid] = fmaxf(maxima[tid], maxima[tid + stride]);
+        __syncthreads();
+    }
+    float row_max = maxima[0];
+    float local_sum = 0.0f;
+    for (unsigned long long col = tid; col < columns; col += blockDim.x)
+        local_sum += expf(input[row * columns + col] - row_max);
+    sums[tid] = local_sum;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        __syncthreads();
+    }
+    float denominator = sums[0];
+    float local_weighted = 0.0f;
+    for (unsigned long long col = tid; col < columns; col += blockDim.x) {
+        float shifted = input[row * columns + col] - row_max;
+        local_weighted += (expf(shifted) / denominator) * shifted;
+    }
+    __syncthreads();
+    sums[tid] = local_weighted;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) output[row] = logf(denominator) - sums[0];
 }
 extern "C" __global__ void layer_norm_rows_f32(
     const float* input, const float* gamma, const float* beta, float* output,

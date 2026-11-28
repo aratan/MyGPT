@@ -22,7 +22,8 @@ La integración CUDA es optativa mediante `--features cuda` y actualmente solo s
 | Backward de bloque y GPT completo | Implementado |
 | Clipping y AdamW con estado residente | Implementados (`CudaOptimizerState`) |
 | Entrenamiento e inferencia GPU | Implementados a nivel de API |
-| Selección de dispositivo en `gpt_train`/`gpt_chat` | Pendiente |
+| Selección de dispositivo en `gpt_train`/`gpt_chat` | Implementada (`--device`) |
+| Monitor de entrenamiento y parada de emergencia | Implementado (`TrainingMonitor`) |
 
 ## Diseño
 

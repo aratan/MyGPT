@@ -1,7 +1,9 @@
 use mini_gpt::adamw::{clip_gradients, AdamW, AdamWConfig};
 use mini_gpt::data::{split_corpus_utf8, TextDataLoader};
 use mini_gpt::inference::{evaluate_continuation, top_token_probabilities};
-use mini_gpt::loss::{cross_entropy, cross_entropy_backward, perplexity, shift_tokens};
+use mini_gpt::loss::{
+    cross_entropy, cross_entropy_backward, mean_softmax_entropy, perplexity, shift_tokens,
+};
 use mini_gpt::{BpeTokenizer, GenerationConfig, SamplingStrategy, StopCondition, Tensor, GPT};
 use std::path::PathBuf;
 
@@ -269,6 +271,21 @@ fn activation_trace_reports_attention_and_logit_lens() {
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("const DATA = {"));
     assert!(html.contains("\"tokens\":[1,2,3,4,5]"));
+}
+
+#[test]
+fn softmax_entropy_reports_uniform_and_collapsed_distributions() {
+    let uniform = Tensor::new(vec![1, 1, 4], vec![0.0; 4]).unwrap();
+    let entropy = mean_softmax_entropy(&uniform, &[]).unwrap();
+    assert!((entropy - 4.0f32.ln()).abs() < 1.0e-6);
+
+    let peaked = Tensor::new(vec![1, 1, 4], vec![100.0, 0.0, 0.0, 0.0]).unwrap();
+    assert!(mean_softmax_entropy(&peaked, &[]).unwrap() < 1.0e-5);
+
+    let batch = Tensor::new(vec![2, 1, 4], vec![0.0; 8]).unwrap();
+    let masked = mean_softmax_entropy(&batch, &[1, 0]).unwrap();
+    assert!((masked - 4.0f32.ln()).abs() < 1.0e-6);
+    assert!(mean_softmax_entropy(&batch, &[0, 0]).is_err());
 }
 
 #[test]

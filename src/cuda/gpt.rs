@@ -113,6 +113,110 @@ impl CudaGPT {
         self.gradients.get_mut(index)
     }
 
+    /// Escala los gradientes residentes (promedio de micro-batches).
+    pub fn scale_gradients(&mut self, backend: &CudaBackend, factor: f32) -> Result<()> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(Error::new(
+                "El factor de escala de gradientes debe ser finito y positivo",
+            ));
+        }
+        for gradient in &mut self.gradients {
+            backend.scale_in_place(gradient, factor)?;
+        }
+        Ok(())
+    }
+
+    /// Entropía media de la softmax final en posiciones válidas. Sirve para
+    /// detectar el colapso hacia tokens repetitivos en secuencias de chat.
+    pub fn softmax_entropy(
+        &self,
+        backend: &CudaBackend,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        mask: Option<&[u8]>,
+    ) -> Result<f32> {
+        let positions = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| Error::new("batch_size * seq_len excede usize"))?;
+        let valid: Vec<bool> = match mask {
+            None => vec![true; positions],
+            Some(values) => {
+                if values.len() != positions {
+                    return Err(Error::new(
+                        "mask debe contener batch_size * seq_len elementos",
+                    ));
+                }
+                if values.iter().any(|&value| value > 1) {
+                    return Err(Error::new("Los valores de la máscara deben ser 0 o 1"));
+                }
+                values.iter().map(|&value| value != 0).collect()
+            }
+        };
+        let logits = self.forward(backend, token_ids, batch_size, seq_len)?;
+        let entropies = backend.softmax_entropy_rows(&logits)?;
+        let mut total = 0.0f64;
+        let mut count = 0usize;
+        for (entropy, &keep) in entropies.iter().zip(&valid) {
+            if keep {
+                total += f64::from(*entropy);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Err(Error::new("La entropía requiere posiciones válidas"));
+        }
+        Ok((total / count as f64) as f32)
+    }
+
+    /// Pérdida cross-entropy del forward actual sin ejecutar backward.
+    pub fn cross_entropy_loss(
+        &self,
+        backend: &CudaBackend,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        targets: &[u32],
+        mask: Option<&[u8]>,
+    ) -> Result<f32> {
+        let positions = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| Error::new("batch_size * seq_len excede usize"))?;
+        if targets.len() != positions {
+            return Err(Error::new(
+                "targets debe contener batch_size * seq_len elementos",
+            ));
+        }
+        if targets.iter().any(|&id| id as usize >= self.vocab_size) {
+            return Err(Error::new("Target token ID fuera del vocabulario"));
+        }
+        let valid_positions = match mask {
+            Some(values) => {
+                if values.len() != positions {
+                    return Err(Error::new(
+                        "mask debe contener batch_size * seq_len elementos",
+                    ));
+                }
+                if values.iter().any(|&value| value > 1) {
+                    return Err(Error::new("Los valores de la máscara deben ser 0 o 1"));
+                }
+                values.iter().filter(|&&value| value != 0).count()
+            }
+            None => positions,
+        };
+        if valid_positions == 0 {
+            return Err(Error::new("Se requiere al menos una posición válida"));
+        }
+        let logits = self.forward(backend, token_ids, batch_size, seq_len)?;
+        let mask_tensor = match mask {
+            Some(values) => Some(backend.upload_mask(values)?),
+            None => None,
+        };
+        backend
+            .cross_entropy(&logits, targets, mask_tensor.as_ref(), valid_positions)
+            .map(|(loss, _)| loss)
+    }
+
     /// Pone a cero todos los gradientes residentes antes de acumular un paso.
     pub fn zero_grad(&mut self, backend: &CudaBackend) -> Result<()> {
         for gradient in &mut self.gradients {
@@ -478,6 +582,28 @@ fn accumulate(
 mod tests {
     use super::*;
     use crate::gpt::{SamplingStrategy, GPT};
+
+    #[test]
+    fn cuda_softmax_entropy_matches_cpu_when_cuda_is_available() {
+        let runtime = match super::super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let model = GPT::new(32, 8, 2, 2, 16, 8, 77, 1.0e-5).unwrap();
+        let gpu_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let tokens = [1u32, 4, 7, 2, 9];
+        let mask = [1u8; 5];
+        let cpu_logits = model.forward(&tokens, 1, tokens.len()).unwrap();
+        let expected = crate::loss::mean_softmax_entropy(&cpu_logits, &mask).unwrap();
+        let actual = gpu_model
+            .softmax_entropy(&backend, &tokens, 1, tokens.len(), Some(&mask))
+            .unwrap();
+        assert!(
+            (expected - actual).abs() < 1.0e-4,
+            "entropía CPU {expected} != CUDA {actual}"
+        );
+    }
 
     #[test]
     fn complete_gpt_forward_matches_cpu_when_cuda_is_available() {

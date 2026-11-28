@@ -199,6 +199,18 @@ impl AdamW {
         &self.config
     }
 
+    /// Cambia el learning rate conservando momentos y contador de pasos.
+    /// Se usa tras un rollback del monitor de entrenamiento.
+    pub fn set_learning_rate(&mut self, learning_rate: f32) -> Result<()> {
+        if !learning_rate.is_finite() || learning_rate <= 0.0 {
+            return Err(Error::new(
+                "El learning rate de AdamW debe ser finito y positivo",
+            ));
+        }
+        self.config.learning_rate = learning_rate;
+        Ok(())
+    }
+
     pub fn step_count(&self) -> usize {
         self.step_count
     }
@@ -209,6 +221,23 @@ impl AdamW {
 
     pub fn state_count(&self) -> usize {
         self.states.len()
+    }
+
+    /// Momentos del parámetro indicado, para sincronizar con un backend GPU.
+    pub fn moments(&self, index: usize) -> Option<(&[f32], &[f32])> {
+        let state = self.states.get(index)?;
+        Some((&state.first_moment, &state.second_moment))
+    }
+
+    /// Momentos mutables del parámetro indicado (importación desde GPU).
+    pub fn moments_mut(&mut self, index: usize) -> Option<(&mut [f32], &mut [f32])> {
+        let state = self.states.get_mut(index)?;
+        Some((&mut state.first_moment, &mut state.second_moment))
+    }
+
+    /// Fija el contador de pasos (restauración de un estado externo).
+    pub fn set_step_count(&mut self, step_count: usize) {
+        self.step_count = step_count;
     }
 
     fn validate_before_step(&self, model: &GPT) -> Result<()> {

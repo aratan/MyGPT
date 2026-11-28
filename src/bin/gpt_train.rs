@@ -1,11 +1,18 @@
 use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
 use mini_gpt::cli;
-use mini_gpt::data::{read_utf8_file, split_corpus_utf8, TextDataLoader};
-use mini_gpt::loss::{cross_entropy, perplexity};
+use mini_gpt::data::{read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader};
+use mini_gpt::device::{self, Device, DevicePreference};
+use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
+use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
 use mini_gpt::training_state::{load_training_state, save_training_state, TrainingState};
 use mini_gpt::{Error, Result, Tensor, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::cuda::tensor::CudaBackend;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::cuda::{CudaGPT, CudaOptimizerState, CudaRuntime};
 
 struct CheckpointPaths {
     model: PathBuf,
@@ -63,7 +70,8 @@ fn print_help() {
            --batch-size <N>         Tamaño de batch (defecto: 2)\n\
            --grad-accum <N>         Micro-batches acumulados por paso (defecto: 1)\n\
            --context-length <N>     Tokens por secuencia (defecto: 128)\n\
-           --seed <N>               Semilla de datos (defecto: 42)\n\n\
+           --seed <N>               Semilla de datos (defecto: 42)\n\
+           --device <modo>          auto, cpu o cuda (defecto: cpu)\n\n\
          Arquitectura, solo desde cero:\n\
            --embedding-dim <N>      Defecto: 256\n\
            --num-heads <N>          Defecto: 4\n\
@@ -77,6 +85,13 @@ fn print_help() {
            --epsilon <x>            Defecto: 1e-8\n\
            --weight-decay <x>       Defecto: 0.01\n\
            --clip <x>               Norma global máxima (defecto: 1.0)\n\n\
+         Monitor y parada de emergencia:\n\
+           --no-monitor             Desactiva la monitorización\n\
+           --loss-sigma <N>         Desviaciones para pico de pérdida (defecto: 4.0)\n\
+           --grad-limit <x>         Norma anómala de gradientes (defecto: 10.0)\n\
+           --min-entropy-ratio <x>  Entropía mínima / ln(vocab) (defecto: 0.05)\n\
+           --early-stop-patience <N> Evaluaciones divergentes (defecto: 3)\n\
+           --max-rollbacks <N>      Rollbacks antes de abortar (defecto: 3)\n\n\
          Registro y checkpoints:\n\
            --save-every <N>         Guardar cada N pasos; 0 desactiva (defecto: 50)\n\
            --eval-every <N>         Evaluar cada N pasos; 0 desactiva (defecto: 10)\n\
@@ -88,6 +103,7 @@ fn print_help() {
            --optimizer <ruta>       AdamW de entrada al reanudar\n\
            --overwrite             Autoriza sobrescribir salidas\n\
            --help                  Muestra esta ayuda\n\n\
+         Los rollbacks restauran el último checkpoint escrito en disco.\n\
          Por defecto no se sobrescribe el checkpoint de entrada: se crea *_next.bin."
     );
 }
@@ -113,6 +129,232 @@ fn evaluate_subset(loader: &mut TextDataLoader, model: &GPT, max_samples: usize)
     Ok(loss_sum / tokens as f64)
 }
 
+/// Entrenador con el mismo bucle para CPU y GPU. En CUDA conserva además el
+/// modelo host y el AdamW host como destinos de checkpoint explícitos.
+enum Trainer {
+    Cpu {
+        model: GPT,
+        optimizer: AdamW,
+    },
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    Cuda {
+        _runtime: CudaRuntime,
+        backend: CudaBackend,
+        model: CudaGPT,
+        optimizer: CudaOptimizerState,
+        host_model: GPT,
+        host_optimizer: AdamW,
+    },
+}
+
+impl Trainer {
+    fn parameter_count(&self) -> usize {
+        match self {
+            Self::Cpu { model, .. } => model.parameter_count().total(),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { host_model, .. } => host_model.parameter_count().total(),
+        }
+    }
+
+    fn step_count(&self) -> usize {
+        match self {
+            Self::Cpu { optimizer, .. } => optimizer.step_count(),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { optimizer, .. } => optimizer.step_count(),
+        }
+    }
+
+    fn zero_grad(&mut self) -> Result<()> {
+        match self {
+            Self::Cpu { model, .. } => {
+                model.zero_grad();
+                Ok(())
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => model.zero_grad(backend),
+        }
+    }
+
+    fn backward(&mut self, batch: &SequenceBatch) -> Result<f32> {
+        match self {
+            Self::Cpu { model, .. } => model.backward(
+                &batch.inputs,
+                batch.batch_size,
+                batch.seq_len,
+                &batch.targets,
+                &batch.mask,
+            ),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => model.backward(
+                backend,
+                &batch.inputs,
+                batch.batch_size,
+                batch.seq_len,
+                &batch.targets,
+                Some(&batch.mask),
+            ),
+        }
+    }
+
+    fn scale_gradients(&mut self, factor: f32) -> Result<()> {
+        match self {
+            Self::Cpu { model, .. } => scale_gradients(model, factor),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => model.scale_gradients(backend, factor),
+        }
+    }
+
+    fn clip_gradients(&mut self, max_norm: f64) -> Result<f64> {
+        match self {
+            Self::Cpu { model, .. } => clip_gradients(model, max_norm),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda {
+                backend,
+                model,
+                optimizer,
+                ..
+            } => optimizer.clip_gradients(backend, model, max_norm),
+        }
+    }
+
+    fn step(&mut self, config: AdamWConfig) -> Result<()> {
+        match self {
+            Self::Cpu { model, optimizer } => optimizer.step(model),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda {
+                backend,
+                model,
+                optimizer,
+                ..
+            } => optimizer.step(backend, model, config),
+        }
+    }
+
+    fn evaluate(&mut self, loader: &mut TextDataLoader, max_samples: usize) -> Result<f64> {
+        match self {
+            Self::Cpu { model, .. } => evaluate_subset(loader, model, max_samples),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => {
+                evaluate_subset_cuda(loader, backend, model, max_samples)
+            }
+        }
+    }
+
+    fn softmax_entropy(&mut self, batch: &SequenceBatch) -> Result<f32> {
+        match self {
+            Self::Cpu { model, .. } => {
+                let logits = model.forward(&batch.inputs, batch.batch_size, batch.seq_len)?;
+                mean_softmax_entropy(&logits, &batch.mask)
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => model.softmax_entropy(
+                backend,
+                &batch.inputs,
+                batch.batch_size,
+                batch.seq_len,
+                Some(&batch.mask),
+            ),
+        }
+    }
+
+    fn output_weight(&self) -> Result<f32> {
+        match self {
+            Self::Cpu { model, .. } => model.output_weights().at(&[0, 0]),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { host_model, .. } => host_model.output_weights().at(&[0, 0]),
+        }
+    }
+
+    /// Guarda un checkpoint compatible con la ruta CPU. En CUDA sincroniza
+    /// pesos y momentos una sola vez, fuera del bucle de entrenamiento.
+    fn save(&mut self, model_path: &Path, optimizer_path: &Path) -> Result<()> {
+        match self {
+            Self::Cpu { model, optimizer } => {
+                model.save(model_path)?;
+                optimizer.save(optimizer_path)
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda {
+                backend,
+                model,
+                optimizer,
+                host_model,
+                host_optimizer,
+                ..
+            } => {
+                model.copy_parameters_to_cpu(backend, host_model)?;
+                optimizer.export_to_adamw(backend, host_optimizer)?;
+                host_model.save(model_path)?;
+                host_optimizer.save(optimizer_path)
+            }
+        }
+    }
+}
+
+fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer> {
+    match device {
+        Device::Cpu => Ok(Trainer::Cpu { model, optimizer }),
+        Device::Cuda => {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            {
+                let runtime = CudaRuntime::discover()?;
+                let backend = CudaBackend::new(&runtime, 0)?;
+                let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
+                let gpu_optimizer =
+                    CudaOptimizerState::from_adamw(&backend, &gpu_model, &optimizer)?;
+                Ok(Trainer::Cuda {
+                    _runtime: runtime,
+                    backend,
+                    model: gpu_model,
+                    optimizer: gpu_optimizer,
+                    host_model: model,
+                    host_optimizer: optimizer,
+                })
+            }
+            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+            {
+                let _ = (model, optimizer);
+                Err(Error::new(
+                    "CUDA no está disponible en este binario; recompila con --features cuda",
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn evaluate_subset_cuda(
+    loader: &mut TextDataLoader,
+    backend: &CudaBackend,
+    model: &CudaGPT,
+    max_samples: usize,
+) -> Result<f64> {
+    loader.reset_validation();
+    let mut loss_sum = 0.0f64;
+    let mut tokens = 0usize;
+    let mut samples = 0usize;
+    while samples < max_samples {
+        let Some(batch) = loader.next_validation_batch() else {
+            break;
+        };
+        let loss = model.cross_entropy_loss(
+            backend,
+            &batch.inputs,
+            batch.batch_size,
+            batch.seq_len,
+            &batch.targets,
+            Some(&batch.mask),
+        )?;
+        loss_sum += f64::from(loss) * batch.real_tokens as f64;
+        tokens += batch.real_tokens;
+        samples += batch.batch_size;
+    }
+    if tokens == 0 {
+        return Err(Error::new("No hay muestras de validación disponibles"));
+    }
+    Ok(loss_sum / tokens as f64)
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("Error: {error}");
@@ -128,8 +370,14 @@ fn run() -> Result<()> {
     }
     cli::validate(
         &args,
-        &["--help", "--overwrite"],
+        &["--help", "--overwrite", "--no-monitor"],
         &[
+            "--device",
+            "--loss-sigma",
+            "--grad-limit",
+            "--min-entropy-ratio",
+            "--early-stop-patience",
+            "--max-rollbacks",
             "--corpus",
             "--tokenizer",
             "--resume",
@@ -176,6 +424,18 @@ fn run() -> Result<()> {
     if !clipping.is_finite() || clipping <= 0.0 {
         return Err(Error::new("--clip debe ser positivo"));
     }
+    let device = device::resolve(DevicePreference::parse(&cli::value(
+        &args, "--device", "cpu",
+    )?)?)?;
+    let monitor_enabled = !cli::has(&args, "--no-monitor");
+    let monitor_config = TrainingMonitorConfig {
+        loss_sigma_threshold: cli::float_value(&args, "--loss-sigma", 4.0)?,
+        gradient_norm_limit: f64::from(cli::float_value(&args, "--grad-limit", 10.0)?),
+        min_entropy_ratio: cli::float_value(&args, "--min-entropy-ratio", 0.05)?,
+        early_stopping_patience: cli::size_value(&args, "--early-stop-patience", 3, 1)?,
+        max_rollbacks: cli::size_value(&args, "--max-rollbacks", 3, 1)?,
+        ..TrainingMonitorConfig::default()
+    };
 
     let mut output = if is_resume {
         next_paths(Path::new(&resume))
@@ -239,7 +499,7 @@ fn run() -> Result<()> {
     };
 
     let tokenizer = mini_gpt::BpeTokenizer::load(Path::new(&tokenizer_path))?;
-    let mut model = if is_resume {
+    let model = if is_resume {
         GPT::load(Path::new(&resume))?
     } else {
         GPT::new(
@@ -262,7 +522,7 @@ fn run() -> Result<()> {
         ));
     }
 
-    let mut optimizer = if is_resume {
+    let optimizer = if is_resume {
         let optimizer_path = cli::value(
             &args,
             "--optimizer",
@@ -325,23 +585,42 @@ fn run() -> Result<()> {
     let mut session_tokens = 0usize;
     let mut completed = 0usize;
     let mut last_loss = 0.0f32;
-    let initial_parameter = model.output_weights().at(&[0, 0])?;
+    let mut training_config = *optimizer.config();
+    let mut monitor = if monitor_enabled {
+        Some(TrainingMonitor::new(
+            monitor_config,
+            training_config.learning_rate,
+        )?)
+    } else {
+        None
+    };
+    let mut trainer = build_trainer(device, model, optimizer)?;
+    let initial_parameter = trainer.output_weight()?;
     let start_time = Instant::now();
 
     println!(
-        "Modo: {}\nVocabulario: {}\nParámetros: {}\nPasos adicionales: {}\nBatch: {}; acumulación: {}; contexto: {}\nLearning rate: {}\nPaso inicial de AdamW: {}",
+        "Dispositivo: {}\nModo: {}\nVocabulario: {}\nParámetros: {}\nPasos adicionales: {}\nBatch: {}; acumulación: {}; contexto: {}\nLearning rate: {}\nPaso inicial de AdamW: {}",
+        device.label(),
         if is_resume { "reanudación" } else { "desde cero" },
         tokenizer.vocab_size(),
-        model.parameter_count().total(),
+        trainer.parameter_count(),
         additional_steps,
         batch_size,
         grad_accum,
         context_length,
-        optimizer.config().learning_rate,
-        optimizer.step_count()
+        training_config.learning_rate,
+        trainer.step_count()
     );
+    if monitor.is_some() {
+        println!(
+            "Monitor activo: pico > EMA + {:.1}σ, grad_norm > {:.2}, entropía mínima {:.1}% de ln(V)",
+            monitor_config.loss_sigma_threshold,
+            monitor_config.gradient_norm_limit,
+            monitor_config.min_entropy_ratio * 100.0
+        );
+    }
     if eval_every != 0 {
-        let initial_validation = evaluate_subset(&mut loader, &model, validation_samples)?;
+        let initial_validation = trainer.evaluate(&mut loader, validation_samples)?;
         println!("Validation Loss inicial: {initial_validation:.6}");
         println!(
             "Perplexity inicial: {:.6}",
@@ -349,9 +628,10 @@ fn run() -> Result<()> {
         );
     }
 
-    while completed < additional_steps {
+    let mut stop_reason: Option<String> = None;
+    while completed < additional_steps && stop_reason.is_none() {
         let step_start = Instant::now();
-        model.zero_grad();
+        trainer.zero_grad()?;
         let mut accumulated_loss = 0.0f64;
         let mut accumulated_tokens = 0usize;
         for _ in 0..grad_accum {
@@ -365,26 +645,68 @@ fn run() -> Result<()> {
                         .ok_or_else(|| Error::new("No hay más batches de entrenamiento"))?
                 }
             };
-            let loss = model.backward(
-                &batch.inputs,
-                batch.batch_size,
-                batch.seq_len,
-                &batch.targets,
-                &batch.mask,
-            )?;
-            if !loss.is_finite() {
-                return Err(Error::new("Entrenamiento detenido por valores no finitos"));
-            }
+            let loss = trainer.backward(&batch)?;
             accumulated_loss += f64::from(loss);
             accumulated_tokens += batch.real_tokens;
         }
-        scale_gradients(&mut model, 1.0 / grad_accum as f32)?;
+        trainer.scale_gradients(1.0 / grad_accum as f32)?;
         let loss = (accumulated_loss / grad_accum as f64) as f32;
-        let norm = clip_gradients(&mut model, clipping)?;
-        if !norm.is_finite() {
-            return Err(Error::new("Entrenamiento detenido por valores no finitos"));
+        let norm = match trainer.clip_gradients(clipping) {
+            Ok(norm) => norm,
+            Err(error) => {
+                if let Some(monitor) = monitor.as_mut() {
+                    match monitor.observe_step(loss, f64::INFINITY) {
+                        MonitorDecision::SkipStep { reason } => {
+                            println!("  Paso omitido sin actualizar pesos: {reason}");
+                            continue;
+                        }
+                        MonitorDecision::Abort { reason } => {
+                            return Err(Error::new(format!(
+                                "Entrenamiento abortado por el monitor: {reason}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if let Some(monitor) = monitor.as_mut() {
+            match monitor.observe_step(loss, norm) {
+                MonitorDecision::Continue => {}
+                MonitorDecision::SkipStep { reason } => {
+                    println!("  Paso omitido sin actualizar pesos: {reason}");
+                    continue;
+                }
+                MonitorDecision::Rollback {
+                    reason,
+                    learning_rate,
+                } => {
+                    println!("  ROLLBACK: {reason}. Nuevo learning rate: {learning_rate}");
+                    training_config.learning_rate = learning_rate;
+                    if output.model.exists() && output.optimizer.exists() {
+                        let restored = GPT::load(&output.model)?;
+                        let mut restored_optimizer = AdamW::load(&output.optimizer, &restored)?;
+                        restored_optimizer.set_learning_rate(learning_rate)?;
+                        trainer = build_trainer(device, restored, restored_optimizer)?;
+                        println!("  Restaurado checkpoint seguro: {}", output.model.display());
+                    } else {
+                        println!("  Sin checkpoint seguro en disco; se descarta el paso.");
+                    }
+                    continue;
+                }
+                MonitorDecision::EarlyStop { reason } => {
+                    stop_reason = Some(reason);
+                    break;
+                }
+                MonitorDecision::Abort { reason } => {
+                    return Err(Error::new(format!(
+                        "Entrenamiento abortado por el monitor: {reason}"
+                    )));
+                }
+            }
         }
-        optimizer.step(&mut model)?;
+        trainer.step(training_config)?;
         completed += 1;
         processed_tokens += accumulated_tokens;
         session_tokens += accumulated_tokens;
@@ -395,7 +717,7 @@ fn run() -> Result<()> {
         if completed % log_every == 0 || completed == additional_steps {
             println!(
                 "Paso {} (+{}): loss={:.6} perplexity={:.6} tokens/s={:.2} tiempo_paso={:.4}s total={:.2}s",
-                optimizer.step_count(),
+                trainer.step_count(),
                 completed,
                 loss,
                 perplexity(loss)?,
@@ -405,15 +727,39 @@ fn run() -> Result<()> {
             );
         }
         if eval_every != 0 && completed % eval_every == 0 {
-            let validation = evaluate_subset(&mut loader, &model, validation_samples)?;
-            println!(
-                "  Validation Loss: {validation:.6} perplexity={:.6}",
-                perplexity(validation as f32)?
-            );
+            let validation = trainer.evaluate(&mut loader, validation_samples)?;
+            let validation_perplexity = perplexity(validation as f32)?;
+            println!("  Validation Loss: {validation:.6} perplexity={validation_perplexity:.6}");
+            if let Some(monitor) = monitor.as_mut() {
+                match monitor.observe_validation(perplexity(loss)?, validation_perplexity) {
+                    MonitorDecision::EarlyStop { reason } => {
+                        println!("  EARLY STOP: {reason}");
+                        stop_reason = Some(reason);
+                    }
+                    MonitorDecision::Abort { reason } => {
+                        return Err(Error::new(format!(
+                            "Entrenamiento abortado por el monitor: {reason}"
+                        )));
+                    }
+                    _ => {}
+                }
+                if stop_reason.is_none() {
+                    loader.reset_validation();
+                    if let Some(batch) = loader.next_validation_batch() {
+                        let entropy = trainer.softmax_entropy(&batch)?;
+                        println!("  Entropía softmax final: {entropy:.4} nats");
+                        if let MonitorDecision::EarlyStop { reason } =
+                            monitor.observe_entropy(entropy, tokenizer.vocab_size())
+                        {
+                            println!("  EARLY STOP: {reason}");
+                            stop_reason = Some(reason);
+                        }
+                    }
+                }
+            }
         }
         if save_every != 0 && completed % save_every == 0 {
-            model.save(&output.model)?;
-            optimizer.save(&output.optimizer)?;
+            trainer.save(&output.model, &output.optimizer)?;
             save_training_state(
                 &output.state,
                 &TrainingState {
@@ -428,8 +774,10 @@ fn run() -> Result<()> {
         }
     }
 
-    model.save(&output.model)?;
-    optimizer.save(&output.optimizer)?;
+    if let Some(reason) = &stop_reason {
+        println!("Parada anticipada: {reason}");
+    }
+    trainer.save(&output.model, &output.optimizer)?;
     save_training_state(
         &output.state,
         &TrainingState {
@@ -440,20 +788,23 @@ fn run() -> Result<()> {
             data: loader.state(),
         },
     )?;
-    if initial_parameter == model.output_weights().at(&[0, 0])? && completed != 0 {
+    if initial_parameter == trainer.output_weight()? && completed != 0 {
         return Err(Error::new(
             "Los parámetros no cambiaron durante el entrenamiento",
         ));
     }
     if eval_every != 0 {
-        let validation = evaluate_subset(&mut loader, &model, validation_samples)?;
+        let validation = trainer.evaluate(&mut loader, validation_samples)?;
         println!("Validation Loss final: {validation:.6}");
         println!("Perplexity final: {:.6}", perplexity(validation as f32)?);
     }
     let elapsed = start_time.elapsed().as_secs_f64();
     println!("Última training loss: {last_loss:.6}");
     println!("Pasos adicionales completados: {completed}");
-    println!("Paso total de AdamW: {}", optimizer.step_count());
+    println!("Paso total de AdamW: {}", trainer.step_count());
+    if let Some(monitor) = &monitor {
+        println!("Rollbacks del monitor: {}", monitor.rollback_count());
+    }
     println!("Tiempo total: {elapsed:.2}s");
     println!(
         "Tokens/s medio: {:.2}",

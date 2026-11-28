@@ -448,6 +448,29 @@ impl CudaBackend {
         Ok(output)
     }
 
+    /// Entropía de la softmax de cada fila (nats). Devuelve `rows` valores.
+    /// Es una comprobación periódica: la descarga a host es pequeña y no forma
+    /// parte del bucle caliente.
+    pub fn softmax_entropy_rows(&self, input: &CudaTensor) -> Result<Vec<f32>> {
+        let columns = *input
+            .shape
+            .last()
+            .ok_or_else(|| Error::new("La entropía requiere al menos una dimensión"))?;
+        if columns < 2 || input.len() % columns != 0 {
+            return Err(Error::new("Shape incompatible para la entropía de softmax"));
+        }
+        let rows = input.len() / columns;
+        let mut output = self.zeros(vec![rows])?;
+        self.kernels.softmax_entropy_rows(
+            &input.buffer,
+            &mut output.buffer,
+            rows,
+            columns,
+            None,
+        )?;
+        Ok(self.to_host(&output)?.data().to_vec())
+    }
+
     /// LayerNorm sobre la última dimensión; gamma y beta deben tener shape [columns].
     pub fn layer_norm_last_dim(
         &self,

@@ -1,5 +1,6 @@
 use mini_gpt::chat_mode::{build_chat_prompt, parse_chat_mode, ChatMode};
 use mini_gpt::cli;
+use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::inference::{evaluate_continuation, top_token_probabilities, TokenProbability};
 use mini_gpt::{
     BpeTokenizer, Error, GenerationConfig, Result, SamplingStrategy, StopCondition, GPT,
@@ -7,6 +8,11 @@ use mini_gpt::{
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::cuda::tensor::CudaBackend;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::cuda::{CudaGPT, CudaRuntime};
 
 fn is_valid_utf8(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
@@ -196,6 +202,7 @@ fn print_help() {
          Uso: gpt_chat --model <checkpoint> --tokenizer <bpe> [opciones]\n\n\
            --model <ruta>          Modelo o checkpoint (obligatorio)\n\
            --tokenizer <ruta>      Vocabulario BPE (obligatorio)\n\
+           --device <modo>         auto, cpu o cuda (defecto: cpu)\n\
            --strategy <estrategia> greedy o sampling (defecto: greedy)\n\
            --temperature <x>       Temperatura para sampling (defecto: 1.0)\n\
            --max-tokens <N>        Máximo de tokens nuevos por turno (defecto: 16)\n\
@@ -239,6 +246,7 @@ fn run() -> Result<()> {
         &[
             "--model",
             "--tokenizer",
+            "--device",
             "--strategy",
             "--temperature",
             "--max-tokens",
@@ -324,6 +332,26 @@ fn run() -> Result<()> {
     if show_top > model.vocab_size() {
         return Err(Error::new("--show-top no puede superar el vocabulario"));
     }
+    let device = device::resolve(DevicePreference::parse(&cli::value(
+        &args, "--device", "cpu",
+    )?)?)?;
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let cuda = if device == Device::Cuda {
+        println!(
+            "Dispositivo de generación: CUDA (--show-top, --expected y --trace usan la referencia CPU)"
+        );
+        let runtime = CudaRuntime::discover()?;
+        let backend = CudaBackend::new(&runtime, 0)?;
+        let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
+        Some((runtime, backend, gpu_model))
+    } else {
+        None
+    };
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let cuda: Option<()> = {
+        let _ = device;
+        None
+    };
 
     let process_prompt =
         |input: &str, context: &mut Vec<u32>, config: &GenerationConfig| -> Result<Vec<u32>> {
@@ -365,6 +393,12 @@ fn run() -> Result<()> {
                 );
                 return Ok(Vec::new());
             }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            let generated = match cuda.as_ref() {
+                Some((_, backend, gpu_model)) => gpu_model.generate(backend, context, &config)?,
+                None => model.generate(context, &config)?,
+            };
+            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
             let generated = model.generate(context, &config)?;
             let text = tokenizer.decode(&generated)?;
             let printable = if is_valid_utf8(&text) {

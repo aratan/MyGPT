@@ -11,9 +11,10 @@
 
 use super::gpt::CudaGPT;
 use super::tensor::{CudaBackend, CudaTensor};
-use crate::adamw::AdamWConfig;
+use crate::adamw::{AdamW, AdamWConfig};
 use crate::error::{Error, Result};
 use crate::gpt::GPT;
+use crate::tensor::Tensor;
 
 /// Un parámetro y su estado de optimización residente en GPU.
 pub struct CudaParameterState {
@@ -257,6 +258,65 @@ impl CudaOptimizerState {
             second_moments,
             step_count: 0,
         })
+    }
+
+    /// Sube los momentos AdamW de un optimizador host y restaura su contador
+    /// de pasos, para reanudar entrenamiento CUDA sin reiniciar Adam.
+    pub fn from_adamw(backend: &CudaBackend, model: &CudaGPT, optimizer: &AdamW) -> Result<Self> {
+        if optimizer.parameter_count() != model.parameter_count_refs() {
+            return Err(Error::new(
+                "El estado AdamW host no coincide con el número de parámetros CUDA",
+            ));
+        }
+        let mut first_moments = Vec::with_capacity(optimizer.parameter_count());
+        let mut second_moments = Vec::with_capacity(optimizer.parameter_count());
+        for index in 0..optimizer.parameter_count() {
+            let (parameter, _) = model
+                .parameter(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} inexistente")))?;
+            let (first, second) = optimizer
+                .moments(index)
+                .ok_or_else(|| Error::new(format!("Momentos AdamW {index} inexistentes")))?;
+            let shape = parameter.shape().to_vec();
+            if first.len() != parameter.len() || second.len() != parameter.len() {
+                return Err(Error::new(format!(
+                    "Los momentos AdamW {index} no coinciden con el parámetro"
+                )));
+            }
+            first_moments.push(backend.upload(&Tensor::new(shape.clone(), first.to_vec())?)?);
+            second_moments.push(backend.upload(&Tensor::new(shape, second.to_vec())?)?);
+        }
+        Ok(Self {
+            first_moments,
+            second_moments,
+            step_count: optimizer.step_count(),
+        })
+    }
+
+    /// Exporta los momentos residentes y el contador de pasos a un AdamW host
+    /// para guardar un checkpoint compatible con la ruta CPU.
+    pub fn export_to_adamw(&self, backend: &CudaBackend, optimizer: &mut AdamW) -> Result<()> {
+        if optimizer.parameter_count() != self.first_moments.len() {
+            return Err(Error::new(
+                "El estado AdamW host no coincide con el número de parámetros CUDA",
+            ));
+        }
+        for index in 0..self.first_moments.len() {
+            let first = backend.to_host(&self.first_moments[index])?;
+            let second = backend.to_host(&self.second_moments[index])?;
+            let (host_first, host_second) = optimizer
+                .moments_mut(index)
+                .ok_or_else(|| Error::new(format!("Momentos AdamW {index} inexistentes")))?;
+            if host_first.len() != first.size() || host_second.len() != second.size() {
+                return Err(Error::new(format!(
+                    "Los momentos AdamW {index} no coinciden con el estado CUDA"
+                )));
+            }
+            host_first.copy_from_slice(first.data());
+            host_second.copy_from_slice(second.data());
+        }
+        optimizer.set_step_count(self.step_count);
+        Ok(())
     }
 
     /// Ejecuta un paso AdamW completo en GPU sobre los parámetros del modelo.
