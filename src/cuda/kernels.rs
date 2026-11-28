@@ -160,7 +160,7 @@ impl CudaKernelModule {
         id_buffer.copy_from_host(&encoded)?;
         let output_len = ids.len().checked_mul(embedding_dim)
             .ok_or_else(|| Error::new("Output embeddings fuera de rango"))?;
-        let mut output = context.allocate_f32(output_len)?;
+        let output = context.allocate_f32(output_len)?;
         let mut ids_ptr = id_buffer.pointer;
         let mut table_ptr = table.pointer;
         let mut output_ptr = output.pointer;
