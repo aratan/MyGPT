@@ -8,6 +8,8 @@ use std::time::Instant;
 const PROMPT_TOKENS: usize = 96;
 const NEW_TOKENS: usize = 96;
 const REPETITIONS: usize = 2;
+const DECODE_REPETITIONS: usize = 3;
+const DECODE_WARMUP_TOKENS: usize = 8;
 
 fn reference_recompute(model: &GPT, prompt: &[u32], config: &GenerationConfig) -> Result<usize> {
     let mut context = prompt.to_vec();
@@ -96,19 +98,33 @@ fn main() -> Result<()> {
         for (label, gpu_model) in models {
             let mut cache = gpu_model.new_kv_cache(&backend, 1)?;
             let context = prompt.clone();
+
+            // Calienta kernels y allocator fuera de la medición.
             let _ = gpu_model.forward_cached(&backend, &context, 1, context.len(), &mut cache)?;
-            // Evita medir trabajo CUDA que siga encolado fuera del intervalo.
-            backend.synchronize()?;
-            let decode_start = Instant::now();
-            for _ in 0..32 {
+            for _ in 0..DECODE_WARMUP_TOKENS {
                 let _ = gpu_model.forward_cached(&backend, &[1], 1, 1, &mut cache)?;
             }
             backend.synchronize()?;
-            let decode = decode_start.elapsed();
+
+            // Repite prefill + decode con la misma cache, sincronizando ambos
+            // extremos para incluir todo el trabajo encolado en cada muestra.
+            let mut decode_elapsed = std::time::Duration::ZERO;
+            for _ in 0..DECODE_REPETITIONS {
+                cache.clear();
+                let _ = gpu_model.forward_cached(&backend, &context, 1, context.len(), &mut cache)?;
+                backend.synchronize()?;
+                let decode_start = Instant::now();
+                for _ in 0..32 {
+                    let _ = gpu_model.forward_cached(&backend, &[1], 1, 1, &mut cache)?;
+                }
+                backend.synchronize()?;
+                decode_elapsed += decode_start.elapsed();
+            }
+            let measured_tokens = 32 * DECODE_REPETITIONS;
             println!(
-                "CUDA {label} decode: {:8.1} tok/s ({:?} para 32 tokens, sin sampling)",
-                32.0 / decode.as_secs_f64(),
-                decode
+                "CUDA {label} decode: {:8.1} tok/s ({:?} para {measured_tokens} tokens, {DECODE_REPETITIONS} repeticiones, sin sampling)",
+                measured_tokens as f64 / decode_elapsed.as_secs_f64(),
+                decode_elapsed
             );
             let _ = gpu_model.generate(&backend, &prompt, &config)?;
             let start = Instant::now();
