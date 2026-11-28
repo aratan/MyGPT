@@ -646,7 +646,7 @@ Cómputo extra en inferencia (profundidad recurrente, mismos pesos):
 ### 9.5 Flujo completo copiable
 
 ```bash
-cargo build --release
+cargo build --release --features cuda
 
 ./target/release/synth_data \
   --output artifacts/synthetic.txt --count 4000 --seed 42 --overwrite
@@ -657,7 +657,7 @@ cargo build --release
 
 ./target/release/gpt_train \
   --corpus artifacts/synthetic.txt --tokenizer artifacts/tokenizer.bpe \
-  --steps 300 --batch-size 4 --context-length 64 \
+  --device cuda --steps 300 --batch-size 4 --context-length 64 \
   --embedding-dim 128 --num-heads 4 --num-layers 2 --mlp-hidden-dim 256 \
   --max-seq-len 64 --eval-every 50 --save-every 100 \
   --output-model artifacts/model.bin \
@@ -684,25 +684,28 @@ cargo build --release
 
 ### 9.7 Descargar y verificar una release
 
-La release `v0.1.0` incluye los cuatro binarios para Linux x86_64. Se publican
-automáticamente al subir un tag `v*` (workflow `Release`).
+Consulta [Releases](https://github.com/aratan/MyGPT/releases) para seleccionar
+la versión publicada y sus artefactos. Las releases se generan automáticamente
+mediante el workflow `Release` al publicar un tag `v*`. No fijes una versión
+antigua en los comandos: sustituye `<VERSION>` por el tag que elijas.
 
 ```bash
-curl -LO https://github.com/aratan/MyGPT/releases/download/v0.1.0/mini-gpt-rust-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-curl -LO https://github.com/aratan/MyGPT/releases/download/v0.1.0/SHA256SUMS.txt
+curl -LO https://github.com/aratan/MyGPT/releases/download/<VERSION>/mini-gpt-rust-<VERSION>-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/aratan/MyGPT/releases/download/<VERSION>/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
 tar -xzf mini-gpt-rust-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 ./synth_data --help
 ```
 
 Si `sha256sum -c` responde `OK`, el paquete coincide con el publicado. Para
-otra versión, sustituye `v0.1.0` por su tag en ambas URLs.
+la versión elegida, sustituye `<VERSION>` por su tag en ambas URLs.
 
 
 ## 10. Estructura del proyecto
 
 ```text
 .
+├── docs/                 # CUDA, monitor de entrenamiento y Test-Time Compute
 ├── examples/
 │   └── matmul_bench.rs   # benchmark de matmul en CPU
 ├── src/
