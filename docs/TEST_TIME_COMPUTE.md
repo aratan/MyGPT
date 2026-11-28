@@ -75,8 +75,10 @@ recibe la suma de los gradientes de todos los ciclos.
 - La pérdida corresponde al forward con el mismo número de ciclos (test exacto).
 - Gradientes CPU/CUDA coinciden (< `5e-4`) con 3 ciclos; la pérdida baja en
   pasos de AdamW con `N = 2`.
-- En CUDA se retiene una cinta de activaciones por ciclo; `N` grande multiplica
-  la memoria de activaciones.
+- En CUDA, con más de un ciclo se usa gradient checkpointing: se guardan las
+  entradas de bloque/ciclo y se recomputa una cinta por bloque durante el
+  backward. La memoria de activaciones deja de crecer con las capas retenidas
+  completas, a cambio de un forward extra por bloque.
 
 La parada adaptativa actual sigue siendo por umbral de cambio de estado, no una
 puerta entrenada. Un halting aprendido (ACT) requiere parámetros nuevos,

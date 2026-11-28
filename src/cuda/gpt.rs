@@ -445,6 +445,125 @@ impl CudaGPT {
         self.backward_with_cycles(backend, token_ids, batch_size, seq_len, targets, mask, 1)
     }
 
+    /// Backward recurrente con gradient checkpointing.
+    ///
+    /// Solo retiene la entrada de cada bloque y ciclo; las activaciones se
+    /// recomputan bloque a bloque durante el backward. Cambia memoria de
+    /// O(ciclos x capas x activaciones) a O(ciclos x capas x hidden), a costa
+    /// de un forward extra por bloque.
+    #[allow(clippy::too_many_arguments)]
+    fn backward_checkpointed(
+        &mut self,
+        backend: &CudaBackend,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        targets: &[u32],
+        mask_tensor: Option<&CudaTensor>,
+        valid_positions: usize,
+        cycles: usize,
+    ) -> Result<f32> {
+        let Self {
+            vocab_size,
+            max_seq_len,
+            token_embeddings,
+            positional_embeddings,
+            blocks,
+            final_norm_gamma,
+            final_norm_beta,
+            epsilon,
+            output_weights,
+            gradients,
+            ..
+        } = self;
+
+        let embedded =
+            backend.embedding_lookup_batched(token_ids, batch_size, seq_len, token_embeddings)?;
+        let injection = backend.add_position_embeddings(&embedded, positional_embeddings)?;
+        let mut hidden = backend.copy(&injection)?;
+        let mut cycle_inputs: Vec<Vec<CudaTensor>> = Vec::with_capacity(cycles);
+        for cycle in 0..cycles {
+            if cycle > 0 {
+                hidden = backend.add(&hidden, &injection)?;
+            }
+            let mut block_inputs = Vec::with_capacity(blocks.len());
+            for block in blocks.iter() {
+                block_inputs.push(backend.copy(&hidden)?);
+                hidden = block.forward(backend, &hidden)?;
+            }
+            cycle_inputs.push(block_inputs);
+        }
+
+        let features =
+            backend.layer_norm_last_dim(&hidden, final_norm_gamma, final_norm_beta, *epsilon)?;
+        let logits = backend.linear(&features, output_weights)?;
+        let (loss, logits_gradient) =
+            backend.cross_entropy(&logits, targets, mask_tensor, valid_positions)?;
+        let (features_gradient, output_weights_gradient) =
+            backend.linear_backward(&features, output_weights, &logits_gradient)?;
+        let (final_input_gradient, final_gamma_gradient, final_beta_gradient) = backend
+            .layer_norm_backward_last_dim(
+                &hidden,
+                final_norm_gamma,
+                &features_gradient,
+                *epsilon,
+            )?;
+
+        let final_base = 2 + blocks.len() * BLOCK_PARAMETERS;
+        accumulate(backend, gradients, final_base, &final_gamma_gradient)?;
+        accumulate(backend, gradients, final_base + 1, &final_beta_gradient)?;
+        accumulate(backend, gradients, final_base + 2, &output_weights_gradient)?;
+
+        let embedding_dim = token_embeddings.shape()[1];
+        let mut hidden_gradient = final_input_gradient;
+        let mut injection_gradient = backend.zeros([batch_size, seq_len, embedding_dim])?;
+        for cycle_index in (0..cycle_inputs.len()).rev() {
+            let block_inputs = &cycle_inputs[cycle_index];
+            for (block_index, block) in blocks.iter().enumerate().rev() {
+                let mut tape = ActivationTape::new();
+                let forward = block.forward_tape(
+                    backend,
+                    backend.copy(&block_inputs[block_index])?,
+                    &mut tape,
+                )?;
+                let (input_gradient, block_gradients) =
+                    block.backward(backend, &tape, &forward.tape, &hidden_gradient)?;
+                hidden_gradient = input_gradient;
+                let base = 2 + block_index * BLOCK_PARAMETERS;
+                accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
+                accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
+                accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
+                accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
+                accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
+                accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
+                accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
+                accumulate(
+                    backend,
+                    gradients,
+                    base + 7,
+                    &block_gradients.output_weights,
+                )?;
+                accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
+                accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
+            }
+            if cycle_index > 0 {
+                backend.add_assign(&mut injection_gradient, &hidden_gradient)?;
+            }
+        }
+
+        let embedding_gradient = backend.add(&hidden_gradient, &injection_gradient)?;
+        let (token_gradient, position_gradient) = backend.embedding_backward(
+            token_ids,
+            &embedding_gradient,
+            *vocab_size,
+            *max_seq_len,
+            embedding_dim,
+        )?;
+        accumulate(backend, gradients, 0, &token_gradient)?;
+        accumulate(backend, gradients, 1, &position_gradient)?;
+        Ok(loss)
+    }
+
     /// Backward con varias pasadas compartiendo pesos y cinta por ciclo.
     pub fn backward_with_cycles(
         &mut self,
@@ -510,6 +629,19 @@ impl CudaGPT {
             Some(values) => Some(backend.upload_mask(values)?),
             None => None,
         };
+
+        if cycles > 1 {
+            return self.backward_checkpointed(
+                backend,
+                token_ids,
+                batch_size,
+                seq_len,
+                targets,
+                mask_tensor.as_ref(),
+                valid_positions,
+                cycles,
+            );
+        }
 
         let Self {
             vocab_size,

@@ -766,6 +766,9 @@ Se comprobó además:
   la lógica de aplicación permanece en Rust y CUDA se limita a kernels del backend.
 - `gpt_train` no captura Ctrl+C; usa `--save-every` para checkpoints
   periódicos.
+- El backward recurrente CUDA usa gradient checkpointing para más de un ciclo;
+  BF16, AdamW 8-bit y offload del optimizador no están implementados. Consulta
+  `docs/MEMORY-8GB.md` para el presupuesto real de un modelo de ~1B.
 - Los rollbacks del monitor restauran el último checkpoint escrito en disco;
   con `--save-every 0` no hay checkpoint al que volver y solo se descarta el
   paso. Consulta `docs/TRAINING-MONITOR.md`.

@@ -69,8 +69,9 @@ Si una prueba CUDA indica que no hay dispositivo o se omite, revisar primero el 
 
 - `cuda_kv_cache_matches_cpu_incremental_when_cuda_is_available`: prefill y
   decodificación token a token coinciden con CPU (< `2e-4`).
-- `cuda_recurrent_backward_matches_cpu_when_cuda_is_available`: con 3 ciclos,
-  pérdida y todos los gradientes coinciden con CPU (< `5e-4`).
+- `cuda_recurrent_backward_matches_cpu_when_cuda_is_available`: con 3 ciclos y
+  gradient checkpointing, pérdida y todos los gradientes coinciden con CPU
+  (< `5e-4`).
 - `best-of-n` puntuado en CPU devuelve el mismo candidato en CPU y CUDA con el
   mismo checkpoint y semilla.
 
