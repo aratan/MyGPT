@@ -467,6 +467,62 @@ impl CudaKernelModule {
         unsafe { kernel.launch([1, 1, 1], [256, 1, 1], 256 * 4, stream, &mut args) }
     }
 
+    /// Actualiza parámetros y momentos con un único kernel AdamW por tensor.
+    /// Los buffers permanecen residentes; no hay transferencias host/device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw_update(
+        &self,
+        parameter: &mut CudaBuffer,
+        gradient: &CudaBuffer,
+        first_moment: &mut CudaBuffer,
+        second_moment: &mut CudaBuffer,
+        learning_rate: f32,
+        beta1: f32,
+        beta2: f32,
+        epsilon: f32,
+        weight_decay: f32,
+        first_correction: f32,
+        second_correction: f32,
+        decay: bool,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let len = parameter.len;
+        if len == 0 || gradient.len != len || first_moment.len != len || second_moment.len != len {
+            return Err(Error::new("Buffers AdamW CUDA incompatibles"));
+        }
+        self.validate_buffers(&[parameter, gradient, first_moment, second_moment], stream, len, false)?;
+        let mut parameter_arg = parameter.pointer;
+        let mut gradient_arg = gradient.pointer;
+        let mut first_arg = first_moment.pointer;
+        let mut second_arg = second_moment.pointer;
+        let mut n_arg = u64::try_from(len).map_err(|_| Error::new("Longitud AdamW fuera de rango"))?;
+        let mut beta1_arg = beta1;
+        let mut beta2_arg = beta2;
+        let mut lr_arg = learning_rate;
+        let mut epsilon_arg = epsilon;
+        let mut decay_arg = weight_decay;
+        let mut first_correction_arg = first_correction;
+        let mut second_correction_arg = second_correction;
+        let mut apply_decay_arg = u32::from(decay);
+        let mut args = [
+            (&mut parameter_arg as *mut u64).cast::<c_void>(),
+            (&mut gradient_arg as *mut u64).cast::<c_void>(),
+            (&mut first_arg as *mut u64).cast::<c_void>(),
+            (&mut second_arg as *mut u64).cast::<c_void>(),
+            (&mut n_arg as *mut u64).cast::<c_void>(),
+            (&mut beta1_arg as *mut f32).cast::<c_void>(),
+            (&mut beta2_arg as *mut f32).cast::<c_void>(),
+            (&mut lr_arg as *mut f32).cast::<c_void>(),
+            (&mut epsilon_arg as *mut f32).cast::<c_void>(),
+            (&mut decay_arg as *mut f32).cast::<c_void>(),
+            (&mut first_correction_arg as *mut f32).cast::<c_void>(),
+            (&mut second_correction_arg as *mut f32).cast::<c_void>(),
+            (&mut apply_decay_arg as *mut u32).cast::<c_void>(),
+        ];
+        let kernel = self.function("adamw_update_f32")?;
+        unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
     fn validate_buffers(
         &self, buffers: &[&CudaBuffer], stream: Option<&CudaStream>,
         len: usize, scalar_output: bool,
@@ -745,6 +801,26 @@ extern "C" __global__ void reduce_sum_f32(
         __syncthreads();
     }
     if (tid == 0) output[0] = partial[0];
+}
+extern "C" __global__ void adamw_update_f32(
+    float* parameter, const float* gradient, float* first_moment,
+    float* second_moment, unsigned long long n, float beta1, float beta2,
+    float learning_rate, float epsilon, float weight_decay,
+    float first_correction, float second_correction, unsigned int apply_decay
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gradient[i];
+    float first = beta1 * first_moment[i] + (1.0f - beta1) * g;
+    float second = beta2 * second_moment[i] + (1.0f - beta2) * g * g;
+    first_moment[i] = first;
+    second_moment[i] = second;
+    float corrected_first = first / first_correction;
+    float corrected_second = second / second_correction;
+    float value = parameter[i];
+    float update = learning_rate * corrected_first / (sqrtf(corrected_second) + epsilon);
+    if (apply_decay != 0u) update += learning_rate * weight_decay * value;
+    parameter[i] = value - update;
 }
 "#;
 
