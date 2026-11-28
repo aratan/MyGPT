@@ -366,6 +366,217 @@ impl CudaKernelModule {
         }
     }
 
+    /// Añade posiciones empezando en `position_offset` (decodificación incremental).
+    pub fn add_position_embeddings_at(
+        &self,
+        hidden: &CudaBuffer,
+        positions: &CudaBuffer,
+        output: &mut CudaBuffer,
+        batch_size: usize,
+        seq_len: usize,
+        embedding_dim: usize,
+        position_offset: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let token_count = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| Error::new("Dimensiones batch/seq fuera de rango"))?;
+        let total = token_count
+            .checked_mul(embedding_dim)
+            .ok_or_else(|| Error::new("Dimensiones de embeddings posicionales fuera de rango"))?;
+        let required_positions = position_offset
+            .checked_add(seq_len)
+            .ok_or_else(|| Error::new("Offset posicional fuera de rango"))?;
+        if batch_size == 0
+            || seq_len == 0
+            || embedding_dim == 0
+            || hidden.len < total
+            || output.len < total
+            || positions.len < required_positions.saturating_mul(embedding_dim)
+        {
+            return Err(Error::new(
+                "Buffers o dimensiones incompatibles en embeddings posicionales CUDA",
+            ));
+        }
+        self.validate_contexts(&[hidden, positions, output], stream)?;
+        let mut hidden_arg = hidden.pointer;
+        let mut positions_arg = positions.pointer;
+        let mut output_arg = output.pointer;
+        let mut token_count_arg = u64::try_from(token_count)
+            .map_err(|_| Error::new("Número de tokens fuera de rango"))?;
+        let mut seq_len_arg = u64::try_from(seq_len)
+            .map_err(|_| Error::new("Longitud de secuencia fuera de rango"))?;
+        let mut dim_arg = u64::try_from(embedding_dim)
+            .map_err(|_| Error::new("Dimensión embedding fuera de rango"))?;
+        let mut offset_arg = u64::try_from(position_offset)
+            .map_err(|_| Error::new("Offset posicional fuera de rango"))?;
+        let mut args = [
+            (&mut hidden_arg as *mut u64).cast::<c_void>(),
+            (&mut positions_arg as *mut u64).cast::<c_void>(),
+            (&mut output_arg as *mut u64).cast::<c_void>(),
+            (&mut token_count_arg as *mut u64).cast::<c_void>(),
+            (&mut seq_len_arg as *mut u64).cast::<c_void>(),
+            (&mut dim_arg as *mut u64).cast::<c_void>(),
+            (&mut offset_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("add_position_embeddings_offset_f32")?;
+        unsafe {
+            kernel.launch(
+                [blocks_for(total)?, 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// Copia K/V nuevos `[batch, heads, tokens, head_dim]` a la cache en `offset`.
+    pub fn append_kv(
+        &self,
+        source: &CudaBuffer,
+        destination: &mut CudaBuffer,
+        batch: usize,
+        heads: usize,
+        tokens: usize,
+        capacity: usize,
+        head_dim: usize,
+        offset: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let total = batch
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(tokens))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::new("Dimensiones K/V fuera de rango"))?;
+        if batch == 0
+            || heads == 0
+            || tokens == 0
+            || head_dim == 0
+            || capacity == 0
+            || offset
+                .checked_add(tokens)
+                .map_or(true, |end| end > capacity)
+            || source.len < total
+            || destination.len
+                < batch
+                    .saturating_mul(heads)
+                    .saturating_mul(capacity)
+                    .saturating_mul(head_dim)
+        {
+            return Err(Error::new(
+                "Buffers o dimensiones incompatibles al añadir K/V a la cache",
+            ));
+        }
+        self.validate_contexts(&[source, destination], stream)?;
+        let mut source_arg = source.pointer;
+        let mut destination_arg = destination.pointer;
+        let mut batch_arg = u64::try_from(batch).map_err(|_| Error::new("batch fuera de rango"))?;
+        let mut heads_arg = u64::try_from(heads).map_err(|_| Error::new("heads fuera de rango"))?;
+        let mut tokens_arg =
+            u64::try_from(tokens).map_err(|_| Error::new("tokens fuera de rango"))?;
+        let mut capacity_arg =
+            u64::try_from(capacity).map_err(|_| Error::new("capacity fuera de rango"))?;
+        let mut head_dim_arg =
+            u64::try_from(head_dim).map_err(|_| Error::new("head_dim fuera de rango"))?;
+        let mut offset_arg =
+            u64::try_from(offset).map_err(|_| Error::new("offset fuera de rango"))?;
+        let mut args = [
+            (&mut source_arg as *mut u64).cast::<c_void>(),
+            (&mut destination_arg as *mut u64).cast::<c_void>(),
+            (&mut batch_arg as *mut u64).cast::<c_void>(),
+            (&mut heads_arg as *mut u64).cast::<c_void>(),
+            (&mut tokens_arg as *mut u64).cast::<c_void>(),
+            (&mut capacity_arg as *mut u64).cast::<c_void>(),
+            (&mut head_dim_arg as *mut u64).cast::<c_void>(),
+            (&mut offset_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("append_kv_f32")?;
+        unsafe {
+            kernel.launch(
+                [blocks_for(total)?, 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
+    /// Atención causal sobre una cache K/V previamente rellenada.
+    pub fn cached_attention(
+        &self,
+        queries: &CudaBuffer,
+        keys: &CudaBuffer,
+        values: &CudaBuffer,
+        output: &mut CudaBuffer,
+        batch: usize,
+        heads: usize,
+        query_len: usize,
+        capacity: usize,
+        offset: usize,
+        head_dim: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let rows = batch
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(query_len))
+            .ok_or_else(|| Error::new("Filas de atención cacheadas fuera de rango"))?;
+        let total = rows
+            .checked_mul(head_dim)
+            .ok_or_else(|| Error::new("Dimensiones de atención cacheadas fuera de rango"))?;
+        let cache_len = batch
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(capacity))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::new("Cache K/V fuera de rango"))?;
+        if batch == 0
+            || heads == 0
+            || query_len == 0
+            || head_dim == 0
+            || offset
+                .checked_add(query_len)
+                .map_or(true, |end| end > capacity)
+            || queries.len < total
+            || keys.len < cache_len
+            || values.len < cache_len
+            || output.len < total
+        {
+            return Err(Error::new(
+                "Buffers o dimensiones incompatibles en atención cacheada CUDA",
+            ));
+        }
+        self.validate_contexts(&[queries, keys, values, output], stream)?;
+        let mut q = queries.pointer;
+        let mut k = keys.pointer;
+        let mut v = values.pointer;
+        let mut o = output.pointer;
+        let mut batch_arg = u64::try_from(batch).map_err(|_| Error::new("batch fuera de rango"))?;
+        let mut heads_arg = u64::try_from(heads).map_err(|_| Error::new("heads fuera de rango"))?;
+        let mut query_arg =
+            u64::try_from(query_len).map_err(|_| Error::new("query_len fuera de rango"))?;
+        let mut capacity_arg =
+            u64::try_from(capacity).map_err(|_| Error::new("capacity fuera de rango"))?;
+        let mut offset_arg =
+            u64::try_from(offset).map_err(|_| Error::new("offset fuera de rango"))?;
+        let mut head_dim_arg =
+            u64::try_from(head_dim).map_err(|_| Error::new("head_dim fuera de rango"))?;
+        let mut args = [
+            (&mut q as *mut u64).cast::<c_void>(),
+            (&mut k as *mut u64).cast::<c_void>(),
+            (&mut v as *mut u64).cast::<c_void>(),
+            (&mut o as *mut u64).cast::<c_void>(),
+            (&mut batch_arg as *mut u64).cast::<c_void>(),
+            (&mut heads_arg as *mut u64).cast::<c_void>(),
+            (&mut query_arg as *mut u64).cast::<c_void>(),
+            (&mut capacity_arg as *mut u64).cast::<c_void>(),
+            (&mut offset_arg as *mut u64).cast::<c_void>(),
+            (&mut head_dim_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("cached_attention_f32")?;
+        unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
     /// GELU aproximada usada habitualmente en GPT, aplicada elemento a elemento.
     pub fn gelu(
         &self,
@@ -1523,6 +1734,75 @@ extern "C" __global__ void causal_attention_f32(
   }
   output[qo+d]=acc;
  }
+}
+extern "C" __global__ void add_position_embeddings_offset_f32(
+    const float* hidden, const float* positions, float* output,
+    unsigned long long token_count, unsigned long long seq_len,
+    unsigned long long embedding_dim, unsigned long long position_offset
+) {
+    unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total = token_count * embedding_dim;
+    if (index >= total) return;
+    unsigned long long token_index = index / embedding_dim;
+    unsigned long long column = index % embedding_dim;
+    unsigned long long position = position_offset + (token_index % seq_len);
+    output[index] = hidden[index] + positions[position * embedding_dim + column];
+}
+extern "C" __global__ void append_kv_f32(
+    const float* source, float* destination,
+    unsigned long long batch, unsigned long long heads, unsigned long long tokens,
+    unsigned long long capacity, unsigned long long head_dim, unsigned long long offset
+) {
+    unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total = batch * heads * tokens * head_dim;
+    if (index >= total) return;
+    unsigned long long dimension = index % head_dim;
+    unsigned long long token_global = index / head_dim;
+    unsigned long long token_index = token_global % tokens;
+    unsigned long long head_global = token_global / tokens;
+    unsigned long long head = head_global % heads;
+    unsigned long long batch_index = head_global / heads;
+    unsigned long long destination_index =
+        ((batch_index * heads + head) * capacity + offset + token_index) * head_dim + dimension;
+    destination[destination_index] = source[index];
+}
+extern "C" __global__ void cached_attention_f32(
+    const float* q, const float* k, const float* v, float* output,
+    unsigned long long batch, unsigned long long heads, unsigned long long query_len,
+    unsigned long long capacity, unsigned long long offset, unsigned long long head_dim
+) {
+    unsigned long long row = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= batch * heads * query_len) return;
+    unsigned long long query = row % query_len;
+    unsigned long long head_row = row / query_len;
+    unsigned long long query_offset = (head_row * query_len + query) * head_dim;
+    unsigned long long cache_base = head_row * capacity * head_dim;
+    unsigned long long visible = offset + query;
+    float scale = rsqrtf((float)head_dim);
+    float maximum = -3.402823466e+38F;
+    for (unsigned long long key = 0; key <= visible; ++key) {
+        unsigned long long key_offset = cache_base + key * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d) score += q[query_offset + d] * k[key_offset + d];
+        maximum = fmaxf(maximum, score * scale);
+    }
+    float denominator = 0.0f;
+    for (unsigned long long key = 0; key <= visible; ++key) {
+        unsigned long long key_offset = cache_base + key * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d) score += q[query_offset + d] * k[key_offset + d];
+        denominator += expf(score * scale - maximum);
+    }
+    for (unsigned long long d = 0; d < head_dim; ++d) {
+        float accumulator = 0.0f;
+        for (unsigned long long key = 0; key <= visible; ++key) {
+            unsigned long long key_offset = cache_base + key * head_dim;
+            float score = 0.0f;
+            for (unsigned long long j = 0; j < head_dim; ++j) score += q[query_offset + j] * k[key_offset + j];
+            accumulator += (expf(score * scale - maximum) / denominator) * v[key_offset + d];
+        }
+        output[query_offset + d] = accumulator;
+    }
 }
 extern "C" __global__ void softmax_rows_f32(
     const float* input, float* output, unsigned long long rows, unsigned long long columns

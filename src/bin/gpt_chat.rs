@@ -210,6 +210,7 @@ fn print_help() {
            --seed <N>              Semilla base de sampling (defecto: 42)\n\
            --ttc-cycles <N>        Ciclos extra de cómputo por token (0-32; defecto: 0)\n\
            --ttc-tolerance <x>     Parada adaptativa por cambio de estado (0 = off)\n\
+           --best-of-n <N>         Genera N continuaciones y elige la más verosímil\n\
            --mode <modo>           chat o completion (defecto: chat; continue es alias)\n\
            --top-k <N>             Candidatos para sampling; 0 desactiva (defecto: 0)\n\
            --repetition-penalty <x> Penalización de repetición (defecto: 1.0)\n\
@@ -256,6 +257,7 @@ fn run() -> Result<()> {
             "--seed",
             "--ttc-cycles",
             "--ttc-tolerance",
+            "--best-of-n",
             "--mode",
             "--top-k",
             "--repetition-penalty",
@@ -309,6 +311,7 @@ fn run() -> Result<()> {
         halt_tolerance: cli::float_value(&args, "--ttc-tolerance", 0.0)?,
     };
     test_time.validate()?;
+    let best_of_n = cli::size_value(&args, "--best-of-n", 1, 1)?;
     let show_top = cli::size_value(&args, "--show-top", 0, 0)?;
     let show_adjusted = cli::has(&args, "--show-adjusted");
     let trace_enabled = cli::has(&args, "--trace");
@@ -417,15 +420,37 @@ fn run() -> Result<()> {
                 );
                 return Ok(Vec::new());
             }
-            #[cfg(all(feature = "cuda", target_os = "linux"))]
-            let generated = match cuda.as_ref() {
-                Some((_, backend, gpu_model)) => {
-                    gpu_model.generate_with_test_time(backend, context, &config, test_time)?
+            let mut generated = Vec::new();
+            let mut best_score = f32::NEG_INFINITY;
+            for index in 0..best_of_n {
+                let mut candidate_config = config.clone();
+                if index > 0 {
+                    candidate_config.seed = config
+                        .seed
+                        .wrapping_add((index as u32).wrapping_mul(0x9E37_79B9));
                 }
-                None => model.generate_with_test_time(context, &config, test_time)?,
-            };
-            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-            let generated = model.generate_with_test_time(context, &config, test_time)?;
+                #[cfg(all(feature = "cuda", target_os = "linux"))]
+                let candidate = match cuda.as_ref() {
+                    Some((_, backend, gpu_model)) => gpu_model.generate_with_test_time(
+                        backend,
+                        context,
+                        &candidate_config,
+                        test_time,
+                    )?,
+                    None => model.generate_with_test_time(context, &candidate_config, test_time)?,
+                };
+                #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+                let candidate =
+                    model.generate_with_test_time(context, &candidate_config, test_time)?;
+                let score = model.mean_log_probability(context, &candidate)?;
+                if index == 0 || score > best_score {
+                    best_score = score;
+                    generated = candidate;
+                }
+            }
+            if best_of_n > 1 {
+                println!("best-of-{best_of_n}: verosimilitud media por token {best_score:.4}");
+            }
             let text = tokenizer.decode(&generated)?;
             let printable = if is_valid_utf8(&text) {
                 String::from_utf8_lossy(&text).to_string()

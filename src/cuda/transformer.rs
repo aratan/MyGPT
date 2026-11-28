@@ -1,6 +1,7 @@
 //! TransformerBlock pre-norm ejecutado íntegramente en CUDA, con cinta de
 //! activaciones residente para el backward.
 
+use super::kv_cache::CudaLayerKvCache;
 use super::tape::{ActivationTape, TapeRef};
 use super::tensor::{CudaBackend, CudaTensor};
 use crate::error::{Error, Result};
@@ -120,6 +121,49 @@ impl CudaTransformerBlock {
 
     /// Forward que retiene en la cinta todas las activaciones del backward.
     /// El tensor de entrada se cede a la cinta; la salida se devuelve.
+    /// Forward de tokens nuevos reutilizando la KV cache residente de la capa.
+    pub fn forward_cached(
+        &self,
+        backend: &CudaBackend,
+        input: &CudaTensor,
+        cache: &mut CudaLayerKvCache,
+    ) -> Result<CudaTensor> {
+        self.validate_input(input)?;
+        let normalized_attention = backend.layer_norm_last_dim(
+            input,
+            &self.norm1_gamma,
+            &self.norm1_beta,
+            self.epsilon,
+        )?;
+        let queries = backend.split_heads(
+            &backend.linear(&normalized_attention, &self.q_weights)?,
+            self.num_heads,
+        )?;
+        let keys = backend.split_heads(
+            &backend.linear(&normalized_attention, &self.k_weights)?,
+            self.num_heads,
+        )?;
+        let values = backend.split_heads(
+            &backend.linear(&normalized_attention, &self.v_weights)?,
+            self.num_heads,
+        )?;
+        let offset = cache.append(backend, &keys, &values)?;
+        let attended = backend.cached_attention(&queries, &cache.keys, &cache.values, offset)?;
+        let context = backend.merge_heads(&attended)?;
+        let attention_output = backend.linear(&context, &self.output_weights)?;
+        let residual = backend.add(input, &attention_output)?;
+        let normalized_mlp = backend.layer_norm_last_dim(
+            &residual,
+            &self.norm2_gamma,
+            &self.norm2_beta,
+            self.epsilon,
+        )?;
+        let hidden = backend.linear(&normalized_mlp, &self.fc1_weights)?;
+        let activated = backend.gelu(&hidden)?;
+        let mlp_output = backend.linear(&activated, &self.fc2_weights)?;
+        backend.add(&residual, &mlp_output)
+    }
+
     pub fn forward_tape(
         &self,
         backend: &CudaBackend,

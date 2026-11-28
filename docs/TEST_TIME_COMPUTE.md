@@ -60,6 +60,42 @@ solo del estado. Esto mantiene el checkpoint y el entrenamiento actuales sin
 cambios de formato. La contrapartida es que la parada es **a nivel de secuencia**
 (todos los tokens del lote comparten el número de ciclos), no por token.
 
+## Entrenamiento con profundidad recurrente
+
+`gpt_train --train-ttc-cycles N` muestrea una profundidad entre 1 y `N` en cada
+batch y hace backward a través de todas las pasadas. Los pesos son compartidos:
+los gradientes de cada bloque se acumulan en cada ciclo y la inyección residual
+recibe la suma de los gradientes de todos los ciclos.
+
+```bash
+./target/release/gpt_train ... --train-ttc-cycles 4
+```
+
+- `N = 1` es el entrenamiento original de una pasada.
+- La pérdida corresponde al forward con el mismo número de ciclos (test exacto).
+- Gradientes CPU/CUDA coinciden (< `5e-4`) con 3 ciclos; la pérdida baja en
+  pasos de AdamW con `N = 2`.
+- En CUDA se retiene una cinta de activaciones por ciclo; `N` grande multiplica
+  la memoria de activaciones.
+
+La parada adaptativa actual sigue siendo por umbral de cambio de estado, no una
+puerta entrenada. Un halting aprendido (ACT) requiere parámetros nuevos,
+pérdida de ponderación por ciclo y un checkpoint v2; queda fuera de este cambio.
+
+## Best-of-N
+
+`GPT::generate_best_of_n(prompt, config, n)` genera `n` continuaciones con
+semillas derivadas, puntúa cada una con `mean_log_probability` (teacher forcing)
+y devuelve la de mayor verosimilitud media. En `gpt_chat`:
+
+```bash
+./target/release/gpt_chat ... --strategy sampling --best-of-n 4
+```
+
+El scoring usa la referencia CPU del mismo checkpoint; con `--device cuda` la
+generación de candidatos es GPU y la puntuación CPU. Para respuestas discretas,
+la misma API sirve de base para self-consistency agrupando candidatos idénticos.
+
 ## Validación
 
 - CPU: `forward_with_test_time(extra=0)` es idéntico a `forward`; con dos

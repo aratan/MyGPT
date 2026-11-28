@@ -4,8 +4,9 @@ use mini_gpt::data::{read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataL
 use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
 use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
+use mini_gpt::rng::Rng;
 use mini_gpt::training_state::{load_training_state, save_training_state, TrainingState};
-use mini_gpt::{Error, Result, Tensor, GPT};
+use mini_gpt::{Error, Result, Tensor, TestTimeConfig, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -91,7 +92,8 @@ fn print_help() {
            --grad-limit <x>         Norma anómala de gradientes (defecto: 10.0)\n\
            --min-entropy-ratio <x>  Entropía mínima / ln(vocab) (defecto: 0.05)\n\
            --early-stop-patience <N> Evaluaciones divergentes (defecto: 3)\n\
-           --max-rollbacks <N>      Rollbacks antes de abortar (defecto: 3)\n\n\
+           --max-rollbacks <N>      Rollbacks antes de abortar (defecto: 3)\n\
+           --train-ttc-cycles <N>   Profundidad recurrente máxima por paso (defecto: 1)\n\n\
          Registro y checkpoints:\n\
            --save-every <N>         Guardar cada N pasos; 0 desactiva (defecto: 50)\n\
            --eval-every <N>         Evaluar cada N pasos; 0 desactiva (defecto: 10)\n\
@@ -175,23 +177,25 @@ impl Trainer {
         }
     }
 
-    fn backward(&mut self, batch: &SequenceBatch) -> Result<f32> {
+    fn backward(&mut self, batch: &SequenceBatch, cycles: usize) -> Result<f32> {
         match self {
-            Self::Cpu { model, .. } => model.backward(
+            Self::Cpu { model, .. } => model.backward_with_cycles(
                 &batch.inputs,
                 batch.batch_size,
                 batch.seq_len,
                 &batch.targets,
                 &batch.mask,
+                cycles,
             ),
             #[cfg(all(feature = "cuda", target_os = "linux"))]
-            Self::Cuda { backend, model, .. } => model.backward(
+            Self::Cuda { backend, model, .. } => model.backward_with_cycles(
                 backend,
                 &batch.inputs,
                 batch.batch_size,
                 batch.seq_len,
                 &batch.targets,
                 Some(&batch.mask),
+                cycles,
             ),
         }
     }
@@ -378,6 +382,7 @@ fn run() -> Result<()> {
             "--min-entropy-ratio",
             "--early-stop-patience",
             "--max-rollbacks",
+            "--train-ttc-cycles",
             "--corpus",
             "--tokenizer",
             "--resume",
@@ -420,6 +425,14 @@ fn run() -> Result<()> {
     let validation_samples = cli::size_value(&args, "--validation-samples", 16, 1)?;
     let log_every = cli::size_value(&args, "--log-every", 1, 1)?;
     let seed = cli::size_value(&args, "--seed", 42, 0)? as u32;
+    let max_train_cycles = cli::size_value(&args, "--train-ttc-cycles", 1, 1)?;
+    if max_train_cycles > TestTimeConfig::MAX_EXTRA_CYCLES + 1 {
+        return Err(Error::new(format!(
+            "--train-ttc-cycles no puede superar {}",
+            TestTimeConfig::MAX_EXTRA_CYCLES + 1
+        )));
+    }
+    let mut ttc_rng = Rng::new(seed ^ 0x9E37_79B9);
     let clipping = f64::from(cli::float_value(&args, "--clip", 1.0)?);
     if !clipping.is_finite() || clipping <= 0.0 {
         return Err(Error::new("--clip debe ser positivo"));
@@ -645,7 +658,12 @@ fn run() -> Result<()> {
                         .ok_or_else(|| Error::new("No hay más batches de entrenamiento"))?
                 }
             };
-            let loss = trainer.backward(&batch)?;
+            let cycles = if max_train_cycles > 1 {
+                1 + (ttc_rng.next_u64() as usize % max_train_cycles)
+            } else {
+                1
+            };
+            let loss = trainer.backward(&batch, cycles)?;
             accumulated_loss += f64::from(loss);
             accumulated_tokens += batch.real_tokens;
         }

@@ -218,6 +218,112 @@ impl CudaBackend {
         Ok(output)
     }
 
+    /// Embeddings posicionales desde una posición absoluta (decodificación incremental).
+    pub fn add_position_embeddings_at(
+        &self,
+        hidden: &CudaTensor,
+        positions: &CudaTensor,
+        position_offset: usize,
+    ) -> Result<CudaTensor> {
+        if hidden.shape.len() != 3
+            || positions.shape.len() != 2
+            || hidden.shape[2] != positions.shape[1]
+            || position_offset + hidden.shape[1] > positions.shape[0]
+        {
+            return Err(Error::new(
+                "Se requieren activaciones [batch, seq_len, dim] y posiciones suficientes",
+            ));
+        }
+        let mut output = self.allocate_like(hidden)?;
+        self.kernels.add_position_embeddings_at(
+            &hidden.buffer,
+            &positions.buffer,
+            &mut output.buffer,
+            hidden.shape[0],
+            hidden.shape[1],
+            hidden.shape[2],
+            position_offset,
+            None,
+        )?;
+        Ok(output)
+    }
+
+    /// Añade K/V `[batch, heads, tokens, head_dim]` a la cache en `offset`.
+    pub fn append_kv(
+        &self,
+        cache: &mut CudaTensor,
+        source: &CudaTensor,
+        offset: usize,
+    ) -> Result<()> {
+        if cache.shape.len() != 4 || source.shape.len() != 4 {
+            return Err(Error::new(
+                "La cache y las K/V deben tener shape [batch, heads, tokens, head_dim]",
+            ));
+        }
+        let [batch, heads, tokens, head_dim] = [
+            source.shape[0],
+            source.shape[1],
+            source.shape[2],
+            source.shape[3],
+        ];
+        if cache.shape != [batch, heads, cache.shape[2], head_dim] {
+            return Err(Error::new(
+                "La forma de la cache no coincide con las K/V nuevas",
+            ));
+        }
+        self.kernels.append_kv(
+            &source.buffer,
+            &mut cache.buffer,
+            batch,
+            heads,
+            tokens,
+            cache.shape[2],
+            head_dim,
+            offset,
+            None,
+        )
+    }
+
+    /// Atención causal con consultas nuevas y cache K/V `[batch, heads, capacity, head_dim]`.
+    pub fn cached_attention(
+        &self,
+        queries: &CudaTensor,
+        keys: &CudaTensor,
+        values: &CudaTensor,
+        offset: usize,
+    ) -> Result<CudaTensor> {
+        if queries.shape.len() != 4 || keys.shape.len() != 4 || values.shape != keys.shape {
+            return Err(Error::new(
+                "Q y cache K/V deben tener shape [batch, heads, tokens, head_dim]",
+            ));
+        }
+        let [batch, heads, query_len, head_dim] = [
+            queries.shape[0],
+            queries.shape[1],
+            queries.shape[2],
+            queries.shape[3],
+        ];
+        if keys.shape[0] != batch || keys.shape[1] != heads || keys.shape[3] != head_dim {
+            return Err(Error::new("La cache K/V no coincide con las consultas"));
+        }
+        let capacity = keys.shape[2];
+        let mut output = self.allocate_like(queries)?;
+        self.kernels.cached_attention(
+            &queries.buffer,
+            &keys.buffer,
+            &values.buffer,
+            &mut output.buffer,
+            batch,
+            heads,
+            query_len,
+            capacity,
+            offset,
+            head_dim,
+            None,
+        )?;
+        Ok(output)
+    }
+
     /// GELU con la misma aproximación de `erf` que el backend CPU.
     pub fn gelu(&self, input: &CudaTensor) -> Result<CudaTensor> {
         let mut output = self.allocate_like(input)?;

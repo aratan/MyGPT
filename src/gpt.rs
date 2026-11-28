@@ -1,5 +1,6 @@
 //! Modelo GPT completo: forward, backward, generación y checkpoints.
 
+use crate::attention::AttentionKvCache;
 use crate::backprop::{
     accumulate_block, accumulate_layer_norm, embedding_backward, layer_norm_backward,
     linear_backward, transformer_block_backward, GPTGradients,
@@ -80,6 +81,45 @@ pub(crate) fn relative_hidden_change(current: &Tensor, previous: &Tensor) -> Res
         reference += f64::from(base) * f64::from(base);
     }
     Ok((difference.sqrt() / (reference.sqrt() + 1.0e-12)) as f32)
+}
+
+/// Resultado de best-of-N: tokens elegidos y verosimilitud media por token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BestOfNResult {
+    pub tokens: Vec<u32>,
+    pub mean_log_probability: f32,
+    pub candidates: usize,
+}
+
+/// KV cache de todas las capas para decodificación incremental.
+#[derive(Clone, Debug)]
+pub struct KvCache {
+    layers: Vec<AttentionKvCache>,
+    batch_size: usize,
+}
+
+impl KvCache {
+    pub fn len(&self) -> usize {
+        self.layers.first().map_or(0, AttentionKvCache::len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn clear(&mut self) {
+        for layer in &mut self.layers {
+            layer.clear();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +281,69 @@ impl GPT {
         Ok((self.final_norm.forward(&hidden)?, cycles))
     }
 
+    /// Crea una KV cache vacía dimensionada para este modelo.
+    pub fn new_kv_cache(&self, batch_size: usize) -> Result<KvCache> {
+        if self.blocks.is_empty() {
+            return Err(Error::new("El modelo no tiene bloques Transformer"));
+        }
+        let embedding_dim = self.embedding_dim();
+        let num_heads = self.blocks[0].num_heads();
+        if embedding_dim % num_heads != 0 {
+            return Err(Error::new(
+                "Dimensión incompatible con el número de cabezales",
+            ));
+        }
+        let layers = self
+            .blocks
+            .iter()
+            .map(|_| {
+                AttentionKvCache::new(
+                    batch_size,
+                    num_heads,
+                    embedding_dim / num_heads,
+                    self.max_seq_len(),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(KvCache { layers, batch_size })
+    }
+
+    /// Forward incremental: solo evalúa los tokens nuevos y actualiza el cache.
+    ///
+    /// Las posiciones absolutas continúan desde `cache.len()`, por lo que el
+    /// resultado debe coincidir con el forward completo del mismo contexto.
+    pub fn forward_cached(
+        &self,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        cache: &mut KvCache,
+    ) -> Result<Tensor> {
+        self.validate_parameters()?;
+        if cache.batch_size != batch_size || cache.layers.len() != self.blocks.len() {
+            return Err(Error::new(
+                "La KV cache no corresponde al modelo o al batch solicitado",
+            ));
+        }
+        let start = cache.len();
+        let end = start
+            .checked_add(seq_len)
+            .ok_or_else(|| Error::new("La posición del cache excede usize"))?;
+        if seq_len == 0 || end > self.max_seq_len() {
+            return Err(Error::new(
+                "La secuencia excede la capacidad de la KV cache",
+            ));
+        }
+        let mut hidden = self
+            .embedding
+            .forward_at(token_ids, batch_size, seq_len, start)?;
+        for (block, layer_cache) in self.blocks.iter().zip(cache.layers.iter_mut()) {
+            hidden = block.forward_cached(&hidden, layer_cache)?;
+        }
+        let features = self.final_norm.forward(&hidden)?;
+        linear(&features, &self.output_weights)
+    }
+
     /// Logits con cómputo adicional en inferencia (mismos pesos).
     pub fn forward_with_test_time(
         &self,
@@ -314,12 +417,46 @@ impl GPT {
         targets: &[u32],
         mask: &[u8],
     ) -> Result<f32> {
+        self.backward_with_cycles(token_ids, batch_size, seq_len, targets, mask, 1)
+    }
+
+    /// Backward con `cycles` pasadas compartiendo pesos. El gradiente de cada
+    /// bloque se acumula en todas las pasadas y la inyección residual recibe la
+    /// suma de los gradientes de cada ciclo.
+    pub fn backward_with_cycles(
+        &mut self,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        targets: &[u32],
+        mask: &[u8],
+        cycles: usize,
+    ) -> Result<f32> {
+        if cycles == 0 || cycles > TestTimeConfig::MAX_EXTRA_CYCLES + 1 {
+            return Err(Error::new(format!(
+                "Los ciclos de entrenamiento deben estar entre 1 y {}",
+                TestTimeConfig::MAX_EXTRA_CYCLES + 1
+            )));
+        }
         self.validate_parameters()?;
+        let injection = self.embedding.forward(token_ids, batch_size, seq_len)?;
         let mut block_inputs = Vec::with_capacity(self.blocks.len());
-        let mut hidden = self.embedding.forward(token_ids, batch_size, seq_len)?;
+        let mut hidden = injection.clone();
         for block in &self.blocks {
             block_inputs.push(hidden);
             hidden = block.forward(&block_inputs[block_inputs.len() - 1])?;
+        }
+        let mut cycle_inputs: Vec<Vec<Tensor>> = Vec::with_capacity(cycles.saturating_sub(1));
+        for _ in 1..cycles {
+            let mut input = hidden.clone();
+            input.add_assign(&injection)?;
+            let mut inputs = Vec::with_capacity(self.blocks.len());
+            for block in &self.blocks {
+                inputs.push(input.clone());
+                input = block.forward(&inputs[inputs.len() - 1])?;
+            }
+            cycle_inputs.push(inputs);
+            hidden = input;
         }
 
         let final_input = hidden;
@@ -342,6 +479,23 @@ impl GPT {
             &final_norm_backward.parameters,
         )?;
         let mut hidden_gradient = final_norm_backward.input_gradient;
+        let mut injection_gradient = Tensor::zeros(final_input.shape().to_vec());
+
+        for inputs in cycle_inputs.iter().rev() {
+            for layer in (0..self.blocks.len()).rev() {
+                let block_backward = transformer_block_backward(
+                    &self.blocks[layer],
+                    &inputs[layer],
+                    &hidden_gradient,
+                )?;
+                accumulate_block(
+                    &mut self.gradients.blocks[layer],
+                    &block_backward.parameters,
+                )?;
+                hidden_gradient = block_backward.input_gradient;
+            }
+            injection_gradient.add_assign(&hidden_gradient)?;
+        }
 
         for layer in (0..self.blocks.len()).rev() {
             let block_backward = transformer_block_backward(
@@ -355,6 +509,7 @@ impl GPT {
             )?;
             hidden_gradient = block_backward.input_gradient;
         }
+        hidden_gradient.add_assign(&injection_gradient)?;
 
         let embedding_gradients = embedding_backward(
             &self.embedding,
@@ -380,6 +535,10 @@ impl GPT {
     }
 
     /// Generación con profundidad recurrente/parada adaptativa en cada token.
+    ///
+    /// Sin ciclos extra usa la KV cache (solo evalúa el token nuevo). Con TTC se
+    /// recalcula el contexto completo, porque cada ciclo reutiliza los bloques y
+    /// no puede compartir un cache incremental.
     pub fn generate_with_test_time(
         &self,
         prompt: &[u32],
@@ -397,11 +556,135 @@ impl GPT {
                 ));
             }
         }
-        let mut generated = Vec::with_capacity(config.max_new_tokens);
         if config.max_new_tokens == 0 {
-            return Ok(generated);
+            return Ok(Vec::new());
         }
+        if test_time.enabled() {
+            self.generate_recomputing(prompt, config, test_time)
+        } else {
+            self.generate_cached(prompt, config)
+        }
+    }
 
+    /// Verosimilitud media (log-probabilidad por token) de `continuation`
+    /// condicionada a `prompt`, con teacher forcing sobre el mismo modelo.
+    ///
+    /// Si la ventana supera `max_seq_len`, se descarta el prefijo más antiguo y
+    /// solo se puntúan los tokens que permanecen en la ventana.
+    pub fn mean_log_probability(&self, prompt: &[u32], continuation: &[u32]) -> Result<f32> {
+        if prompt.is_empty() {
+            return Err(Error::new("La verosimilitud requiere un prompt no vacío"));
+        }
+        if continuation.is_empty() {
+            return Ok(0.0);
+        }
+        let vocabulary = self.vocab_size();
+        for &id in prompt.iter().chain(continuation) {
+            if id as usize >= vocabulary {
+                return Err(Error::new("Token fuera del vocabulario al puntuar"));
+            }
+        }
+        let mut tokens = prompt.to_vec();
+        tokens.extend_from_slice(continuation);
+        let dropped = tokens.len().saturating_sub(self.max_seq_len());
+        tokens.drain(..dropped);
+        let first_scored = prompt.len().saturating_sub(dropped).max(1);
+        if first_scored >= tokens.len() {
+            return Ok(f32::NEG_INFINITY);
+        }
+        let logits = self.forward(&tokens, 1, tokens.len())?;
+        let mut total = 0.0f64;
+        let mut count = 0usize;
+        for position in first_scored..tokens.len() {
+            let row = &logits.data()[(position - 1) * vocabulary..position * vocabulary];
+            let maximum = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut denominator = 0.0f64;
+            for &value in row {
+                denominator += f64::from((value - maximum).exp());
+            }
+            let target = tokens[position] as usize;
+            total += f64::from(row[target] - maximum) - denominator.ln();
+            count += 1;
+        }
+        Ok((total / count as f64) as f32)
+    }
+
+    /// Genera `candidates` continuaciones y devuelve la de mayor
+    /// verosimilitud media. Cada candidato usa una semilla derivada distinta.
+    pub fn generate_best_of_n(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        candidates: usize,
+    ) -> Result<BestOfNResult> {
+        if candidates == 0 {
+            return Err(Error::new("best-of-N requiere al menos un candidato"));
+        }
+        let mut best_tokens: Option<Vec<u32>> = None;
+        let mut best_score = f32::NEG_INFINITY;
+        for index in 0..candidates {
+            let mut candidate_config = config.clone();
+            if index > 0 {
+                candidate_config.seed = config
+                    .seed
+                    .wrapping_add((index as u32).wrapping_mul(0x9E37_79B9));
+            }
+            let tokens = self.generate(prompt, &candidate_config)?;
+            let score = self.mean_log_probability(prompt, &tokens)?;
+            if best_tokens.is_none() || score > best_score {
+                best_tokens = Some(tokens);
+                best_score = score;
+            }
+        }
+        Ok(BestOfNResult {
+            tokens: best_tokens.unwrap_or_default(),
+            mean_log_probability: best_score,
+            candidates,
+        })
+    }
+
+    fn sample_next(
+        &self,
+        context: &[u32],
+        last_logits: &[f32],
+        config: &GenerationConfig,
+        rng: &mut Rng,
+    ) -> Result<u32> {
+        let adjusted = if config.repetition_penalty != 1.0 {
+            let mut adjusted = last_logits.to_vec();
+            Self::apply_repetition_penalty(
+                context,
+                &mut adjusted,
+                config.repetition_penalty,
+                config.repetition_window,
+            )?;
+            adjusted
+        } else {
+            last_logits.to_vec()
+        };
+        Self::select_token(
+            &adjusted,
+            config.temperature,
+            config.strategy,
+            rng,
+            config.top_k,
+        )
+    }
+
+    fn stop_id(&self, config: &GenerationConfig) -> u32 {
+        match config.stop_condition {
+            StopCondition::EndOfTurn => crate::tokenizer::EOT_ID,
+            StopCondition::EndOfConversation => crate::tokenizer::END_ID,
+        }
+    }
+
+    fn generate_recomputing(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        test_time: TestTimeConfig,
+    ) -> Result<Vec<u32>> {
+        let mut generated = Vec::with_capacity(config.max_new_tokens);
         let mut context = prompt.to_vec();
         let mut rng = Rng::new(config.seed);
         for _ in 0..config.max_new_tokens {
@@ -411,36 +694,59 @@ impl GPT {
             }
             let (logits, _) = self.forward_with_test_time(&context, 1, context.len(), test_time)?;
             let vocabulary = self.vocab_size();
-            let start = (context.len() - 1) * vocabulary;
-            let last_logits = &logits.data()[start..start + vocabulary];
-
-            let adjusted = if config.repetition_penalty != 1.0 {
-                let mut adjusted = last_logits.to_vec();
-                Self::apply_repetition_penalty(
-                    &context,
-                    &mut adjusted,
-                    config.repetition_penalty,
-                    config.repetition_window,
-                )?;
-                adjusted
-            } else {
-                last_logits.to_vec()
-            };
-            let next = Self::select_token(
-                &adjusted,
-                config.temperature,
-                config.strategy,
+            let last_row = logits.shape()[1] - 1;
+            let start = last_row * vocabulary;
+            let next = self.sample_next(
+                &context,
+                &logits.data()[start..start + vocabulary],
+                config,
                 &mut rng,
-                config.top_k,
             )?;
             context.push(next);
             generated.push(next);
-            let stop_id = match config.stop_condition {
-                StopCondition::EndOfTurn => crate::tokenizer::EOT_ID,
-                StopCondition::EndOfConversation => crate::tokenizer::END_ID,
-            };
-            if next == stop_id {
+            if next == self.stop_id(config) {
                 break;
+            }
+        }
+        Ok(generated)
+    }
+
+    fn generate_cached(&self, prompt: &[u32], config: &GenerationConfig) -> Result<Vec<u32>> {
+        let max_seq_len = self.max_seq_len();
+        let vocabulary = self.vocab_size();
+        let mut context = prompt.to_vec();
+        if context.len() > max_seq_len {
+            let excess = context.len() - max_seq_len;
+            context.drain(..excess);
+        }
+        let mut cache = self.new_kv_cache(1)?;
+        let mut logits = self.forward_cached(&context, 1, context.len(), &mut cache)?;
+        let mut generated = Vec::with_capacity(config.max_new_tokens);
+        let mut rng = Rng::new(config.seed);
+
+        for _ in 0..config.max_new_tokens {
+            let last_row = logits.shape()[1] - 1;
+            let start = last_row * vocabulary;
+            let next = self.sample_next(
+                &context,
+                &logits.data()[start..start + vocabulary],
+                config,
+                &mut rng,
+            )?;
+            context.push(next);
+            generated.push(next);
+            if next == self.stop_id(config) {
+                break;
+            }
+            if context.len() > max_seq_len {
+                // La ventana deslizante reindexa posiciones: hay que reconstruir.
+                let excess = context.len() - max_seq_len;
+                context.drain(..excess);
+                cache = self.new_kv_cache(1)?;
+                logits = self.forward_cached(&context, 1, context.len(), &mut cache)?;
+            } else {
+                let token = *context.last().expect("el contexto acaba de crecer");
+                logits = self.forward_cached(&[token], 1, 1, &mut cache)?;
             }
         }
         Ok(generated)

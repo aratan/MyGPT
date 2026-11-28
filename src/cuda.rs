@@ -5,8 +5,8 @@
 //! bibliotecas NVIDIA. El driver NVIDIA sí debe estar instalado al ejecutar.
 //!
 //! Incluye operaciones tensoriales FP32, cuBLAS, kernels NVRTC, bloques Transformer
-//! y forward/generación autoregresiva GPT. La generación inicial aún descarga logits
-//! para sampling host y no dispone de KV cache.
+//! y forward/generación autoregresiva GPT con KV cache residente. La generación
+//! descarga solo los logits del token nuevo para muestrear en host.
 
 use crate::error::{Error, Result};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
@@ -18,6 +18,7 @@ const CUDA_SUCCESS: c_int = 0;
 pub mod cublas;
 pub mod gpt;
 pub mod kernels;
+pub mod kv_cache;
 pub mod tape;
 pub mod tensor;
 pub mod training;

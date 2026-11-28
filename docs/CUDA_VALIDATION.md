@@ -65,6 +65,15 @@ Si una prueba CUDA indica que no hay dispositivo o se omite, revisar primero el 
 - La parada adaptativa corta en el mismo ciclo en ambos dispositivos.
 - `gpt_chat --ttc-cycles 2` produce la misma secuencia en CPU y CUDA.
 
+## KV cache, best-of-N y entrenamiento recurrente
+
+- `cuda_kv_cache_matches_cpu_incremental_when_cuda_is_available`: prefill y
+  decodificación token a token coinciden con CPU (< `2e-4`).
+- `cuda_recurrent_backward_matches_cpu_when_cuda_is_available`: con 3 ciclos,
+  pérdida y todos los gradientes coinciden con CPU (< `5e-4`).
+- `best-of-n` puntuado en CPU devuelve el mismo candidato en CPU y CUDA con el
+  mismo checkpoint y semilla.
+
 ## Resultados medidos (RTX 4060 Laptop, sm_89, driver 13.5)
 
 - Paridad de logits forward CPU/CUDA: máximo `1e-6`; `cargo test --all-features cuda` completo en verde.

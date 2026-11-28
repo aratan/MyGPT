@@ -9,6 +9,37 @@ use mini_gpt::{
 };
 use std::path::PathBuf;
 
+fn greedy_reference(model: &GPT, prompt: &[u32], max_new_tokens: usize) -> Vec<u32> {
+    let mut context = prompt.to_vec();
+    let mut generated = Vec::new();
+    for _ in 0..max_new_tokens {
+        if context.len() > model.max_seq_len() {
+            let excess = context.len() - model.max_seq_len();
+            context.drain(..excess);
+        }
+        let logits = model.forward(&context, 1, context.len()).unwrap();
+        let vocabulary = model.vocab_size();
+        let start = (context.len() - 1) * vocabulary;
+        let next = logits.data()[start..start + vocabulary]
+            .iter()
+            .enumerate()
+            .max_by(|left, right| {
+                left.1
+                    .partial_cmp(right.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(left.0.cmp(&right.0))
+            })
+            .map(|(index, _)| index as u32)
+            .unwrap();
+        context.push(next);
+        generated.push(next);
+        if next == mini_gpt::tokenizer::END_ID {
+            break;
+        }
+    }
+    generated
+}
+
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "mini_gpt_rust_{}_{}_{}",
@@ -133,6 +164,64 @@ fn gpt_backward_updates_gradients_and_adamw() {
     let after = model.output_weights().at(&[0, 0]).unwrap();
     assert_ne!(before, after);
     assert_eq!(optimizer.step_count(), 1);
+}
+
+#[test]
+fn recurrent_training_cycles_accumulate_gradients_and_learn() {
+    let mut model = tiny_model();
+    let tokens: Vec<u32> = (0..8).collect();
+    let targets: Vec<u32> = (1..9).collect();
+    let mask = vec![1u8; 8];
+
+    model.zero_grad();
+    let loss = model
+        .backward_with_cycles(&tokens, 1, 8, &targets, &mask, 2)
+        .unwrap();
+    assert!(loss.is_finite() && loss > 0.0);
+    let gradient_norm: f64 = model
+        .gradients()
+        .tensors()
+        .iter()
+        .flat_map(|gradient| gradient.data().iter())
+        .map(|&value| f64::from(value) * f64::from(value))
+        .sum::<f64>()
+        .sqrt();
+    assert!(gradient_norm > 0.0);
+
+    let (logits, cycles) = model
+        .forward_with_test_time(
+            &tokens,
+            1,
+            8,
+            TestTimeConfig {
+                extra_cycles: 1,
+                halt_tolerance: 0.0,
+            },
+        )
+        .unwrap();
+    assert_eq!(cycles, 2);
+    let expected = mini_gpt::loss::cross_entropy(&logits, &targets, &mask).unwrap();
+    assert!((loss - expected).abs() < 1.0e-5);
+
+    let mut optimizer = AdamW::new(&model, AdamWConfig::default()).unwrap();
+    let mut first = f32::NAN;
+    let mut last = f32::NAN;
+    for step in 0..10 {
+        model.zero_grad();
+        let value = model
+            .backward_with_cycles(&tokens, 1, 8, &targets, &mask, 2)
+            .unwrap();
+        if step == 0 {
+            first = value;
+        }
+        last = value;
+        clip_gradients(&mut model, 1.0).unwrap();
+        optimizer.step(&mut model).unwrap();
+    }
+    assert!(last < first, "la pérdida no bajó: {first} -> {last}");
+    assert!(model
+        .backward_with_cycles(&tokens, 1, 8, &targets, &mask, 0)
+        .is_err());
 }
 
 #[test]
@@ -273,6 +362,108 @@ fn activation_trace_reports_attention_and_logit_lens() {
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("const DATA = {"));
     assert!(html.contains("\"tokens\":[1,2,3,4,5]"));
+}
+
+#[test]
+fn kv_cache_matches_full_forward_incrementally() {
+    let model = tiny_model();
+    let tokens = [1u32, 5, 9, 3, 7];
+    let full = model.forward(&tokens, 1, tokens.len()).unwrap();
+
+    let mut cache = model.new_kv_cache(1).unwrap();
+    assert!(cache.is_empty());
+    let prefill = model
+        .forward_cached(&tokens, 1, tokens.len(), &mut cache)
+        .unwrap();
+    assert_eq!(prefill.shape(), full.shape());
+    let prefill_diff = prefill
+        .data()
+        .iter()
+        .zip(full.data())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(prefill_diff < 1.0e-5, "prefill difiere en {prefill_diff}");
+    assert_eq!(cache.len(), tokens.len());
+
+    // Un token por vez debe reproducir las logits del forward completo.
+    let mut incremental = model.new_kv_cache(1).unwrap();
+    model
+        .forward_cached(&tokens[..1], 1, 1, &mut incremental)
+        .unwrap();
+    let mut last = model
+        .forward_cached(&tokens[1..2], 1, 1, &mut incremental)
+        .unwrap();
+    for &token in &tokens[2..] {
+        last = model
+            .forward_cached(&[token], 1, 1, &mut incremental)
+            .unwrap();
+    }
+    let vocabulary = model.vocab_size();
+    let start = (tokens.len() - 1) * vocabulary;
+    let worst = last
+        .data()
+        .iter()
+        .zip(&full.data()[start..start + vocabulary])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        worst < 1.0e-4,
+        "decodificación incremental difiere en {worst}"
+    );
+}
+
+#[test]
+fn cached_generation_matches_full_recompute() {
+    let model = tiny_model();
+    let prompt: Vec<u32> = (0..30).map(|value| value % 260).collect();
+    let config = GenerationConfig {
+        max_new_tokens: 8,
+        ..GenerationConfig::default()
+    };
+    let generated = model.generate(&prompt, &config).unwrap();
+    assert_eq!(generated, greedy_reference(&model, &prompt, 8));
+}
+
+#[test]
+fn best_of_n_picks_the_highest_likelihood_candidate() {
+    let model = tiny_model();
+    let prompt = [1u32, 2, 3];
+    let config = GenerationConfig {
+        max_new_tokens: 5,
+        strategy: SamplingStrategy::Sampling,
+        temperature: 1.2,
+        top_k: 40,
+        seed: 11,
+        ..GenerationConfig::default()
+    };
+    let best = model.generate_best_of_n(&prompt, &config, 6).unwrap();
+    assert_eq!(best.candidates, 6);
+    assert_eq!(best.tokens.len(), 5);
+
+    let mut expected_score = f32::NEG_INFINITY;
+    let mut expected_tokens = Vec::new();
+    for index in 0..6 {
+        let mut candidate_config = config.clone();
+        if index > 0 {
+            candidate_config.seed = config
+                .seed
+                .wrapping_add((index as u32).wrapping_mul(0x9E37_79B9));
+        }
+        let tokens = model.generate(&prompt, &candidate_config).unwrap();
+        let score = model.mean_log_probability(&prompt, &tokens).unwrap();
+        if index == 0 || score > expected_score {
+            expected_score = score;
+            expected_tokens = tokens;
+        }
+    }
+    assert_eq!(best.tokens, expected_tokens);
+    assert!((best.mean_log_probability - expected_score).abs() < 1.0e-6);
+    assert!(best.mean_log_probability <= 0.0);
+
+    let single = model.generate_best_of_n(&prompt, &config, 1).unwrap();
+    assert_eq!(single.tokens, model.generate(&prompt, &config).unwrap());
+    assert_eq!(model.mean_log_probability(&prompt, &[]).unwrap(), 0.0);
+    assert!(model.generate_best_of_n(&prompt, &config, 0).is_err());
 }
 
 #[test]

@@ -31,6 +31,9 @@
 
 
 ### Added
+- KV cache de K/V por capa para generación incremental en CPU y CUDA; el prompt se procesa una vez y cada token nuevo evalúa solo una posición.
+- Best-of-N por verosimilitud media (`GPT::generate_best_of_n`, `--best-of-n`) y scoring teacher-forced (`mean_log_probability`).
+- Entrenamiento con profundidad recurrente aleatoria (`--train-ttc-cycles`) y backward a través de varios ciclos con pesos compartidos, en CPU y CUDA.
 - Test-time compute por profundidad recurrente: `TestTimeConfig` reutiliza la pila de bloques con inyección residual y parada adaptativa opcional, sin cambiar pesos ni checkpoints. Disponible en CPU y CUDA, y en `gpt_chat` con `--ttc-cycles`/`--ttc-tolerance`.
 - `--device auto|cpu|cuda` en `gpt_train` y `gpt_chat`: entrenamiento GPU completo (backward, clipping, AdamW, evaluación y checkpoints/reanudación) y generación GPU, con error explícito si se pide CUDA sin soporte.
 - `TrainingMonitor` (`src/monitor.rs`): EMA de pérdida con desviación estándar, detección de NaN/Inf y picos, límite de norma de gradientes, divergencia de validación y colapso de entropía, con `SkipStep`, `Rollback`, `EarlyStop` y `Abort`.

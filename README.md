@@ -11,7 +11,7 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`). Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`; la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente el Driver API, NVRTC y cuBLAS, y compila kernels CUDA C en
@@ -174,7 +174,7 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 - La CI estándar usa `ubuntu-latest` sin GPU garantizada: comprueba compilación, Clippy y tests host; no demuestra ejecución CUDA física.
 - La inferencia CPU sigue disponible como referencia y fallback.
 - El entrenamiento GPU mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM; solo salen de la GPU el escalar de pérdida y, explícitamente, los checkpoints.
-- La generación descarga logits para sampling host y recalcula el contexto completo en cada paso. KV cache y sampling residente en GPU siguen pendientes.
+- La generación usa KV cache residente en VRAM: el prompt se procesa una vez y cada paso evalúa solo el token nuevo. El sampling sigue en host (se descargan los logits del token nuevo).
 - `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. `auto` usa CUDA si el binario se compiló con `--features cuda` y hay dispositivo; `cuda` falla de forma explícita si no está disponible (nunca hay fallback silencioso).
 - El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
 
@@ -561,6 +561,7 @@ El monitor está activo por defecto y se puede ajustar o desactivar:
 | `--max-seq-len` | `128` | Longitud máxima (≤ 256) |
 | `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización |
 | `--device` | `cpu` | `auto`, `cpu` o `cuda` |
+| `--train-ttc-cycles` | `1` | Profundidad recurrente máxima muestreada por batch |
 | `--loss-sigma`, `--grad-limit` | `4.0/10.0` | Umbrales del monitor |
 | `--min-entropy-ratio`, `--early-stop-patience`, `--max-rollbacks` | `0.05/3/3` | Parada de emergencia |
 | `--no-monitor` | desactivado | Desactiva el monitor |
@@ -626,6 +627,9 @@ Cómputo extra en inferencia (profundidad recurrente, mismos pesos):
   --model artifacts/model.bin \
   --tokenizer artifacts/tokenizer.bpe \
   --prompt "hola" --ttc-cycles 2 --ttc-tolerance 0.01
+
+# Best-of-N: varias muestras, se elige la más verosímil
+./target/release/gpt_chat ... --strategy sampling --temperature 1.1 --best-of-n 4
 ```
 
 | Opción | Defecto | Descripción |
@@ -641,6 +645,7 @@ Cómputo extra en inferencia (profundidad recurrente, mismos pesos):
 | `--seed` | `42` | Semilla de muestreo |
 | `--ttc-cycles` | `0` | Ciclos extra de cómputo por token (0–32) |
 | `--ttc-tolerance` | `0` | Parada adaptativa si el estado cambia menos que `x`; `0` la desactiva |
+| `--best-of-n` | `1` | Genera N candidatos y elige el de mayor verosimilitud |
 | `--show-top` | `0` | Muestra las N predicciones |
 | `--prompt`, `--expected` | – | Consulta única / evaluación |
 | `--trace`, `--trace-tui`, `--trace-html` | desactivado | Interpretabilidad |

@@ -1,5 +1,6 @@
 //! Forward completo GPT sobre CUDA. Los parámetros se copian una vez y quedan en VRAM.
 
+use super::kv_cache::CudaKvCache;
 use super::tape::ActivationTape;
 use super::tensor::{CudaBackend, CudaTensor};
 use super::transformer::{CudaTransformerBlock, TransformerBlockTape};
@@ -16,6 +17,8 @@ const BLOCK_PARAMETERS: usize = 10;
 pub struct CudaGPT {
     vocab_size: usize,
     max_seq_len: usize,
+    embedding_dim: usize,
+    num_heads: usize,
     token_embeddings: CudaTensor,
     positional_embeddings: CudaTensor,
     blocks: Vec<CudaTransformerBlock>,
@@ -43,9 +46,16 @@ impl CudaGPT {
                 .ok_or_else(|| Error::new(format!("GPT no expone el parámetro {index}")))?;
             gradients.push(backend.zeros(parameter.shape().to_vec())?);
         }
+        let num_heads = model
+            .blocks()
+            .first()
+            .map(|block| block.num_heads())
+            .ok_or_else(|| Error::new("El modelo no tiene bloques Transformer"))?;
         Ok(Self {
             vocab_size: embedding.vocab_size(),
             max_seq_len: embedding.max_seq_len(),
+            embedding_dim: embedding.embedding_dim(),
+            num_heads,
             token_embeddings: backend.upload(embedding.token_embeddings())?,
             positional_embeddings: backend.upload(embedding.positional_embeddings())?,
             blocks,
@@ -73,6 +83,62 @@ impl CudaGPT {
             TestTimeConfig::default(),
         )
         .map(|(logits, _)| logits)
+    }
+
+    /// Crea una KV cache vacía dimensionada para este modelo GPU.
+    pub fn new_kv_cache(&self, backend: &CudaBackend, batch_size: usize) -> Result<CudaKvCache> {
+        if self.embedding_dim % self.num_heads != 0 {
+            return Err(Error::new(
+                "Dimensión incompatible con el número de cabezales",
+            ));
+        }
+        CudaKvCache::new(
+            backend,
+            self.blocks.len(),
+            batch_size,
+            self.num_heads,
+            self.embedding_dim / self.num_heads,
+            self.max_seq_len,
+        )
+    }
+
+    /// Forward incremental en GPU: solo evalúa los tokens nuevos.
+    pub fn forward_cached(
+        &self,
+        backend: &CudaBackend,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        cache: &mut CudaKvCache,
+    ) -> Result<CudaTensor> {
+        if cache.batch_size() != batch_size || cache.num_layers() != self.blocks.len() {
+            return Err(Error::new(
+                "La KV cache CUDA no corresponde al modelo o al batch solicitado",
+            ));
+        }
+        let start = cache.len();
+        if seq_len == 0 || start + seq_len > self.max_seq_len {
+            return Err(Error::new(
+                "La secuencia excede la capacidad de la KV cache CUDA",
+            ));
+        }
+        let mut hidden = backend.embedding_lookup_batched(
+            token_ids,
+            batch_size,
+            seq_len,
+            &self.token_embeddings,
+        )?;
+        hidden = backend.add_position_embeddings_at(&hidden, &self.positional_embeddings, start)?;
+        for (index, block) in self.blocks.iter().enumerate() {
+            hidden = block.forward_cached(backend, &hidden, cache.layer_mut(index)?)?;
+        }
+        let features = backend.layer_norm_last_dim(
+            &hidden,
+            &self.final_norm_gamma,
+            &self.final_norm_beta,
+            self.epsilon,
+        )?;
+        backend.linear(&features, &self.output_weights)
     }
 
     /// Forward con profundidad recurrente y parada adaptativa opcional.
@@ -376,6 +442,26 @@ impl CudaGPT {
         targets: &[u32],
         mask: Option<&[u8]>,
     ) -> Result<f32> {
+        self.backward_with_cycles(backend, token_ids, batch_size, seq_len, targets, mask, 1)
+    }
+
+    /// Backward con varias pasadas compartiendo pesos y cinta por ciclo.
+    pub fn backward_with_cycles(
+        &mut self,
+        backend: &CudaBackend,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        targets: &[u32],
+        mask: Option<&[u8]>,
+        cycles: usize,
+    ) -> Result<f32> {
+        if cycles == 0 || cycles > TestTimeConfig::MAX_EXTRA_CYCLES + 1 {
+            return Err(Error::new(format!(
+                "Los ciclos de entrenamiento deben estar entre 1 y {}",
+                TestTimeConfig::MAX_EXTRA_CYCLES + 1
+            )));
+        }
         let positions = batch_size
             .checked_mul(seq_len)
             .ok_or_else(|| Error::new("batch_size * seq_len excede usize"))?;
@@ -439,66 +525,84 @@ impl CudaGPT {
             ..
         } = self;
 
-        let mut tape = ActivationTape::new();
         let embedded =
             backend.embedding_lookup_batched(token_ids, batch_size, seq_len, token_embeddings)?;
-        let mut hidden = backend.add_position_embeddings(&embedded, positional_embeddings)?;
-        let mut block_tapes: Vec<TransformerBlockTape> = Vec::with_capacity(blocks.len());
-        for block in blocks.iter() {
-            let forward = block.forward_tape(backend, hidden, &mut tape)?;
-            block_tapes.push(forward.tape);
-            hidden = forward.output;
+        let injection = backend.add_position_embeddings(&embedded, positional_embeddings)?;
+        let mut hidden = backend.copy(&injection)?;
+        let mut stages: Vec<(ActivationTape, Vec<TransformerBlockTape>)> =
+            Vec::with_capacity(cycles);
+        for cycle in 0..cycles {
+            if cycle > 0 {
+                hidden = backend.add(&hidden, &injection)?;
+            }
+            let mut tape = ActivationTape::new();
+            let mut block_tapes: Vec<TransformerBlockTape> = Vec::with_capacity(blocks.len());
+            for block in blocks.iter() {
+                let forward = block.forward_tape(backend, hidden, &mut tape)?;
+                block_tapes.push(forward.tape);
+                hidden = forward.output;
+            }
+            stages.push((tape, block_tapes));
         }
 
-        let final_input = tape.record("gpt.final_input", hidden);
+        let final_stage = stages.len() - 1;
+        let (final_tape, _) = &mut stages[final_stage];
+        let final_input = final_tape.record("gpt.final_input", hidden);
         let features = backend.layer_norm_last_dim(
-            tape.get(final_input)?,
+            final_tape.get(final_input)?,
             final_norm_gamma,
             final_norm_beta,
             *epsilon,
         )?;
-        let features = tape.record("gpt.features", features);
-        let logits = backend.linear(tape.get(features)?, output_weights)?;
+        let features = final_tape.record("gpt.features", features);
+        let logits = backend.linear(final_tape.get(features)?, output_weights)?;
         let (loss, logits_gradient) =
             backend.cross_entropy(&logits, targets, mask_tensor.as_ref(), valid_positions)?;
 
         let (features_gradient, output_weights_gradient) =
-            backend.linear_backward(tape.get(features)?, output_weights, &logits_gradient)?;
+            backend.linear_backward(final_tape.get(features)?, output_weights, &logits_gradient)?;
         let (final_input_gradient, final_gamma_gradient, final_beta_gradient) = backend
             .layer_norm_backward_last_dim(
-                tape.get(final_input)?,
+                final_tape.get(final_input)?,
                 final_norm_gamma,
                 &features_gradient,
                 *epsilon,
             )?;
         let mut hidden_gradient = final_input_gradient;
 
-        for (block_index, block) in blocks.iter().enumerate().rev() {
-            let (input_gradient, block_gradients) =
-                block.backward(backend, &tape, &block_tapes[block_index], &hidden_gradient)?;
-            hidden_gradient = input_gradient;
-            let base = 2 + block_index * BLOCK_PARAMETERS;
-            accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
-            accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
-            accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
-            accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
-            accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
-            accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
-            accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
-            accumulate(
-                backend,
-                gradients,
-                base + 7,
-                &block_gradients.output_weights,
-            )?;
-            accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
-            accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
-        }
-
         let embedding_dim = token_embeddings.shape()[1];
+        let mut injection_gradient = backend.zeros([batch_size, seq_len, embedding_dim])?;
+        for stage_index in (0..stages.len()).rev() {
+            let (tape, block_tapes) = &stages[stage_index];
+            for (block_index, block) in blocks.iter().enumerate().rev() {
+                let (input_gradient, block_gradients) =
+                    block.backward(backend, tape, &block_tapes[block_index], &hidden_gradient)?;
+                hidden_gradient = input_gradient;
+                let base = 2 + block_index * BLOCK_PARAMETERS;
+                accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
+                accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
+                accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
+                accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
+                accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
+                accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
+                accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
+                accumulate(
+                    backend,
+                    gradients,
+                    base + 7,
+                    &block_gradients.output_weights,
+                )?;
+                accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
+                accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
+            }
+            if stage_index > 0 {
+                backend.add_assign(&mut injection_gradient, &hidden_gradient)?;
+            }
+        }
+        let embedding_gradient = backend.add(&hidden_gradient, &injection_gradient)?;
         let (token_gradient, position_gradient) = backend.embedding_backward(
             token_ids,
-            &hidden_gradient,
+            &embedding_gradient,
             *vocab_size,
             *max_seq_len,
             embedding_dim,
@@ -575,6 +679,51 @@ impl CudaGPT {
             return Ok(Vec::new());
         }
 
+        if test_time.enabled() {
+            self.generate_recomputing(backend, prompt, config, test_time)
+        } else {
+            self.generate_cached(backend, prompt, config)
+        }
+    }
+
+    fn sample_logits(
+        &self,
+        context: &[u32],
+        mut last_logits: Vec<f32>,
+        config: &GenerationConfig,
+        rng: &mut Rng,
+    ) -> Result<u32> {
+        if config.repetition_penalty != 1.0 {
+            GPT::apply_repetition_penalty(
+                context,
+                &mut last_logits,
+                config.repetition_penalty,
+                config.repetition_window,
+            )?;
+        }
+        GPT::select_token(
+            &last_logits,
+            config.temperature,
+            config.strategy,
+            rng,
+            config.top_k,
+        )
+    }
+
+    fn stop_id(&self, config: &GenerationConfig) -> u32 {
+        match config.stop_condition {
+            StopCondition::EndOfTurn => crate::tokenizer::EOT_ID,
+            StopCondition::EndOfConversation => crate::tokenizer::END_ID,
+        }
+    }
+
+    fn generate_recomputing(
+        &self,
+        backend: &CudaBackend,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        test_time: TestTimeConfig,
+    ) -> Result<Vec<u32>> {
         let mut context = prompt.to_vec();
         let mut generated = Vec::with_capacity(config.max_new_tokens);
         let mut rng = Rng::new(config.seed);
@@ -586,32 +735,53 @@ impl CudaGPT {
             let (logits, _) =
                 self.forward_with_test_time(backend, &context, 1, context.len(), test_time)?;
             let host_logits = backend.to_host(&logits)?;
-            let start = (context.len() - 1) * self.vocab_size;
-            let mut last_logits = host_logits.data()[start..start + self.vocab_size].to_vec();
-
-            if config.repetition_penalty != 1.0 {
-                GPT::apply_repetition_penalty(
-                    &context,
-                    &mut last_logits,
-                    config.repetition_penalty,
-                    config.repetition_window,
-                )?;
-            }
-            let next = GPT::select_token(
-                &last_logits,
-                config.temperature,
-                config.strategy,
-                &mut rng,
-                config.top_k,
-            )?;
+            let last_row = host_logits.shape()[1] - 1;
+            let start = last_row * self.vocab_size;
+            let last_logits = host_logits.data()[start..start + self.vocab_size].to_vec();
+            let next = self.sample_logits(&context, last_logits, config, &mut rng)?;
             context.push(next);
             generated.push(next);
-            let stop_id = match config.stop_condition {
-                StopCondition::EndOfTurn => crate::tokenizer::EOT_ID,
-                StopCondition::EndOfConversation => crate::tokenizer::END_ID,
-            };
-            if next == stop_id {
+            if next == self.stop_id(config) {
                 break;
+            }
+        }
+        Ok(generated)
+    }
+
+    fn generate_cached(
+        &self,
+        backend: &CudaBackend,
+        prompt: &[u32],
+        config: &GenerationConfig,
+    ) -> Result<Vec<u32>> {
+        let mut context = prompt.to_vec();
+        if context.len() > self.max_seq_len {
+            let excess = context.len() - self.max_seq_len;
+            context.drain(..excess);
+        }
+        let mut cache = self.new_kv_cache(backend, 1)?;
+        let mut logits = self.forward_cached(backend, &context, 1, context.len(), &mut cache)?;
+        let mut generated = Vec::with_capacity(config.max_new_tokens);
+        let mut rng = Rng::new(config.seed);
+        for _ in 0..config.max_new_tokens {
+            let host_logits = backend.to_host(&logits)?;
+            let last_row = host_logits.shape()[1] - 1;
+            let start = last_row * self.vocab_size;
+            let last_logits = host_logits.data()[start..start + self.vocab_size].to_vec();
+            let next = self.sample_logits(&context, last_logits, config, &mut rng)?;
+            context.push(next);
+            generated.push(next);
+            if next == self.stop_id(config) {
+                break;
+            }
+            if context.len() > self.max_seq_len {
+                let excess = context.len() - self.max_seq_len;
+                context.drain(..excess);
+                cache = self.new_kv_cache(backend, 1)?;
+                logits = self.forward_cached(backend, &context, 1, context.len(), &mut cache)?;
+            } else {
+                let token = *context.last().expect("el contexto acaba de crecer");
+                logits = self.forward_cached(backend, &[token], 1, 1, &mut cache)?;
             }
         }
         Ok(generated)
@@ -639,6 +809,61 @@ fn accumulate(
 mod tests {
     use super::*;
     use crate::gpt::{SamplingStrategy, GPT};
+
+    #[test]
+    fn cuda_kv_cache_matches_cpu_incremental_when_cuda_is_available() {
+        let runtime = match super::super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let model = GPT::new(32, 8, 2, 2, 16, 8, 99, 1.0e-5).unwrap();
+        let gpu_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let tokens = [1u32, 4, 7, 2, 9];
+        let cpu_logits = model.forward(&tokens, 1, tokens.len()).unwrap();
+
+        let mut cache = gpu_model.new_kv_cache(&backend, 1).unwrap();
+        let prefill = gpu_model
+            .forward_cached(&backend, &tokens, 1, tokens.len(), &mut cache)
+            .unwrap();
+        let prefill = gpu_model.logits_to_host(&backend, &prefill).unwrap();
+        let prefill_worst = cpu_logits
+            .data()
+            .iter()
+            .zip(prefill.data())
+            .map(|(cpu, gpu)| (cpu - gpu).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            prefill_worst < 2.0e-4,
+            "prefill cacheado difiere del CPU en {prefill_worst}"
+        );
+        assert_eq!(cache.len(), tokens.len());
+
+        let mut incremental = gpu_model.new_kv_cache(&backend, 1).unwrap();
+        gpu_model
+            .forward_cached(&backend, &tokens[..2], 1, 2, &mut incremental)
+            .unwrap();
+        let mut logits = gpu_model
+            .forward_cached(&backend, &tokens[2..3], 1, 1, &mut incremental)
+            .unwrap();
+        for &token in &tokens[3..] {
+            logits = gpu_model
+                .forward_cached(&backend, &[token], 1, 1, &mut incremental)
+                .unwrap();
+        }
+        let logits = gpu_model.logits_to_host(&backend, &logits).unwrap();
+        let vocabulary = gpu_model.vocab_size;
+        let worst = logits
+            .data()
+            .iter()
+            .zip(&cpu_logits.data()[(tokens.len() - 1) * vocabulary..tokens.len() * vocabulary])
+            .map(|(gpu, cpu)| (gpu - cpu).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst < 2.0e-4,
+            "decodificación cacheada incremental difiere en {worst}"
+        );
+    }
 
     #[test]
     fn cuda_test_time_cycles_match_cpu_when_cuda_is_available() {
@@ -783,6 +1008,51 @@ mod tests {
         assert!(
             worst.1 < 2.0e-4,
             "gradiente {} difiere en {}",
+            worst.0,
+            worst.1
+        );
+    }
+
+    #[test]
+    fn cuda_recurrent_backward_matches_cpu_when_cuda_is_available() {
+        let runtime = match super::super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let mut model = GPT::new(32, 8, 2, 2, 16, 8, 2027, 1.0e-5).unwrap();
+        let tokens = [1u32, 4, 7, 2, 9, 3, 5];
+        let inputs = &tokens[..tokens.len() - 1];
+        let targets = &tokens[1..];
+        let cpu_loss = model
+            .backward_with_cycles(inputs, 1, inputs.len(), targets, &[], 3)
+            .unwrap();
+        let mut gpu_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let gpu_loss = gpu_model
+            .backward_with_cycles(&backend, inputs, 1, inputs.len(), targets, None, 3)
+            .unwrap();
+        backend.synchronize().unwrap();
+        assert!(
+            (cpu_loss - gpu_loss).abs() < 2.0e-3,
+            "pérdida recurrente CPU {cpu_loss} != CUDA {gpu_loss}"
+        );
+        let mut worst = (String::new(), 0.0f32);
+        for index in 0..model.parameter_count_refs() {
+            let (name, _) = model.parameter_spec(index).unwrap();
+            let (_, cpu_gradient) = model.parameter(index).unwrap();
+            let actual = backend
+                .to_host(gpu_model.gradient(index).expect("gradiente CUDA"))
+                .unwrap();
+            for (got, want) in actual.data().iter().zip(cpu_gradient.data()) {
+                let difference = (got - want).abs();
+                if difference > worst.1 {
+                    worst = (name.clone(), difference);
+                }
+            }
+        }
+        assert!(
+            worst.1 < 5.0e-4,
+            "gradiente recurrente {} difiere en {}",
             worst.0,
             worst.1
         );

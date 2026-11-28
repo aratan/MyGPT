@@ -97,14 +97,34 @@ impl Embedding {
     }
 
     pub fn forward(&self, token_ids: &[u32], batch_size: usize, seq_len: usize) -> Result<Tensor> {
+        self.forward_at(token_ids, batch_size, seq_len, 0)
+    }
+
+    /// Embeddings con posiciones absolutas desde `start_position`.
+    ///
+    /// Permite decodificación incremental: el token nuevo usa la posición que
+    /// le corresponde en el contexto ya cacheado.
+    pub fn forward_at(
+        &self,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        start_position: usize,
+    ) -> Result<Tensor> {
         let mut output = self.token_forward(token_ids, batch_size, seq_len)?;
+        let end_position = start_position
+            .checked_add(seq_len)
+            .ok_or_else(|| Error::new("La posición de embedding excede usize"))?;
+        if end_position > self.max_seq_len {
+            return Err(Error::new("Sequence length exceeds max_seq_len"));
+        }
         let dimension = self.embedding_dim;
         let positions = self.positional_embeddings.data();
         let data = output.data_mut();
         for batch in 0..batch_size {
             for position in 0..seq_len {
                 let output_offset = (batch * seq_len + position) * dimension;
-                let position_offset = position * dimension;
+                let position_offset = (start_position + position) * dimension;
                 for index in 0..dimension {
                     data[output_offset + index] += positions[position_offset + index];
                 }
