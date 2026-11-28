@@ -1,0 +1,10 @@
+MINI_GPT_TRAINING_STATE 1
+corpus "/home/victor/proyecto/MyGPT/data/conversations.txt"
+tokenizer "/home/victor/proyecto/MyGPT/artifacts/tokenizer.bpe"
+epoch 4
+processed_tokens 2404
+generator "1022594259892198953,5328361003135280027,6804607789119451269,13303617563858684997"
+training_cursor 4
+validation_cursor 3
+training_order 3 5 7 8 0 9 1 11 6 2 4 10
+validation_order 0 1 2
