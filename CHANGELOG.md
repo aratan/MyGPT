@@ -61,7 +61,9 @@
 - `add_position_embeddings_f32` did not declare its output pointer, so the kernel wrote into the embedding buffer and left the output uninitialized. This broke full GPT forward on real hardware and is now covered by the CPU/CUDA parity tests.
 
 ### Notes
-- CUDA inference includes full GPT forward, TransformerBlock execution and autoregressive generation; the generation path still transfers logits to host for sampling and recomputes the full context per generated token (no KV cache yet).
+- CUDA inference includes KV cache CPU/CUDA and GPU-resident sampling; only the selected token ID returns to host. BF16 is available for inference projections with FP32 accumulation; training remains FP32.
+- The checkpoint files are individually atomic but are not yet a multi-file transaction. BF16 training, AdamW 8-bit and optimizer offload remain unimplemented.
+- Automatic release is already wired to pushes on `main` associated with a merged PR; `release:major`, `release:minor` and `release:skip` control SemVer behavior.
 - `gpt_train` and `gpt_chat` accept `--device auto|cpu|cuda`; CUDA is used only when built with `--features cuda` and a device is available.
 - The training monitor checks loss and gradients every step, and validation/entropy every `--eval-every`; rollbacks restore the last on-disk checkpoint.
 
