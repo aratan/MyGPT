@@ -22,10 +22,10 @@ cargo run --release --example inference_bench --all-features
 
 | Ruta | Tokens/s | Tiempo (192 tokens) |
 |---|---:|---:|
-| CPU con KV cache | 752.0 | 255 ms |
-| CPU recomputando el contexto | 16.3 | 11.77 s |
-| CUDA con KV cache y sampling GPU | 24.6 | 7.82 s |
-| CUDA decode sin sampling (32 pasos) | 29.3 | 1.09 s |
+| CPU con KV cache | 937.5 | 205 ms |
+| CPU recomputando el contexto | 16.2 | 11.88 s |
+| CUDA con KV cache y sampling GPU | 24.8 | 7.73 s |
+| CUDA decode sin sampling (32 pasos) | 28.7 | 1.12 s |
 
 El KV cache multiplica por ~46 la generación CPU frente a recalcular todo el
 contexto en esta configuración.
