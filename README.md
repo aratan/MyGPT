@@ -238,9 +238,13 @@ frase por línea). El vocabulario base tiene 260 tokens y cada merge añade uno.
 Ejemplo pequeño para comprobar que todo funciona entrena en GPU:
 
 ```bash
+# Compilar una vez con CUDA habilitado:
+cargo build --release --features cuda --bin gpt_train
+
 ./target/release/gpt_train \
   --corpus data/conversations.txt \
   --tokenizer artifacts/tokenizer.bpe \
+  --device cuda \
   --steps 20 --batch-size 2 --context-length 64 \
   --embedding-dim 128 --num-heads 4 --num-layers 2 --mlp-hidden-dim 256 \
   --max-seq-len 64 \
