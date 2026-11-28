@@ -70,7 +70,8 @@ impl ActivationTape {
             .map(|entry| entry.label.as_str())
     }
 
-    /// Libera la VRAM de una activación. Llamarla dos veces es un error.
+    /// Libera la referencia de una activación. El allocator puede conservar
+    /// el bloque en su pool CUDA para reutilizarlo. Llamarla dos veces es error.
     pub fn release(&mut self, reference: TapeRef) -> Result<()> {
         let entry = self.entries.get_mut(reference.0).ok_or_else(|| {
             Error::new(format!(
@@ -123,7 +124,9 @@ impl ActivationTape {
     }
 
     /// Libera todas las activaciones y vacía el registro.
+    /// Los bytes vivos pasan al contador acumulado de bytes liberados.
     pub fn clear(&mut self) {
+        self.released_bytes = self.released_bytes.saturating_add(self.live_bytes);
         self.entries.clear();
         self.live_bytes = 0;
     }
@@ -168,5 +171,6 @@ mod tests {
         tape.clear();
         assert!(tape.is_empty());
         assert_eq!(tape.live_bytes(), 0);
+        assert_eq!(tape.released_bytes(), 40);
     }
 }
