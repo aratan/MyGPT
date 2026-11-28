@@ -19,6 +19,7 @@ pub mod cublas;
 pub mod kernels;
 pub mod gpt;
 pub mod tensor;
+pub mod training;
 pub mod transformer;
 
 /// Información consultada directamente al CUDA Driver API.
@@ -512,3 +513,4 @@ mod dynamic {
 
 pub use transformer::CudaTransformerBlock;
 pub use gpt::CudaGPT;
+pub use training::{CudaParameterState, CudaTrainingState};
