@@ -160,7 +160,7 @@ impl CudaKernelModule {
         id_buffer.copy_from_host(&encoded)?;
         let output_len = ids.len().checked_mul(embedding_dim)
             .ok_or_else(|| Error::new("Output embeddings fuera de rango"))?;
-        let mut output = context.allocate_f32(output_len)?;
+        let output = context.allocate_f32(output_len)?;
         let mut ids_ptr = id_buffer.pointer;
         let mut table_ptr = table.pointer;
         let mut output_ptr = output.pointer;
@@ -636,7 +636,7 @@ extern "C" __global__ void causal_attention_f32(
  unsigned long long row=(unsigned long long)blockIdx.x*blockDim.x+threadIdx.x;
  if(row>=batch*heads*seq)return;
  unsigned long long query=row%seq, base=(row/seq)*seq*head_dim, qo=base+query*head_dim;
- float scale=rsqrtf((float)head_dim), maximum=-INFINITY;
+ float scale=rsqrtf((float)head_dim), maximum=-3.402823466e+38F;
  for(unsigned long long key=0;key<=query;++key){
   unsigned long long ko=base+key*head_dim; float score=0.0f;
   for(unsigned long long d=0;d<head_dim;++d)score+=q[qo+d]*k[ko+d];
@@ -667,7 +667,7 @@ extern "C" __global__ void softmax_rows_f32(
     float* maxima = shared;
     float* sums = shared + blockDim.x;
     unsigned int tid = threadIdx.x;
-    float local_max = -INFINITY;
+    float local_max = -3.402823466e+38F;
     for (unsigned long long col = tid; col < columns; col += blockDim.x)
         local_max = fmaxf(local_max, input[row * columns + col]);
     maxima[tid] = local_max;
