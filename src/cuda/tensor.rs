@@ -798,6 +798,44 @@ impl CudaBackend {
         Ok(output)
     }
 
+    /// Suma residual y LayerNorm sobre la última dimensión en una sola pasada
+    /// de kernel. Devuelve `(suma, normalizado)`.
+    pub fn add_layer_norm_last_dim(
+        &self,
+        residual: &CudaTensor,
+        added: &CudaTensor,
+        gamma: &CudaTensor,
+        beta: &CudaTensor,
+        epsilon: f32,
+    ) -> Result<(CudaTensor, CudaTensor)> {
+        self.require_same_shape(residual, added)?;
+        let columns = *residual
+            .shape
+            .last()
+            .ok_or_else(|| Error::new("add+LayerNorm requiere al menos una dimensión"))?;
+        if gamma.shape != [columns] || beta.shape != [columns] {
+            return Err(Error::new(
+                "Gamma y beta deben tener shape [última_dimensión]",
+            ));
+        }
+        let rows = residual.len() / columns;
+        let mut summed = self.allocate_like(residual)?;
+        let mut normalized = self.allocate_like(residual)?;
+        self.kernels.add_layer_norm_rows(
+            &residual.buffer,
+            &added.buffer,
+            &gamma.buffer,
+            &beta.buffer,
+            &mut summed.buffer,
+            &mut normalized.buffer,
+            rows,
+            columns,
+            epsilon,
+            None,
+        )?;
+        Ok((summed, normalized))
+    }
+
     /// Producto matricial 2D FP32 con cuBLAS.
     pub fn matmul(&self, lhs: &CudaTensor, rhs: &CudaTensor) -> Result<CudaTensor> {
         if lhs.shape.len() != 2 || rhs.shape.len() != 2 || lhs.shape[1] != rhs.shape[0] {
@@ -1310,7 +1348,6 @@ mod attention_tests {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod precision_tests {
     use super::*;
 
@@ -1392,6 +1429,67 @@ mod attention_composition_tests {
         backend.synchronize().unwrap();
         for (got, want) in actual.data().iter().zip(expected.data()) {
             assert!((got - want).abs() < 3.0e-4, "CUDA {got} != CPU {want}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fused_add_layer_norm_tests {
+    use super::*;
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn fused_add_layer_norm_matches_separate_operations_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let (rows, columns) = (3usize, 5usize);
+        let residual_data: Vec<f32> = (0..rows * columns)
+            .map(|index| (index as f32 - 7.0) * 0.17)
+            .collect();
+        let added_data: Vec<f32> = (0..rows * columns)
+            .map(|index| (index as f32 + 2.0) * -0.11)
+            .collect();
+        let gamma_data: Vec<f32> = (0..columns).map(|index| 0.5 + index as f32 * 0.2).collect();
+        let beta_data: Vec<f32> = (0..columns)
+            .map(|index| index as f32 * 0.05 - 0.1)
+            .collect();
+        let residual = backend
+            .upload(&Tensor::new([rows, columns], residual_data).unwrap())
+            .unwrap();
+        let added = backend
+            .upload(&Tensor::new([rows, columns], added_data).unwrap())
+            .unwrap();
+        let gamma = backend
+            .upload(&Tensor::new([columns], gamma_data).unwrap())
+            .unwrap();
+        let beta = backend
+            .upload(&Tensor::new([columns], beta_data).unwrap())
+            .unwrap();
+
+        let separate_sum = backend.add(&residual, &added).unwrap();
+        let separate_norm = backend
+            .layer_norm_last_dim(&separate_sum, &gamma, &beta, 1.0e-5)
+            .unwrap();
+        let (fused_sum, fused_norm) = backend
+            .add_layer_norm_last_dim(&residual, &added, &gamma, &beta, 1.0e-5)
+            .unwrap();
+        backend.synchronize().unwrap();
+
+        let separate_sum = backend.to_host(&separate_sum).unwrap();
+        let separate_norm = backend.to_host(&separate_norm).unwrap();
+        let fused_sum = backend.to_host(&fused_sum).unwrap();
+        let fused_norm = backend.to_host(&fused_norm).unwrap();
+        for (fused, separate) in fused_sum.data().iter().zip(separate_sum.data()) {
+            assert_eq!(fused, separate);
+        }
+        for (fused, separate) in fused_norm.data().iter().zip(separate_norm.data()) {
+            assert!(
+                (fused - separate).abs() < 1.0e-6,
+                "fusión {fused} != separado {separate}"
+            );
         }
     }
 }

@@ -38,6 +38,23 @@ Las cifras varían entre ejecuciones (se han observado 640–1010 tok/s en CPU y
 23–29 tok/s en CUDA FP32) porque la GPU está compartida. No se deben comparar
 runs distintos como si fueran una mejora del código.
 
+### Fusión `add + LayerNorm`
+
+El decode cacheado usa un kernel que suma el residual y aplica LayerNorm por
+fila en un solo lanzamiento (`add_layer_norm_rows_f32`), en lugar de un kernel
+de suma seguido de otro de LayerNorm. La comparación alternada contra el binario
+anterior, en el mismo estado de GPU compartida, no mostró mejora medible:
+
+| Versión | FP32 decode | BF16 decode |
+|---|---:|---:|
+| Antes | 27,9–29,0 tok/s | 31,9–32,4 tok/s |
+| Con fusión | 27,9–28,0 tok/s | 31,9–32,2 tok/s |
+
+La fusión elimina 6 lanzamientos por token, pero con el reloj SM a 210 MHz y
+~6,3 GB ocupados el coste dominante no son esos lanzamientos. Se mantiene por
+corrección y para volver a medirla con la GPU libre; no se atribuye una mejora
+que no se ha observado.
+
 ## Aviso sobre la medición CUDA
 
 La medición se ejecutó con otro proceso (`llama-server`) ocupando ~5.8 GB de

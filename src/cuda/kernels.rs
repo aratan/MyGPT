@@ -990,6 +990,78 @@ impl CudaKernelModule {
         }
     }
 
+    /// Suma residual y LayerNorm en un solo lanzamiento por fila.
+    /// Escribe la suma en `summed` y su normalización en `normalized`.
+    pub fn add_layer_norm_rows(
+        &self,
+        residual: &CudaBuffer,
+        added: &CudaBuffer,
+        gamma: &CudaBuffer,
+        beta: &CudaBuffer,
+        summed: &mut CudaBuffer,
+        normalized: &mut CudaBuffer,
+        rows: usize,
+        columns: usize,
+        epsilon: f32,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let total = rows
+            .checked_mul(columns)
+            .ok_or_else(|| Error::new("Dimensiones add+LayerNorm fuera de rango"))?;
+        if rows == 0
+            || columns == 0
+            || residual.len < total
+            || added.len < total
+            || summed.len < total
+            || normalized.len < total
+            || gamma.len < columns
+            || beta.len < columns
+            || !epsilon.is_finite()
+            || epsilon <= 0.0
+        {
+            return Err(Error::new(
+                "Buffers, dimensiones o epsilon incompatibles en add+LayerNorm CUDA",
+            ));
+        }
+        self.validate_contexts(&[residual, added, gamma, beta, summed, normalized], stream)?;
+        let mut residual_arg = residual.pointer;
+        let mut added_arg = added.pointer;
+        let mut gamma_arg = gamma.pointer;
+        let mut beta_arg = beta.pointer;
+        let mut summed_arg = summed.pointer;
+        let mut normalized_arg = normalized.pointer;
+        let mut rows_arg = u64::try_from(rows).map_err(|_| Error::new("Filas fuera de rango"))?;
+        let mut columns_arg =
+            u64::try_from(columns).map_err(|_| Error::new("Columnas fuera de rango"))?;
+        let mut epsilon_arg = epsilon;
+        let mut args = [
+            (&mut residual_arg as *mut u64).cast::<c_void>(),
+            (&mut added_arg as *mut u64).cast::<c_void>(),
+            (&mut gamma_arg as *mut u64).cast::<c_void>(),
+            (&mut beta_arg as *mut u64).cast::<c_void>(),
+            (&mut summed_arg as *mut u64).cast::<c_void>(),
+            (&mut normalized_arg as *mut u64).cast::<c_void>(),
+            (&mut rows_arg as *mut u64).cast::<c_void>(),
+            (&mut columns_arg as *mut u64).cast::<c_void>(),
+            (&mut epsilon_arg as *mut f32).cast::<c_void>(),
+        ];
+        let kernel = self.function("add_layer_norm_rows_f32")?;
+        unsafe {
+            kernel.launch(
+                [
+                    u32::try_from(rows)
+                        .map_err(|_| Error::new("Grid add+LayerNorm fuera de rango"))?,
+                    1,
+                    1,
+                ],
+                [256, 1, 1],
+                256 * 2 * 4,
+                stream,
+                &mut args,
+            )
+        }
+    }
+
     /// LayerNorm por fila: (x - mean) / sqrt(var + epsilon) * gamma + beta.
     pub fn layer_norm_rows(
         &self,
@@ -2207,6 +2279,49 @@ extern "C" __global__ void layer_norm_rows_f32(
     for (unsigned long long col = tid; col < columns; col += blockDim.x) {
         float normalized = (input[row * columns + col] - mean) * inverse_std;
         output[row * columns + col] = normalized * gamma[col] + beta[col];
+    }
+}
+extern "C" __global__ void add_layer_norm_rows_f32(
+    const float* residual, const float* added, const float* gamma,
+    const float* beta, float* summed, float* normalized,
+    unsigned long long rows, unsigned long long columns, float epsilon
+) {
+    unsigned long long row = blockIdx.x;
+    if (row >= rows) return;
+    extern __shared__ float shared[];
+    float* sums = shared;
+    float* squares = shared + blockDim.x;
+    unsigned int tid = threadIdx.x;
+    float local_sum = 0.0f;
+    for (unsigned long long col = tid; col < columns; col += blockDim.x) {
+        float value = residual[row * columns + col] + added[row * columns + col];
+        summed[row * columns + col] = value;
+        local_sum += value;
+    }
+    sums[tid] = local_sum;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        __syncthreads();
+    }
+    float mean = sums[0] / (float)columns;
+    float local_variance = 0.0f;
+    for (unsigned long long col = tid; col < columns; col += blockDim.x) {
+        float centered = summed[row * columns + col] - mean;
+        local_variance += centered * centered;
+    }
+    squares[tid] = local_variance;
+    __syncthreads();
+    for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) squares[tid] += squares[tid + stride];
+        __syncthreads();
+    }
+    float variance = squares[0] / (float)columns;
+    float inverse_std = rsqrtf(variance + epsilon);
+    for (unsigned long long col = tid; col < columns; col += blockDim.x) {
+        float value = summed[row * columns + col];
+        float scale = (value - mean) * inverse_std;
+        normalized[row * columns + col] = scale * gamma[col] + beta[col];
     }
 }
 extern "C" __global__ void reduce_sum_f32(

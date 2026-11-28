@@ -217,9 +217,9 @@ impl CudaTransformerBlock {
             &self.output_weights,
             &self.output_weights_bf16,
         )?;
-        let residual = backend.add(input, &attention_output)?;
-        let normalized_mlp = backend.layer_norm_last_dim(
-            &residual,
+        let (residual, normalized_mlp) = backend.add_layer_norm_last_dim(
+            input,
+            &attention_output,
             &self.norm2_gamma,
             &self.norm2_beta,
             self.epsilon,
