@@ -175,10 +175,11 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 - La inferencia CPU sigue disponible como referencia y fallback.
 - El entrenamiento GPU mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM; solo salen de la GPU el escalar de pérdida y, explícitamente, los checkpoints.
 - La generación usa KV cache residente en VRAM: el prompt se procesa una vez y cada paso evalúa solo el token nuevo. El sampling se ejecuta en GPU (penalización, temperatura y top-k) y solo devuelve el ID elegido; no se descargan los logits del vocabulario.
+- `gpt_chat --device cuda --dtype bf16` ejecuta las proyecciones lineales en BF16 con acumulación FP32, manteniendo los pesos maestros en FP32. El entrenamiento sigue siendo FP32 (ver [docs/MIXED-PRECISION.md](docs/MIXED-PRECISION.md)).
 - `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. `auto` usa CUDA si el binario se compiló con `--features cuda` y hay dispositivo; `cuda` falla de forma explícita si no está disponible (nunca hay fallback silencioso).
 - El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
 
-Consulta [docs/CUDA-TRAINING.md](docs/CUDA-TRAINING.md) para compilar, seleccionar dispositivo, entrenar/reanudar en GPU y ejecutar las pruebas físicas, y [docs/BENCHMARKS.md](docs/BENCHMARKS.md) para la metodología y los resultados CPU/CUDA.
+Consulta [docs/CUDA-TRAINING.md](docs/CUDA-TRAINING.md) para compilar, seleccionar dispositivo, entrenar/reanudar en GPU y ejecutar las pruebas físicas, y [docs/BENCHMARKS.md](docs/BENCHMARKS.md) para la metodología y los resultados CPU/CUDA; [docs/MIXED-PRECISION.md](docs/MIXED-PRECISION.md) detalla BF16 y sus límites.
 
 ## 6. Compilación
 
@@ -756,9 +757,10 @@ Se comprobó además:
   lo seleccionan con `--device cuda` cuando el binario se compila con
   `--features cuda`. La validación física en una RTX 4060 Laptop confirma
   los kernels y la paridad CPU/CUDA; la CI host no la sustituye.
-- No hay precisión mixta (fp16/bf16). La acumulación de gradientes sí está
-  disponible (`--grad-accum`) para aumentar el batch efectivo sin multiplicar
-  la memoria de activaciones.
+- BF16 está disponible solo para inferencia CUDA (`--dtype bf16`); el
+  entrenamiento permanece FP32 y el backward rechaza modelos BF16. No hay FP16.
+  La acumulación de gradientes sí está disponible (`--grad-accum`) para
+  aumentar el batch efectivo sin multiplicar la memoria de activaciones.
 - Los checkpoints se escriben de forma atómica por archivo (temporal + `fsync` +
   `rename`), pero modelo, AdamW y estado de datos no forman una transacción
   única: una interrupción entre ellos puede dejar un trío incompleto. Reanudar

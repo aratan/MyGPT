@@ -5,7 +5,9 @@
 //! Los argumentos de kernel se pasan como punteros a sus valores ABI; el
 //! llamador debe garantizar su validez y el layout esperado por el kernel.
 
-use super::{dynamic, ContextInner, CudaBuffer, CudaContext, CudaStream, Error, Result};
+use super::{
+    dynamic, ContextInner, CudaBf16Buffer, CudaBuffer, CudaContext, CudaStream, Error, Result,
+};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -789,6 +791,43 @@ impl CudaKernelModule {
         ];
         let kernel = self.function("causal_attention_f32")?;
         unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
+    /// Convierte FP32 a BF16 con redondeo al par más cercano.
+    pub fn f32_to_bf16(
+        &self,
+        input: &CudaBuffer,
+        output: &CudaBf16Buffer,
+        len: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        if len == 0 || input.len < len || output.len < len {
+            return Err(Error::new("Longitud incompatible en conversión FP32→BF16"));
+        }
+        if !Arc::ptr_eq(&self.context, &input.context)
+            || !Arc::ptr_eq(&self.context, &output.context)
+        {
+            return Err(Error::new(
+                "Los buffers de conversión deben pertenecer al mismo contexto CUDA",
+            ));
+        }
+        if let Some(stream) = stream {
+            if !Arc::ptr_eq(&self.context, &stream.context) {
+                return Err(Error::new(
+                    "El stream debe pertenecer al mismo contexto CUDA",
+                ));
+            }
+        }
+        let mut input_arg = input.pointer;
+        let mut output_arg = output.pointer;
+        let mut len_arg = u64::try_from(len).map_err(|_| Error::new("Longitud fuera de rango"))?;
+        let mut args = [
+            (&mut input_arg as *mut u64).cast::<c_void>(),
+            (&mut output_arg as *mut u64).cast::<c_void>(),
+            (&mut len_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("f32_to_bf16")?;
+        unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
     }
 
     /// Muestrea un token en GPU aplicando penalización, temperatura y top-k.
@@ -1897,6 +1936,16 @@ __device__ float mygpt_repetition_logit(
         }
     }
     return value;
+}
+extern "C" __global__ void f32_to_bf16(
+    const float* input, unsigned short* output, unsigned long long len
+) {
+    unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= len) return;
+    unsigned int bits = __float_as_uint(input[index]);
+    unsigned int rounding = 0x7FFFu + ((bits >> 16) & 1u);
+    bits += rounding;
+    output[index] = (unsigned short)(bits >> 16);
 }
 extern "C" __global__ void sample_token_f32(
     const float* logits, unsigned long long logit_offset,

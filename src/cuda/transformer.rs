@@ -3,7 +3,7 @@
 
 use super::kv_cache::CudaLayerKvCache;
 use super::tape::{ActivationTape, TapeRef};
-use super::tensor::{CudaBackend, CudaTensor};
+use super::tensor::{CudaBackend, CudaBf16Tensor, CudaTensor};
 use crate::error::{Error, Result};
 use crate::transformer::TransformerBlock;
 
@@ -67,12 +67,34 @@ pub struct CudaTransformerBlock {
     output_weights: CudaTensor,
     fc1_weights: CudaTensor,
     fc2_weights: CudaTensor,
+    q_weights_bf16: Option<CudaBf16Tensor>,
+    k_weights_bf16: Option<CudaBf16Tensor>,
+    v_weights_bf16: Option<CudaBf16Tensor>,
+    output_weights_bf16: Option<CudaBf16Tensor>,
+    fc1_weights_bf16: Option<CudaBf16Tensor>,
+    fc2_weights_bf16: Option<CudaBf16Tensor>,
 }
 
 impl CudaTransformerBlock {
     /// Sube una única vez todos los parámetros del bloque CPU a VRAM.
     pub fn from_cpu(backend: &CudaBackend, block: &TransformerBlock) -> Result<Self> {
+        Self::from_cpu_with_precision(backend, block, false)
+    }
+
+    /// `bf16` crea copias BF16 para las proyecciones; los pesos maestros
+    /// permanecen en FP32.
+    pub fn from_cpu_with_precision(
+        backend: &CudaBackend,
+        block: &TransformerBlock,
+        bf16: bool,
+    ) -> Result<Self> {
         let attention = block.attention();
+        let q_weights = backend.upload(attention.q_weights())?;
+        let k_weights = backend.upload(attention.k_weights())?;
+        let v_weights = backend.upload(attention.v_weights())?;
+        let output_weights = backend.upload(attention.output_weights())?;
+        let fc1_weights = backend.upload(block.fc1_weights())?;
+        let fc2_weights = backend.upload(block.fc2_weights())?;
         Ok(Self {
             num_heads: block.num_heads(),
             epsilon: block.epsilon(),
@@ -80,12 +102,42 @@ impl CudaTransformerBlock {
             norm1_beta: backend.upload(block.norm1().beta())?,
             norm2_gamma: backend.upload(block.norm2().gamma())?,
             norm2_beta: backend.upload(block.norm2().beta())?,
-            q_weights: backend.upload(attention.q_weights())?,
-            k_weights: backend.upload(attention.k_weights())?,
-            v_weights: backend.upload(attention.v_weights())?,
-            output_weights: backend.upload(attention.output_weights())?,
-            fc1_weights: backend.upload(block.fc1_weights())?,
-            fc2_weights: backend.upload(block.fc2_weights())?,
+            q_weights_bf16: if bf16 {
+                Some(backend.upload_bf16(attention.q_weights())?)
+            } else {
+                None
+            },
+            k_weights_bf16: if bf16 {
+                Some(backend.upload_bf16(attention.k_weights())?)
+            } else {
+                None
+            },
+            v_weights_bf16: if bf16 {
+                Some(backend.upload_bf16(attention.v_weights())?)
+            } else {
+                None
+            },
+            output_weights_bf16: if bf16 {
+                Some(backend.upload_bf16(attention.output_weights())?)
+            } else {
+                None
+            },
+            fc1_weights_bf16: if bf16 {
+                Some(backend.upload_bf16(block.fc1_weights())?)
+            } else {
+                None
+            },
+            fc2_weights_bf16: if bf16 {
+                Some(backend.upload_bf16(block.fc2_weights())?)
+            } else {
+                None
+            },
+            q_weights,
+            k_weights,
+            v_weights,
+            output_weights,
+            fc1_weights,
+            fc2_weights,
         })
     }
 
@@ -135,22 +187,36 @@ impl CudaTransformerBlock {
             &self.norm1_beta,
             self.epsilon,
         )?;
-        let queries = backend.split_heads(
-            &backend.linear(&normalized_attention, &self.q_weights)?,
-            self.num_heads,
-        )?;
-        let keys = backend.split_heads(
-            &backend.linear(&normalized_attention, &self.k_weights)?,
-            self.num_heads,
-        )?;
-        let values = backend.split_heads(
-            &backend.linear(&normalized_attention, &self.v_weights)?,
-            self.num_heads,
-        )?;
+        let (q_weights, k_weights, v_weights) = if let (Some(q), Some(k), Some(v)) = (
+            &self.q_weights_bf16,
+            &self.k_weights_bf16,
+            &self.v_weights_bf16,
+        ) {
+            let quantized = backend.to_bf16(&normalized_attention)?;
+            (
+                backend.linear_bf16_input(&quantized, q)?,
+                backend.linear_bf16_input(&quantized, k)?,
+                backend.linear_bf16_input(&quantized, v)?,
+            )
+        } else {
+            (
+                backend.linear(&normalized_attention, &self.q_weights)?,
+                backend.linear(&normalized_attention, &self.k_weights)?,
+                backend.linear(&normalized_attention, &self.v_weights)?,
+            )
+        };
+        let queries = backend.split_heads(&q_weights, self.num_heads)?;
+        let keys = backend.split_heads(&k_weights, self.num_heads)?;
+        let values = backend.split_heads(&v_weights, self.num_heads)?;
         let offset = cache.append(backend, &keys, &values)?;
         let attended = backend.cached_attention(&queries, &cache.keys, &cache.values, offset)?;
         let context = backend.merge_heads(&attended)?;
-        let attention_output = backend.linear(&context, &self.output_weights)?;
+        let attention_output = self.linear(
+            backend,
+            &context,
+            &self.output_weights,
+            &self.output_weights_bf16,
+        )?;
         let residual = backend.add(input, &attention_output)?;
         let normalized_mlp = backend.layer_norm_last_dim(
             &residual,
@@ -158,10 +224,33 @@ impl CudaTransformerBlock {
             &self.norm2_beta,
             self.epsilon,
         )?;
-        let hidden = backend.linear(&normalized_mlp, &self.fc1_weights)?;
+        let hidden = self.linear(
+            backend,
+            &normalized_mlp,
+            &self.fc1_weights,
+            &self.fc1_weights_bf16,
+        )?;
         let activated = backend.gelu(&hidden)?;
-        let mlp_output = backend.linear(&activated, &self.fc2_weights)?;
+        let mlp_output = self.linear(
+            backend,
+            &activated,
+            &self.fc2_weights,
+            &self.fc2_weights_bf16,
+        )?;
         backend.add(&residual, &mlp_output)
+    }
+
+    fn linear(
+        &self,
+        backend: &CudaBackend,
+        input: &CudaTensor,
+        weights: &CudaTensor,
+        weights_bf16: &Option<CudaBf16Tensor>,
+    ) -> Result<CudaTensor> {
+        match weights_bf16 {
+            Some(weights) => backend.linear_bf16(input, weights),
+            None => backend.linear(input, weights),
+        }
     }
 
     pub fn forward_tape(

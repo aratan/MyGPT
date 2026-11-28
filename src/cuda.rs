@@ -5,15 +5,18 @@
 //! bibliotecas NVIDIA. El driver NVIDIA sí debe estar instalado al ejecutar.
 //!
 //! Incluye operaciones tensoriales FP32, cuBLAS, kernels NVRTC, bloques Transformer
-//! y forward/generación autoregresiva GPT con KV cache residente. La generación
-//! descarga solo los logits del token nuevo para muestrear en host.
+//! y forward/generación autoregresiva GPT con KV cache residente. El sampling
+//! se ejecuta en GPU y solo descarga el ID del token elegido.
 
 use crate::error::{Error, Result};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const CUDA_SUCCESS: c_int = 0;
+/// VRAM que el contexto retiene para reutilizar buffers del mismo tamaño.
+const MAX_POOLED_BYTES: usize = 256 * 1024 * 1024;
 
 pub mod cublas;
 pub mod gpt;
@@ -154,6 +157,8 @@ impl CudaRuntime {
             inner: Arc::new(ContextInner {
                 api: Arc::clone(&self.api),
                 raw: context,
+                pool: Mutex::new(HashMap::new()),
+                pooled_bytes: Mutex::new(0),
             }),
             ordinal,
         })
@@ -169,9 +174,42 @@ pub struct CudaContext {
 struct ContextInner {
     api: Arc<DriverApi>,
     raw: NonNull<c_void>,
+    /// Buffers libres indexados por tamaño exacto en bytes.
+    pool: Mutex<HashMap<usize, Vec<u64>>>,
+    pooled_bytes: Mutex<usize>,
 }
 
 impl ContextInner {
+    fn take_pooled(&self, bytes: usize) -> Option<u64> {
+        let mut pool = self.pool.lock().ok()?;
+        let pointer = pool.get_mut(&bytes)?.pop()?;
+        if pool.get(&bytes).is_some_and(Vec::is_empty) {
+            pool.remove(&bytes);
+        }
+        if let Ok(mut pooled) = self.pooled_bytes.lock() {
+            *pooled = pooled.saturating_sub(bytes);
+        }
+        Some(pointer)
+    }
+
+    fn recycle(&self, pointer: u64, bytes: usize) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let Ok(mut pool) = self.pool.lock() else {
+            return false;
+        };
+        let Ok(mut pooled) = self.pooled_bytes.lock() else {
+            return false;
+        };
+        if pooled.saturating_add(bytes) > MAX_POOLED_BYTES {
+            return false;
+        }
+        pool.entry(bytes).or_default().push(pointer);
+        *pooled += bytes;
+        true
+    }
+
     fn make_current(&self) -> Result<()> {
         check_cuda(
             unsafe { (self.api.context_set_current)(self.raw.as_ptr()) },
@@ -183,6 +221,14 @@ impl ContextInner {
 impl Drop for ContextInner {
     fn drop(&mut self) {
         // La destrucción es best-effort: Drop no puede propagar errores.
+        if let Ok(mut pool) = self.pool.lock() {
+            for pointers in pool.values() {
+                for &pointer in pointers {
+                    unsafe { (self.api.mem_free)(pointer) };
+                }
+            }
+            pool.clear();
+        }
         unsafe {
             (self.api.context_destroy)(self.raw.as_ptr());
         }
@@ -203,6 +249,13 @@ impl CudaContext {
             .checked_mul(std::mem::size_of::<f32>())
             .ok_or_else(|| Error::new("Tamaño de buffer CUDA fuera de rango"))?;
         self.inner.make_current()?;
+        if let Some(pointer) = self.inner.take_pooled(bytes) {
+            return Ok(CudaBuffer {
+                pointer,
+                len,
+                context: Arc::clone(&self.inner),
+            });
+        }
         let mut pointer = 0u64;
         check_cuda(
             unsafe { (self.inner.api.mem_alloc)(&mut pointer, bytes) },
@@ -212,6 +265,35 @@ impl CudaContext {
             return Err(Error::new("CUDA devolvió un puntero de dispositivo nulo"));
         }
         Ok(CudaBuffer {
+            pointer,
+            len,
+            context: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Reserva un buffer de elementos BF16 (2 bytes por elemento).
+    pub fn allocate_bf16(&self, len: usize) -> Result<CudaBf16Buffer> {
+        if len == 0 {
+            return Err(Error::new("No se pueden reservar buffers CUDA vacíos"));
+        }
+        let bytes = len
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| Error::new("Tamaño de buffer BF16 fuera de rango"))?;
+        self.inner.make_current()?;
+        let pointer = if let Some(pointer) = self.inner.take_pooled(bytes) {
+            pointer
+        } else {
+            let mut pointer = 0u64;
+            check_cuda(
+                unsafe { (self.inner.api.mem_alloc)(&mut pointer, bytes) },
+                "cuMemAlloc_v2",
+            )?;
+            if pointer == 0 {
+                return Err(Error::new("CUDA devolvió un puntero de dispositivo nulo"));
+            }
+            pointer
+        };
+        Ok(CudaBf16Buffer {
             pointer,
             len,
             context: Arc::clone(&self.inner),
@@ -232,6 +314,11 @@ impl CudaContext {
             context: Arc::clone(&self.inner),
             raw: stream,
         })
+    }
+
+    /// Bytes retenidos actualmente por la caché de buffers del contexto.
+    pub fn pooled_bytes(&self) -> usize {
+        self.inner.pooled_bytes.lock().map_or(0, |pooled| *pooled)
     }
 
     /// Espera a que termine todo el trabajo del contexto actual.
@@ -371,9 +458,85 @@ impl CudaBuffer {
     }
 }
 
+/// Buffer BF16 propietario en VRAM. El motor conserva los pesos maestros FP32.
+pub struct CudaBf16Buffer {
+    pointer: u64,
+    len: usize,
+    context: Arc<ContextInner>,
+}
+
+impl CudaBf16Buffer {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn copy_from_host(&mut self, values: &[u16]) -> Result<()> {
+        if values.len() != self.len {
+            return Err(Error::new(format!(
+                "Tamaño H2D BF16 incorrecto: buffer {}, origen {}",
+                self.len,
+                values.len()
+            )));
+        }
+        let bytes = self.len * std::mem::size_of::<u16>();
+        self.context.make_current()?;
+        check_cuda(
+            unsafe {
+                (self.context.api.memcpy_htod)(
+                    self.pointer,
+                    values.as_ptr().cast::<c_void>(),
+                    bytes,
+                )
+            },
+            "cuMemcpyHtoD_v2",
+        )
+    }
+
+    pub fn copy_to_host(&self) -> Result<Vec<u16>> {
+        let mut values = vec![0u16; self.len];
+        let bytes = self.len * std::mem::size_of::<u16>();
+        self.context.make_current()?;
+        check_cuda(
+            unsafe {
+                (self.context.api.memcpy_dtoh)(
+                    values.as_mut_ptr().cast::<c_void>(),
+                    self.pointer,
+                    bytes,
+                )
+            },
+            "cuMemcpyDtoH_v2",
+        )?;
+        Ok(values)
+    }
+}
+
+impl Drop for CudaBf16Buffer {
+    fn drop(&mut self) {
+        let bytes = self.len * std::mem::size_of::<u16>();
+        if self.context.make_current().is_ok() && self.context.recycle(self.pointer, bytes) {
+            return;
+        }
+        if self.context.make_current().is_ok() {
+            unsafe {
+                (self.context.api.mem_free)(self.pointer);
+            }
+        }
+    }
+}
+
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
-        // El buffer conserva el contexto mediante Arc; liberar es best-effort.
+        // El buffer conserva el contexto mediante Arc. Se devuelve al pool del
+        // contexto para evitar cuMemAlloc/cuMemFree en cada operación; si el
+        // pool está lleno, se libera de verdad.
+        let bytes = self.len * std::mem::size_of::<f32>();
+        if self.context.make_current().is_ok() && self.context.recycle(self.pointer, bytes) {
+            return;
+        }
         if self.context.make_current().is_ok() {
             unsafe {
                 (self.context.api.mem_free)(self.pointer);
@@ -502,6 +665,27 @@ impl DriverApi {
 #[cfg(test)]
 mod tests {
     use super::{architecture_tag, driver_version_string};
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn reuses_exact_size_buffers_from_the_context_pool() {
+        let runtime = match super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let context = runtime.create_context(0).unwrap();
+        let first_pointer = {
+            let buffer = context.allocate_f32(256).unwrap();
+            buffer.pointer
+        };
+        assert_eq!(context.pooled_bytes(), 256 * std::mem::size_of::<f32>());
+        let reused = context.allocate_f32(256).unwrap();
+        assert_eq!(reused.pointer, first_pointer);
+        assert_eq!(context.pooled_bytes(), 0);
+        drop(reused);
+        let different = context.allocate_f32(257).unwrap();
+        assert_ne!(different.pointer, first_pointer);
+    }
 
     #[test]
     fn formats_ada_compute_capability() {

@@ -6,8 +6,28 @@
 
 use super::cublas::CudaBlas;
 use super::kernels::CudaKernelModule;
-use super::{CudaBuffer, CudaContext, CudaRuntime, Error, Result};
+use super::{CudaBf16Buffer, CudaBuffer, CudaContext, CudaRuntime, Error, Result};
 use crate::tensor::Tensor;
+
+/// Tensor BF16 residente en VRAM, usado para copias de cómputo de pesos.
+pub struct CudaBf16Tensor {
+    shape: Vec<usize>,
+    buffer: CudaBf16Buffer,
+}
+
+impl CudaBf16Tensor {
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+}
 
 /// Tensor denso FP32 residente en VRAM.
 pub struct CudaTensor {
@@ -164,6 +184,81 @@ impl CudaBackend {
             rows,
             input_features,
             output_features,
+        )?;
+        if input.shape.len() == 3 {
+            result.shape = vec![input.shape[0], input.shape[1], output_features];
+        }
+        Ok(result)
+    }
+
+    /// Convierte un tensor FP32 a una copia BF16 en VRAM.
+    pub fn to_bf16(&self, input: &CudaTensor) -> Result<CudaBf16Tensor> {
+        let buffer = self.context.allocate_bf16(input.len())?;
+        self.kernels
+            .f32_to_bf16(&input.buffer, &buffer, input.len(), None)?;
+        Ok(CudaBf16Tensor {
+            shape: input.shape.clone(),
+            buffer,
+        })
+    }
+
+    /// Sube un tensor CPU como copia BF16 (pesos maestros siguen en FP32).
+    pub fn upload_bf16(&self, tensor: &Tensor) -> Result<CudaBf16Tensor> {
+        let shape = tensor.shape().to_vec();
+        let count = checked_numel(&shape)?;
+        let mut buffer = self.context.allocate_bf16(count)?;
+        let values: Vec<u16> = tensor
+            .data()
+            .iter()
+            .map(|&value| bf16_round(value))
+            .collect();
+        buffer.copy_from_host(&values)?;
+        Ok(CudaBf16Tensor { shape, buffer })
+    }
+
+    /// Proyección lineal BF16 con acumulación y salida FP32.
+    pub fn linear_bf16(&self, input: &CudaTensor, weights: &CudaBf16Tensor) -> Result<CudaTensor> {
+        let quantized = self.to_bf16(input)?;
+        self.linear_bf16_input(&quantized, weights)
+    }
+
+    /// Proyección lineal reutilizando una entrada ya convertida a BF16.
+    pub fn linear_bf16_input(
+        &self,
+        input: &CudaBf16Tensor,
+        weights: &CudaBf16Tensor,
+    ) -> Result<CudaTensor> {
+        if !(input.shape.len() == 2 || input.shape.len() == 3) || weights.shape.len() != 2 {
+            return Err(Error::new(
+                "linear BF16 requiere input rank 2/3 y pesos rank 2",
+            ));
+        }
+        let input_features = *input
+            .shape
+            .last()
+            .ok_or_else(|| Error::new("Input BF16 vacío"))?;
+        if weights.shape[0] != input_features {
+            return Err(Error::new("Dimensiones incompatibles en linear BF16"));
+        }
+        let rows = input.len() / input_features;
+        let output_features = weights.shape[1];
+        let mut result = CudaTensor {
+            shape: vec![rows, output_features],
+            buffer: self.context.allocate_f32(
+                rows.checked_mul(output_features)
+                    .ok_or_else(|| Error::new("Salida linear BF16 fuera de rango"))?,
+            )?,
+        };
+        self.blas.matmul_bf16_row_major_stored(
+            &input.buffer,
+            &weights.buffer,
+            &mut result.buffer,
+            rows,
+            input_features,
+            input_features,
+            output_features,
+            false,
+            false,
         )?;
         if input.shape.len() == 3 {
             result.shape = vec![input.shape[0], input.shape[1], output_features];
@@ -1131,6 +1226,13 @@ impl CudaBackend {
     }
 }
 
+/// Redondeo FP32→BF16 al par más cercano (sin NaN canónico especial).
+fn bf16_round(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1));
+    (rounded >> 16) as u16
+}
+
 fn checked_numel(shape: &[usize]) -> Result<usize> {
     if shape.is_empty() || shape.contains(&0) {
         return Err(Error::new("La forma CUDA debe tener dimensiones no vacías"));
@@ -1208,6 +1310,45 @@ mod attention_tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_linear_accumulates_in_fp32_and_matches_fp32_within_tolerance() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).unwrap();
+        let rows = 4usize;
+        let inner = 64usize;
+        let columns = 32usize;
+        let input: Vec<f32> = (0..rows * inner)
+            .map(|index| ((index * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let weights: Vec<f32> = (0..inner * columns)
+            .map(|index| ((index * 53 % 97) as f32 - 48.0) / 960.0)
+            .collect();
+        let input = backend
+            .upload(&Tensor::new([rows, inner], input).unwrap())
+            .unwrap();
+        let weights = backend
+            .upload(&Tensor::new([inner, columns], weights).unwrap())
+            .unwrap();
+        let fp32 = backend.linear(&input, &weights).unwrap();
+        let bf16_weights = backend.to_bf16(&weights).unwrap();
+        let bf16 = backend.linear_bf16(&input, &bf16_weights).unwrap();
+        let fp32 = backend.to_host(&fp32).unwrap();
+        let bf16 = backend.to_host(&bf16).unwrap();
+        let mut maximum = 0.0f32;
+        for (left, right) in fp32.data().iter().zip(bf16.data()) {
+            maximum = maximum.max((left - right).abs());
+        }
+        assert!(maximum < 0.02, "error BF16 demasiado alto: {maximum}");
+    }
+}
+
 mod attention_composition_tests {
     use super::*;
     use crate::attention::CausalSelfAttention;

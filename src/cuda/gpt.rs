@@ -3,7 +3,7 @@
 use super::kv_cache::CudaKvCache;
 use super::sampling::CudaSamplingWorkspace;
 use super::tape::ActivationTape;
-use super::tensor::{CudaBackend, CudaTensor};
+use super::tensor::{CudaBackend, CudaBf16Tensor, CudaTensor};
 use super::transformer::{CudaTransformerBlock, TransformerBlockTape};
 use crate::error::{Error, Result};
 use crate::gpt::{relative_hidden_change, GenerationConfig, StopCondition, TestTimeConfig, GPT};
@@ -26,17 +26,24 @@ pub struct CudaGPT {
     final_norm_beta: CudaTensor,
     epsilon: f32,
     output_weights: CudaTensor,
+    output_weights_bf16: Option<CudaBf16Tensor>,
     gradients: Vec<CudaTensor>,
 }
 
 impl CudaGPT {
     /// Importa los parámetros actuales del GPT CPU a VRAM.
     pub fn from_cpu(backend: &CudaBackend, model: &GPT) -> Result<Self> {
+        Self::from_cpu_with_precision(backend, model, false)
+    }
+
+    /// `bf16` mantiene los pesos maestros FP32 y crea copias BF16 para las
+    /// proyecciones de inferencia. El backward no admite este modo.
+    pub fn from_cpu_with_precision(backend: &CudaBackend, model: &GPT, bf16: bool) -> Result<Self> {
         let embedding = model.embedding();
         let blocks = model
             .blocks()
             .iter()
-            .map(|block| CudaTransformerBlock::from_cpu(backend, block))
+            .map(|block| CudaTransformerBlock::from_cpu_with_precision(backend, block, bf16))
             .collect::<Result<Vec<_>>>()?;
         let parameter_count = model.parameter_count_refs();
         let mut gradients = Vec::with_capacity(parameter_count);
@@ -63,6 +70,11 @@ impl CudaGPT {
             final_norm_beta: backend.upload(model.final_norm().beta())?,
             epsilon: model.epsilon(),
             output_weights: backend.upload(model.output_weights())?,
+            output_weights_bf16: if bf16 {
+                Some(backend.upload_bf16(model.output_weights())?)
+            } else {
+                None
+            },
             gradients,
         })
     }
@@ -138,7 +150,10 @@ impl CudaGPT {
             &self.final_norm_beta,
             self.epsilon,
         )?;
-        backend.linear(&features, &self.output_weights)
+        match &self.output_weights_bf16 {
+            Some(weights) => backend.linear_bf16(&features, weights),
+            None => backend.linear(&features, &self.output_weights),
+        }
     }
 
     /// Forward con profundidad recurrente y parada adaptativa opcional.
@@ -575,6 +590,11 @@ impl CudaGPT {
         mask: Option<&[u8]>,
         cycles: usize,
     ) -> Result<f32> {
+        if self.output_weights_bf16.is_some() {
+            return Err(Error::new(
+                "El modo BF16 es solo para inferencia; el entrenamiento requiere FP32",
+            ));
+        }
         if cycles == 0 || cycles > TestTimeConfig::MAX_EXTRA_CYCLES + 1 {
             return Err(Error::new(format!(
                 "Los ciclos de entrenamiento deben estar entre 1 y {}",
@@ -946,6 +966,40 @@ fn accumulate(
 mod tests {
     use super::*;
     use crate::gpt::{SamplingStrategy, GPT};
+
+    #[test]
+    fn cuda_bf16_inference_matches_fp32_logits_within_tolerance_when_cuda_is_available() {
+        let runtime = match super::super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let model = GPT::new(64, 32, 4, 2, 64, 32, 17, 1.0e-5).unwrap();
+        let fp32_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let mut bf16_model = CudaGPT::from_cpu_with_precision(&backend, &model, true).unwrap();
+        let tokens = [1u32, 5, 9, 3, 7, 2];
+        let mut fp32_cache = fp32_model.new_kv_cache(&backend, 1).unwrap();
+        let mut bf16_cache = bf16_model.new_kv_cache(&backend, 1).unwrap();
+        let fp32_logits = fp32_model
+            .forward_cached(&backend, &tokens, 1, tokens.len(), &mut fp32_cache)
+            .unwrap();
+        let bf16_logits = bf16_model
+            .forward_cached(&backend, &tokens, 1, tokens.len(), &mut bf16_cache)
+            .unwrap();
+        let fp32_logits = backend.to_host(&fp32_logits).unwrap();
+        let bf16_logits = backend.to_host(&bf16_logits).unwrap();
+        let mut maximum = 0.0f32;
+        for (left, right) in fp32_logits.data().iter().zip(bf16_logits.data()) {
+            maximum = maximum.max((left - right).abs());
+        }
+        assert!(
+            maximum < 0.1,
+            "diferencia BF16/FP32 demasiado alta: {maximum}"
+        );
+        assert!(bf16_model
+            .backward(&backend, &tokens, 1, tokens.len(), &tokens, None)
+            .is_err());
+    }
 
     #[test]
     fn cuda_sampling_is_deterministic_and_greedy_matches_argmax_when_cuda_is_available() {

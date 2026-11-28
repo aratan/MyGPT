@@ -204,6 +204,7 @@ fn print_help() {
            --model <ruta>          Modelo o checkpoint (obligatorio)\n\
            --tokenizer <ruta>      Vocabulario BPE (obligatorio)\n\
            --device <modo>         auto, cpu o cuda (defecto: cpu)\n\
+           --dtype <tipo>          fp32 o bf16 en CUDA (defecto: fp32)\n\
            --strategy <estrategia> greedy o sampling (defecto: greedy)\n\
            --temperature <x>       Temperatura para sampling (defecto: 1.0)\n\
            --max-tokens <N>        Máximo de tokens nuevos por turno (defecto: 16)\n\
@@ -251,6 +252,7 @@ fn run() -> Result<()> {
             "--model",
             "--tokenizer",
             "--device",
+            "--dtype",
             "--strategy",
             "--temperature",
             "--max-tokens",
@@ -348,14 +350,24 @@ fn run() -> Result<()> {
     let device = device::resolve(DevicePreference::parse(&cli::value(
         &args, "--device", "cpu",
     )?)?)?;
+    let use_bf16 = match cli::value(&args, "--dtype", "fp32")?.as_str() {
+        "fp32" | "f32" => false,
+        "bf16" | "bfloat16" => true,
+        other => {
+            return Err(Error::new(format!(
+                "--dtype desconocido: {other}; usa fp32 o bf16"
+            )))
+        }
+    };
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     let cuda = if device == Device::Cuda {
         println!(
-            "Dispositivo de generación: CUDA (--show-top, --expected y --trace usan la referencia CPU)"
+            "Dispositivo de generación: CUDA{}; --show-top, --expected y --trace usan la referencia CPU",
+            if use_bf16 { " (BF16, maestros FP32)" } else { " (FP32)" }
         );
         let runtime = CudaRuntime::discover()?;
         let backend = CudaBackend::new(&runtime, 0)?;
-        let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
+        let gpu_model = CudaGPT::from_cpu_with_precision(&backend, &model, use_bf16)?;
         Some((runtime, backend, gpu_model))
     } else {
         None

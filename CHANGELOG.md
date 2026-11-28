@@ -35,6 +35,8 @@
 - Best-of-N por verosimilitud media (`GPT::generate_best_of_n`, `--best-of-n`) y scoring teacher-forced (`mean_log_probability`).
 - Sampling en GPU (`sample_token_f32`): penalización por repetición, temperatura y top-k en VRAM; solo se descarga el ID del token. Incluye `CudaSamplingWorkspace` reutilizable.
 - Benchmark reproducible CPU/CUDA en `examples/inference_bench.rs` y `docs/BENCHMARKS.md`.
+- BF16 de inferencia para proyecciones lineales CUDA (`--dtype bf16`) con pesos maestros FP32, `cublasGemmEx` y acumulación FP32; validación de logits contra FP32 en `docs/MIXED-PRECISION.md`.
+- Caché de buffers por contexto (hasta 256 MiB) para reutilizar asignaciones exactas y evitar `cuMemAlloc`/`cuMemFree` por operación.
 
 ### Fixed
 - Rollback del monitor restaura también el estado del data loader cuando el checkpoint lo contiene, evitando saltar batches tras volver a pesos anteriores.

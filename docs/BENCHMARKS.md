@@ -22,13 +22,21 @@ cargo run --release --example inference_bench --all-features
 
 | Ruta | Tokens/s | Tiempo (192 tokens) |
 |---|---:|---:|
-| CPU con KV cache | 937.5 | 205 ms |
-| CPU recomputando el contexto | 16.2 | 11.88 s |
-| CUDA con KV cache y sampling GPU | 24.8 | 7.73 s |
-| CUDA decode sin sampling (32 pasos) | 28.7 | 1.12 s |
+| CPU con KV cache | 642.5 | 299 ms |
+| CPU recomputando el contexto | 15.3 | 12.55 s |
+| CUDA FP32 con KV cache y sampling GPU | 23.7 | 8.09 s |
+| CUDA FP32 decode sin sampling (32 pasos) | 25.0 | 1.28 s |
+| CUDA BF16 con KV cache y sampling GPU | 24.2 | 7.92 s |
+| CUDA BF16 decode sin sampling (32 pasos) | 30.5 | 1.05 s |
 
-El KV cache multiplica por ~46 la generación CPU frente a recalcular todo el
-contexto en esta configuración.
+El KV cache multiplica por ~42 la generación CPU frente a recalcular todo el
+contexto en esta configuración. BF16 mejora el decode puro ~22 % en esta
+medición, pero la generación completa queda limitada por el resto de kernels
+FP32 y por la contención de la GPU.
+
+Las cifras varían entre ejecuciones (se han observado 640–1010 tok/s en CPU y
+23–29 tok/s en CUDA FP32) porque la GPU está compartida. No se deben comparar
+runs distintos como si fueran una mejora del código.
 
 ## Aviso sobre la medición CUDA
 

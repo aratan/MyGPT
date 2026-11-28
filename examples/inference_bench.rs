@@ -86,32 +86,41 @@ fn main() -> Result<()> {
             runtime.device(0)?.driver_version_string()
         );
         let backend = CudaBackend::new(&runtime, 0)?;
-        let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
-        let mut cache = gpu_model.new_kv_cache(&backend, 1)?;
-        let context = prompt.clone();
-        let _ = gpu_model.forward_cached(&backend, &context, 1, context.len(), &mut cache)?;
-        let decode_start = Instant::now();
-        for _ in 0..32 {
-            let _ = gpu_model.forward_cached(&backend, &[1], 1, 1, &mut cache)?;
+        let models = [
+            ("FP32", CudaGPT::from_cpu(&backend, &model)?),
+            (
+                "BF16",
+                CudaGPT::from_cpu_with_precision(&backend, &model, true)?,
+            ),
+        ];
+        for (label, gpu_model) in models {
+            let mut cache = gpu_model.new_kv_cache(&backend, 1)?;
+            let context = prompt.clone();
+            let _ = gpu_model.forward_cached(&backend, &context, 1, context.len(), &mut cache)?;
+            let decode_start = Instant::now();
+            for _ in 0..32 {
+                let _ = gpu_model.forward_cached(&backend, &[1], 1, 1, &mut cache)?;
+            }
+            let decode = decode_start.elapsed();
+            println!(
+                "CUDA {label} decode: {:8.1} tok/s ({:?} para 32 tokens, sin sampling)",
+                32.0 / decode.as_secs_f64(),
+                decode
+            );
+            let _ = gpu_model.generate(&backend, &prompt, &config)?;
+            let start = Instant::now();
+            let mut gpu_tokens = 0usize;
+            for _ in 0..REPETITIONS {
+                gpu_tokens += gpu_model.generate(&backend, &prompt, &config)?.len();
+            }
+            let gpu = start.elapsed();
+            println!(
+                "CUDA {label} KV cache: {:8.1} tok/s ({:?}, {} tokens)",
+                gpu_tokens as f64 / gpu.as_secs_f64(),
+                gpu,
+                gpu_tokens
+            );
         }
-        println!(
-            "CUDA decode GPU:  {:8.1} tok/s ({:?} para 32 tokens, sin sampling)",
-            32.0 / decode_start.elapsed().as_secs_f64(),
-            decode_start.elapsed()
-        );
-        let _ = gpu_model.generate(&backend, &prompt, &config)?;
-        let start = Instant::now();
-        let mut gpu_tokens = 0usize;
-        for _ in 0..REPETITIONS {
-            gpu_tokens += gpu_model.generate(&backend, &prompt, &config)?.len();
-        }
-        let gpu = start.elapsed();
-        println!(
-            "CUDA KV cache:    {:8.1} tok/s ({:?}, {} tokens)",
-            gpu_tokens as f64 / gpu.as_secs_f64(),
-            gpu,
-            gpu_tokens
-        );
     }
 
     Ok(())
