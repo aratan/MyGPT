@@ -16,9 +16,10 @@ y un visor de interpretabilidad.
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente el Driver API, NVRTC y cuBLAS, y compila kernels CUDA C en
 runtime: no requiere `nvcc`, `build.rs` ni `CMakeLists.txt`. El backend puede
-importar los parámetros de un `GPT` CPU a VRAM y ejecutar el forward completo.
-La generación autoregresiva aún está en revisión; no se debe confundir la
-compilación/CI host con una prueba ejecutada en GPU NVIDIA.
+importar los parámetros de un `GPT` CPU a VRAM y ejecutar forward, loss,
+backward y actualización AdamW. La generación autoregresiva CUDA también está
+disponible, aunque todavía recalcula el contexto completo y descarga logits
+para sampling en CPU. La CI host no sustituye una prueba ejecutada en GPU NVIDIA física.
 
 ---
 
@@ -699,9 +700,10 @@ Se comprobó además:
 - El backend CUDA experimental ofrece operaciones FP32 residentes en VRAM
   (embeddings, linear/cuBLAS, bias, embeddings posicionales, elementwise,
   softmax, LayerNorm, GELU, backward y AdamW). `CudaGPT` ejecuta forward,
-  loss, backward y entrenamiento en GPU, pero `gpt_train` y `gpt_chat`
-  todavía no seleccionan dispositivo: el CLI sigue ejecutándose en CPU.
-  Hay validación física en una RTX 4060 Laptop; la CI no la sustituye.
+  loss, backward y actualización de pesos en GPU mediante la API. Sin embargo,
+  `gpt_train` y `gpt_chat` todavía no seleccionan dispositivo: el CLI sigue
+  ejecutándose en CPU. La validación física en una RTX 4060 Laptop confirma
+  los kernels y la paridad CPU/CUDA; la CI host no la sustituye.
 - No hay precisión mixta (fp16/bf16). La acumulación de gradientes sí está
   disponible (`--grad-accum`) para aumentar el batch efectivo sin multiplicar
   la memoria de activaciones.
