@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.1.13] - 2026-11-28
+
+## What's Changed
+* Fix NVRTC kernel compilation and add example training data by @aratan in https://github.com/aratan/MyGPT/pull/18
+
+
+**Full Changelog**: https://github.com/aratan/MyGPT/compare/v0.1.12...v0.1.13
+
+
+
 ## [v0.1.12] - 2026-11-28
 
 ## What's Changed
