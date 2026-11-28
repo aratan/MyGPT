@@ -64,8 +64,10 @@ inferior en ese estado del sistema. La GPU compartida también provoca que los
 tests CUDA en paralelo puedan fallar con `cuCtxCreate_v2` por falta de memoria;
 la suite CUDA debe ejecutarse con `--test-threads=1` en ese entorno.
 
-Para una medición representativa hay que liberar la GPU y repetir el comando
-sin otros procesos de cómputo:
+El ejemplo sincroniza explícitamente el contexto CUDA antes y después del
+intervalo de decode para que el cronómetro incluya el trabajo encolado. Para una
+medición representativa hay que liberar la GPU y repetir el comando sin otros
+procesos de cómputo:
 
 ```bash
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
@@ -74,7 +76,7 @@ cargo run --release --example inference_bench --all-features
 
 ## Interpretación
 
-- El modelo es pequeño (≈3.2 M parámetros). En este régimen, el coste por
+- El modelo es pequeño (≈3,75 M parámetros). En este régimen, el coste por
   token de CUDA (lanzamientos de kernel y sincronización del ID) pesa más que
   el cómputo, por lo que la CPU puede ser más rápida.
 - La ventaja de CUDA aparece con modelos y batches mayores, donde el cómputo
