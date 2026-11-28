@@ -303,6 +303,47 @@ impl CudaBackend {
         Ok(output)
     }
 
+    /// Ejecuta una actualización AdamW directamente sobre buffers residentes.
+    /// No descarga parámetros, gradientes ni momentos a RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw_update(
+        &self,
+        parameter: &mut CudaTensor,
+        gradient: &CudaTensor,
+        first_moment: &mut CudaTensor,
+        second_moment: &mut CudaTensor,
+        learning_rate: f32,
+        beta1: f32,
+        beta2: f32,
+        epsilon: f32,
+        weight_decay: f32,
+        first_correction: f32,
+        second_correction: f32,
+        decay: bool,
+    ) -> Result<()> {
+        if parameter.shape != gradient.shape
+            || parameter.shape != first_moment.shape
+            || parameter.shape != second_moment.shape
+        {
+            return Err(Error::new("Shapes incompatibles en actualización AdamW CUDA"));
+        }
+        self.kernels.adamw_update(
+            &mut parameter.buffer,
+            &gradient.buffer,
+            &mut first_moment.buffer,
+            &mut second_moment.buffer,
+            learning_rate,
+            beta1,
+            beta2,
+            epsilon,
+            weight_decay,
+            first_correction,
+            second_correction,
+            decay,
+            None,
+        )
+    }
+
     pub fn synchronize(&self) -> Result<()> {
         self.context.synchronize()
     }
