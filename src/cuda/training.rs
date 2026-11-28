@@ -1,12 +1,13 @@
-//! Estado residente para la futura ruta de entrenamiento CUDA.
+//! Estado y optimizador para entrenamiento CUDA.
 //!
-//! Esta capa establece el contrato de almacenamiento y el orden estable de
-//! parámetros compartido con `GPT::parameter()`. No implementa backward ni
-//! actualizaciones AdamW: esas operaciones deben añadirse como kernels CUDA
-//! antes de anunciar entrenamiento GPU.
+//! Mantiene el orden canónico de parámetros compartido con `GPT::parameter()`.
+//! `CudaOptimizerState` opera sobre `CudaGPT`: gradientes, pesos y momentos
+//! AdamW permanecen en VRAM durante backward y actualización. Las transferencias
+//! a CPU se reservan para importar/exportar parámetros y checkpoints.
 //!
-//! Cada parámetro mantiene cuatro buffers FP32 en VRAM: valor, gradiente,
-//! primer momento y segundo momento. Las copias CPU/GPU son explícitas.
+//! `CudaTrainingState` conserva además una representación independiente de los
+//! parámetros para interoperabilidad; la ruta integrada de entrenamiento debe
+//! preferir `CudaGPT` + `CudaOptimizerState` para evitar duplicar pesos.
 
 use super::gpt::CudaGPT;
 use super::tensor::{CudaBackend, CudaTensor};
