@@ -18,7 +18,12 @@ cargo run --release --example inference_bench --all-features
 | GPU | NVIDIA GeForce RTX 4060 Laptop (sm_89), driver 13.5 |
 | Sampling | GPU (penalización, temperatura y top-k en VRAM); solo se descarga el ID |
 
-## Resultados
+## Resultados históricos
+
+Los valores de esta tabla pertenecen a la ejecución registrada antes de ampliar
+el protocolo de decode CUDA. No deben atribuirse a la nueva repetición del
+benchmark hasta volver a ejecutar el ejemplo.
+
 
 | Ruta | Tokens/s | Tiempo (192 tokens) |
 |---|---:|---:|
@@ -64,8 +69,10 @@ inferior en ese estado del sistema. La GPU compartida también provoca que los
 tests CUDA en paralelo puedan fallar con `cuCtxCreate_v2` por falta de memoria;
 la suite CUDA debe ejecutarse con `--test-threads=1` en ese entorno.
 
-El ejemplo sincroniza explícitamente el contexto CUDA antes y después del
-intervalo de decode para que el cronómetro incluya el trabajo encolado. Para una
+El ejemplo actual calienta kernels y allocator con 8 tokens, repite tres veces
+el prefill y 32 tokens de decode por precisión, y sincroniza CUDA antes y después
+de cada intervalo para incluir todo el trabajo encolado. Los valores históricos
+de la tabla requieren repetirse con este protocolo antes de compararlos. Para una
 medición representativa hay que liberar la GPU y repetir el comando sin otros
 procesos de cómputo:
 
