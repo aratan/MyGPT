@@ -491,7 +491,9 @@ mod adamw_kernel_tests {
             let g = gradients[i];
             let m = (1.0 - f64::from(beta1)) * g;
             let v = (1.0 - f64::from(beta2)) * g * g;
-            let update = f64::from(lr) * m / (v.sqrt() + f64::from(epsilon))
+            let corrected_m = m / first_correction;
+            let corrected_v = v / second_correction;
+            let update = f64::from(lr) * corrected_m / (corrected_v.sqrt() + f64::from(epsilon))
                 + f64::from(lr) * f64::from(decay) * input[i];
             let expected = (input[i] - update) as f32;
             assert!((actual.data()[i] - expected).abs() < 2.0e-6,
