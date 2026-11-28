@@ -21,6 +21,67 @@ const FILE_MAGIC: &[u8; 8] = b"MINIGPTM";
 const FILE_VERSION: u32 = 1;
 const BLOCK_PARAMETERS: usize = 10;
 
+/// Cómputo adicional en inferencia sin aumentar los pesos.
+///
+/// El bloque denso se reutiliza `extra_cycles` veces más, inyectando el
+/// embedding de entrada en cada ciclo (profundidad recurrente). Si
+/// `halt_tolerance > 0`, el bucle se detiene cuando el cambio relativo del
+/// estado oculto cae por debajo de ese umbral (parada adaptativa).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TestTimeConfig {
+    pub extra_cycles: usize,
+    pub halt_tolerance: f32,
+}
+
+impl Default for TestTimeConfig {
+    fn default() -> Self {
+        Self {
+            extra_cycles: 0,
+            halt_tolerance: 0.0,
+        }
+    }
+}
+
+impl TestTimeConfig {
+    pub const MAX_EXTRA_CYCLES: usize = 32;
+
+    pub fn validate(&self) -> Result<()> {
+        if self.extra_cycles > Self::MAX_EXTRA_CYCLES {
+            return Err(Error::new(format!(
+                "Los ciclos de test-time compute no pueden superar {}",
+                Self::MAX_EXTRA_CYCLES
+            )));
+        }
+        if !self.halt_tolerance.is_finite() || self.halt_tolerance < 0.0 {
+            return Err(Error::new(
+                "La tolerancia de parada debe ser finita y no negativa",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.extra_cycles > 0
+    }
+}
+
+/// Cambio relativo L2 entre dos estados ocultos de la misma forma.
+pub(crate) fn relative_hidden_change(current: &Tensor, previous: &Tensor) -> Result<f32> {
+    if current.shape() != previous.shape() {
+        return Err(Error::new(
+            "Los estados ocultos comparados deben tener la misma forma",
+        ));
+    }
+    let mut difference = 0.0f64;
+    let mut reference = 0.0f64;
+    for (&value, &base) in current.data().iter().zip(previous.data()) {
+        let delta = f64::from(value) - f64::from(base);
+        difference += delta * delta;
+        reference += f64::from(base) * f64::from(base);
+    }
+    Ok((difference.sqrt() / (reference.sqrt() + 1.0e-12)) as f32)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplingStrategy {
     Greedy,
@@ -139,11 +200,59 @@ impl GPT {
         batch_size: usize,
         seq_len: usize,
     ) -> Result<Tensor> {
-        let mut hidden = self.embedding.forward(token_ids, batch_size, seq_len)?;
+        self.forward_features_with_test_time(
+            token_ids,
+            batch_size,
+            seq_len,
+            TestTimeConfig::default(),
+        )
+        .map(|(features, _)| features)
+    }
+
+    /// Forward con profundidad recurrente opcional. Devuelve las features
+    /// finales y cuántos ciclos se ejecutaron (incluido el primero).
+    pub fn forward_features_with_test_time(
+        &self,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        test_time: TestTimeConfig,
+    ) -> Result<(Tensor, usize)> {
+        test_time.validate()?;
+        let injection = self.embedding.forward(token_ids, batch_size, seq_len)?;
+        let mut hidden = injection.clone();
         for block in &self.blocks {
             hidden = block.forward(&hidden)?;
         }
-        self.final_norm.forward(&hidden)
+        let mut cycles = 1usize;
+        for _ in 0..test_time.extra_cycles {
+            let mut input = hidden.clone();
+            input.add_assign(&injection)?;
+            for block in &self.blocks {
+                input = block.forward(&input)?;
+            }
+            cycles += 1;
+            let change = relative_hidden_change(&input, &hidden)?;
+            hidden = input;
+            if test_time.halt_tolerance > 0.0 && change < test_time.halt_tolerance {
+                break;
+            }
+        }
+        Ok((self.final_norm.forward(&hidden)?, cycles))
+    }
+
+    /// Logits con cómputo adicional en inferencia (mismos pesos).
+    pub fn forward_with_test_time(
+        &self,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        test_time: TestTimeConfig,
+    ) -> Result<(Tensor, usize)> {
+        self.validate_parameters()?;
+        let (features, cycles) =
+            self.forward_features_with_test_time(token_ids, batch_size, seq_len, test_time)?;
+        Ok((linear(&features, &self.output_weights)?, cycles))
     }
 
     /// Forward con telemetría de interpretabilidad. Solo admite lote 1.
@@ -267,6 +376,17 @@ impl GPT {
 
     /// Devuelve solo los tokens nuevos, incluido el especial que detiene la generación.
     pub fn generate(&self, prompt: &[u32], config: &GenerationConfig) -> Result<Vec<u32>> {
+        self.generate_with_test_time(prompt, config, TestTimeConfig::default())
+    }
+
+    /// Generación con profundidad recurrente/parada adaptativa en cada token.
+    pub fn generate_with_test_time(
+        &self,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        test_time: TestTimeConfig,
+    ) -> Result<Vec<u32>> {
+        test_time.validate()?;
         if prompt.is_empty() {
             return Err(Error::new("Generation requires a non-empty prompt"));
         }
@@ -289,7 +409,7 @@ impl GPT {
                 let excess = context.len() - self.max_seq_len();
                 context.drain(..excess);
             }
-            let logits = self.forward(&context, 1, context.len())?;
+            let (logits, _) = self.forward_with_test_time(&context, 1, context.len(), test_time)?;
             let vocabulary = self.vocab_size();
             let start = (context.len() - 1) * vocabulary;
             let last_logits = &logits.data()[start..start + vocabulary];

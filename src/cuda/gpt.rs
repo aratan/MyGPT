@@ -4,7 +4,7 @@ use super::tape::ActivationTape;
 use super::tensor::{CudaBackend, CudaTensor};
 use super::transformer::{CudaTransformerBlock, TransformerBlockTape};
 use crate::error::{Error, Result};
-use crate::gpt::{GenerationConfig, StopCondition, GPT};
+use crate::gpt::{relative_hidden_change, GenerationConfig, StopCondition, TestTimeConfig, GPT};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
@@ -65,6 +65,29 @@ impl CudaGPT {
         batch_size: usize,
         seq_len: usize,
     ) -> Result<CudaTensor> {
+        self.forward_with_test_time(
+            backend,
+            token_ids,
+            batch_size,
+            seq_len,
+            TestTimeConfig::default(),
+        )
+        .map(|(logits, _)| logits)
+    }
+
+    /// Forward con profundidad recurrente y parada adaptativa opcional.
+    ///
+    /// La comprobación de halting descarga el estado oculto a host una vez por
+    /// ciclo extra; es una opción explícita y no afecta al camino normal.
+    pub fn forward_with_test_time(
+        &self,
+        backend: &CudaBackend,
+        token_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        test_time: TestTimeConfig,
+    ) -> Result<(CudaTensor, usize)> {
+        test_time.validate()?;
         let expected = batch_size
             .checked_mul(seq_len)
             .ok_or_else(|| Error::new("batch_size * seq_len excede usize"))?;
@@ -86,16 +109,37 @@ impl CudaGPT {
             &self.token_embeddings,
         )?;
         hidden = backend.add_position_embeddings(&hidden, &self.positional_embeddings)?;
+        let injection = backend.copy(&hidden)?;
         for block in &self.blocks {
             hidden = block.forward(backend, &hidden)?;
         }
-        hidden = backend.layer_norm_last_dim(
+        let mut cycles = 1usize;
+        for _ in 0..test_time.extra_cycles {
+            let mut input = backend.copy(&hidden)?;
+            backend.add_assign(&mut input, &injection)?;
+            for block in &self.blocks {
+                input = block.forward(backend, &input)?;
+            }
+            cycles += 1;
+            if test_time.halt_tolerance > 0.0 {
+                let current = backend.to_host(&input)?;
+                let previous = backend.to_host(&hidden)?;
+                let change = relative_hidden_change(&current, &previous)?;
+                hidden = input;
+                if change < test_time.halt_tolerance {
+                    break;
+                }
+            } else {
+                hidden = input;
+            }
+        }
+        let features = backend.layer_norm_last_dim(
             &hidden,
             &self.final_norm_gamma,
             &self.final_norm_beta,
             self.epsilon,
         )?;
-        backend.linear(&hidden, &self.output_weights)
+        Ok((backend.linear(&features, &self.output_weights)?, cycles))
     }
 
     /// Número de tensores de parámetros (y de gradientes residentes).
@@ -507,6 +551,18 @@ impl CudaGPT {
         prompt: &[u32],
         config: &GenerationConfig,
     ) -> Result<Vec<u32>> {
+        self.generate_with_test_time(backend, prompt, config, TestTimeConfig::default())
+    }
+
+    /// Generación CUDA con profundidad recurrente/parada adaptativa.
+    pub fn generate_with_test_time(
+        &self,
+        backend: &CudaBackend,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        test_time: TestTimeConfig,
+    ) -> Result<Vec<u32>> {
+        test_time.validate()?;
         if prompt.is_empty() {
             return Err(Error::new("Generation requires a non-empty prompt"));
         }
@@ -527,7 +583,8 @@ impl CudaGPT {
                 let excess = context.len() - self.max_seq_len;
                 context.drain(..excess);
             }
-            let logits = self.forward(backend, &context, 1, context.len())?;
+            let (logits, _) =
+                self.forward_with_test_time(backend, &context, 1, context.len(), test_time)?;
             let host_logits = backend.to_host(&logits)?;
             let start = (context.len() - 1) * self.vocab_size;
             let mut last_logits = host_logits.data()[start..start + self.vocab_size].to_vec();
@@ -582,6 +639,51 @@ fn accumulate(
 mod tests {
     use super::*;
     use crate::gpt::{SamplingStrategy, GPT};
+
+    #[test]
+    fn cuda_test_time_cycles_match_cpu_when_cuda_is_available() {
+        let runtime = match super::super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let model = GPT::new(32, 8, 2, 2, 16, 8, 99, 1.0e-5).unwrap();
+        let gpu_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let tokens = [1u32, 4, 7, 2];
+        let test_time = TestTimeConfig {
+            extra_cycles: 2,
+            halt_tolerance: 0.0,
+        };
+        let (cpu_logits, cpu_cycles) = model
+            .forward_with_test_time(&tokens, 1, tokens.len(), test_time)
+            .unwrap();
+        let (gpu_logits, gpu_cycles) = gpu_model
+            .forward_with_test_time(&backend, &tokens, 1, tokens.len(), test_time)
+            .unwrap();
+        let gpu_logits = gpu_model.logits_to_host(&backend, &gpu_logits).unwrap();
+        assert_eq!(cpu_cycles, 3);
+        assert_eq!(gpu_cycles, cpu_cycles);
+        let worst = cpu_logits
+            .data()
+            .iter()
+            .zip(gpu_logits.data())
+            .map(|(cpu, gpu)| (cpu - gpu).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 2.0e-4, "logits TTC CPU/CUDA difieren en {worst}");
+
+        let halt = TestTimeConfig {
+            extra_cycles: 8,
+            halt_tolerance: 1.0e9,
+        };
+        let (_, cpu_cycles) = model
+            .forward_with_test_time(&tokens, 1, tokens.len(), halt)
+            .unwrap();
+        let (_, gpu_cycles) = gpu_model
+            .forward_with_test_time(&backend, &tokens, 1, tokens.len(), halt)
+            .unwrap();
+        assert_eq!(cpu_cycles, 2);
+        assert_eq!(gpu_cycles, cpu_cycles);
+    }
 
     #[test]
     fn cuda_softmax_entropy_matches_cpu_when_cuda_is_available() {

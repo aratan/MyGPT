@@ -58,7 +58,14 @@ Si una prueba CUDA indica que no hay dispositivo o se omite, revisar primero el 
 - `CudaGPT::backward`: cinta de activaciones en VRAM, cross-entropy con máscara y gradientes residentes por parámetro.
 - `CudaOptimizerState`: momentos AdamW en VRAM, norma global y recorte de gradientes; `copy_parameters_to_cpu` exporta el checkpoint.
 
-### Resultados medidos (RTX 4060 Laptop, sm_89, driver 13.5)
+### Test-time compute
+
+- `cuda_test_time_cycles_match_cpu_when_cuda_is_available`: con 2 ciclos extra,
+  CPU y CUDA ejecutan 3 pasadas y sus logits difieren menos de `2e-4`.
+- La parada adaptativa corta en el mismo ciclo en ambos dispositivos.
+- `gpt_chat --ttc-cycles 2` produce la misma secuencia en CPU y CUDA.
+
+## Resultados medidos (RTX 4060 Laptop, sm_89, driver 13.5)
 
 - Paridad de logits forward CPU/CUDA: máximo `1e-6`; `cargo test --all-features cuda` completo en verde.
 - Paridad de gradientes del bloque y del GPT completo frente a CPU: por debajo de `2e-4`.

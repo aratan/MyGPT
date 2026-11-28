@@ -3,7 +3,8 @@ use mini_gpt::cli;
 use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::inference::{evaluate_continuation, top_token_probabilities, TokenProbability};
 use mini_gpt::{
-    BpeTokenizer, Error, GenerationConfig, Result, SamplingStrategy, StopCondition, GPT,
+    BpeTokenizer, Error, GenerationConfig, Result, SamplingStrategy, StopCondition, TestTimeConfig,
+    GPT,
 };
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -207,6 +208,8 @@ fn print_help() {
            --temperature <x>       Temperatura para sampling (defecto: 1.0)\n\
            --max-tokens <N>        Máximo de tokens nuevos por turno (defecto: 16)\n\
            --seed <N>              Semilla base de sampling (defecto: 42)\n\
+           --ttc-cycles <N>        Ciclos extra de cómputo por token (0-32; defecto: 0)\n\
+           --ttc-tolerance <x>     Parada adaptativa por cambio de estado (0 = off)\n\
            --mode <modo>           chat o completion (defecto: chat; continue es alias)\n\
            --top-k <N>             Candidatos para sampling; 0 desactiva (defecto: 0)\n\
            --repetition-penalty <x> Penalización de repetición (defecto: 1.0)\n\
@@ -251,6 +254,8 @@ fn run() -> Result<()> {
             "--temperature",
             "--max-tokens",
             "--seed",
+            "--ttc-cycles",
+            "--ttc-tolerance",
             "--mode",
             "--top-k",
             "--repetition-penalty",
@@ -299,6 +304,11 @@ fn run() -> Result<()> {
         return Err(Error::new("--repetition-penalty debe ser al menos 1.0"));
     }
 
+    let test_time = TestTimeConfig {
+        extra_cycles: cli::size_value(&args, "--ttc-cycles", 0, 0)?,
+        halt_tolerance: cli::float_value(&args, "--ttc-tolerance", 0.0)?,
+    };
+    test_time.validate()?;
     let show_top = cli::size_value(&args, "--show-top", 0, 0)?;
     let show_adjusted = cli::has(&args, "--show-adjusted");
     let trace_enabled = cli::has(&args, "--trace");
@@ -352,6 +362,20 @@ fn run() -> Result<()> {
         let _ = device;
         None
     };
+    if test_time.enabled() {
+        println!(
+            "Test-time compute: {} ciclos extra por token{}",
+            test_time.extra_cycles,
+            if test_time.halt_tolerance > 0.0 {
+                format!(
+                    ", parada adaptativa con tolerancia {}",
+                    test_time.halt_tolerance
+                )
+            } else {
+                String::new()
+            }
+        );
+    }
 
     let process_prompt =
         |input: &str, context: &mut Vec<u32>, config: &GenerationConfig| -> Result<Vec<u32>> {
@@ -395,11 +419,13 @@ fn run() -> Result<()> {
             }
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             let generated = match cuda.as_ref() {
-                Some((_, backend, gpu_model)) => gpu_model.generate(backend, context, &config)?,
-                None => model.generate(context, &config)?,
+                Some((_, backend, gpu_model)) => {
+                    gpu_model.generate_with_test_time(backend, context, &config, test_time)?
+                }
+                None => model.generate_with_test_time(context, &config, test_time)?,
             };
             #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-            let generated = model.generate(context, &config)?;
+            let generated = model.generate_with_test_time(context, &config, test_time)?;
             let text = tokenizer.decode(&generated)?;
             let printable = if is_valid_utf8(&text) {
                 String::from_utf8_lossy(&text).to_string()

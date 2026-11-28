@@ -11,7 +11,7 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`). Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente el Driver API, NVRTC y cuBLAS, y compila kernels CUDA C en
@@ -613,6 +613,15 @@ Ver la traza interna en terminal o en HTML:
 ./target/release/gpt_chat ... --trace-tui
 ```
 
+Cómputo extra en inferencia (profundidad recurrente, mismos pesos):
+
+```bash
+./target/release/gpt_chat \
+  --model artifacts/model.bin \
+  --tokenizer artifacts/tokenizer.bpe \
+  --prompt "hola" --ttc-cycles 2 --ttc-tolerance 0.01
+```
+
 | Opción | Defecto | Descripción |
 |---|---|---|
 | `--model`, `--tokenizer` | obligatorios | Checkpoint y vocabulario |
@@ -624,6 +633,8 @@ Ver la traza interna en terminal o en HTML:
 | `--repetition-penalty` | `1.0` | Penalización (≥ 1) |
 | `--max-tokens` | `16` | Tokens nuevos por turno |
 | `--seed` | `42` | Semilla de muestreo |
+| `--ttc-cycles` | `0` | Ciclos extra de cómputo por token (0–32) |
+| `--ttc-tolerance` | `0` | Parada adaptativa si el estado cambia menos que `x`; `0` la desactiva |
 | `--show-top` | `0` | Muestra las N predicciones |
 | `--prompt`, `--expected` | – | Consulta única / evaluación |
 | `--trace`, `--trace-tui`, `--trace-html` | desactivado | Interpretabilidad |
@@ -746,6 +757,11 @@ Se comprobó además:
   paso. Consulta `docs/TRAINING-MONITOR.md`.
 - La monitorización de entropía y validación se ejecuta con `--eval-every`;
   con `--eval-every 0` solo se comprueban pérdida y gradientes por paso.
+- El test-time compute recurrente es experimental: los ciclos extra ayudan si
+  el modelo se entrenó con esa profundidad; aplicarlos a un checkpoint de una
+  pasada cambia la salida sin garantía de mejora. La parada adaptativa es a
+  nivel de secuencia y, en CUDA, descarga el estado oculto una vez por ciclo.
+  Consulta `docs/TEST_TIME_COMPUTE.md`.
 
 ## 13. Licencia
 

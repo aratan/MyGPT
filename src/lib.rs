@@ -38,7 +38,9 @@ pub use backprop::GPTGradients;
 pub use data::{CorpusSplit, DataLoaderState, SequenceBatch, TextDataLoader};
 pub use embedding::Embedding;
 pub use error::{Error, Result};
-pub use gpt::{GPTParameterCount, GenerationConfig, SamplingStrategy, StopCondition, GPT};
+pub use gpt::{
+    GPTParameterCount, GenerationConfig, SamplingStrategy, StopCondition, TestTimeConfig, GPT,
+};
 pub use layer_norm::LayerNorm;
 pub use loss::{cross_entropy, cross_entropy_backward, perplexity, shift_tokens};
 pub use tensor::Tensor;

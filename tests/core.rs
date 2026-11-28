@@ -4,7 +4,9 @@ use mini_gpt::inference::{evaluate_continuation, top_token_probabilities};
 use mini_gpt::loss::{
     cross_entropy, cross_entropy_backward, mean_softmax_entropy, perplexity, shift_tokens,
 };
-use mini_gpt::{BpeTokenizer, GenerationConfig, SamplingStrategy, StopCondition, Tensor, GPT};
+use mini_gpt::{
+    BpeTokenizer, GenerationConfig, SamplingStrategy, StopCondition, Tensor, TestTimeConfig, GPT,
+};
 use std::path::PathBuf;
 
 fn temp_path(name: &str) -> PathBuf {
@@ -271,6 +273,70 @@ fn activation_trace_reports_attention_and_logit_lens() {
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("const DATA = {"));
     assert!(html.contains("\"tokens\":[1,2,3,4,5]"));
+}
+
+#[test]
+fn test_time_compute_adds_cycles_and_adaptively_halts() {
+    let model = tiny_model();
+    let tokens = [1u32, 2, 3, 4];
+    let base = model.forward(&tokens, 1, tokens.len()).unwrap();
+    let (same, cycles) = model
+        .forward_with_test_time(&tokens, 1, tokens.len(), TestTimeConfig::default())
+        .unwrap();
+    assert_eq!(cycles, 1);
+    assert_eq!(same, base);
+
+    let two_cycles = TestTimeConfig {
+        extra_cycles: 2,
+        halt_tolerance: 0.0,
+    };
+    let (extended, cycles) = model
+        .forward_with_test_time(&tokens, 1, tokens.len(), two_cycles)
+        .unwrap();
+    assert_eq!(cycles, 3);
+    assert_ne!(extended, base);
+    assert!(extended.data().iter().all(|value| value.is_finite()));
+
+    let halted = TestTimeConfig {
+        extra_cycles: 8,
+        halt_tolerance: 1.0e9,
+    };
+    let (_, cycles) = model
+        .forward_with_test_time(&tokens, 1, tokens.len(), halted)
+        .unwrap();
+    assert_eq!(
+        cycles, 2,
+        "la parada adaptativa debe cortar el primer ciclo"
+    );
+
+    assert!(TestTimeConfig {
+        extra_cycles: TestTimeConfig::MAX_EXTRA_CYCLES + 1,
+        halt_tolerance: 0.0,
+    }
+    .validate()
+    .is_err());
+}
+
+#[test]
+fn test_time_generation_is_deterministic() {
+    let model = tiny_model();
+    let config = GenerationConfig {
+        max_new_tokens: 4,
+        seed: 7,
+        ..GenerationConfig::default()
+    };
+    let test_time = TestTimeConfig {
+        extra_cycles: 1,
+        halt_tolerance: 0.0,
+    };
+    let first = model
+        .generate_with_test_time(&[1, 2], &config, test_time)
+        .unwrap();
+    let second = model
+        .generate_with_test_time(&[1, 2], &config, test_time)
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.len(), config.max_new_tokens);
 }
 
 #[test]

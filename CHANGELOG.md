@@ -23,6 +23,7 @@
 ## [Unreleased]
 
 ### Added
+- Test-time compute por profundidad recurrente: `TestTimeConfig` reutiliza la pila de bloques con inyección residual y parada adaptativa opcional, sin cambiar pesos ni checkpoints. Disponible en CPU y CUDA, y en `gpt_chat` con `--ttc-cycles`/`--ttc-tolerance`.
 - `--device auto|cpu|cuda` en `gpt_train` y `gpt_chat`: entrenamiento GPU completo (backward, clipping, AdamW, evaluación y checkpoints/reanudación) y generación GPU, con error explícito si se pide CUDA sin soporte.
 - `TrainingMonitor` (`src/monitor.rs`): EMA de pérdida con desviación estándar, detección de NaN/Inf y picos, límite de norma de gradientes, divergencia de validación y colapso de entropía, con `SkipStep`, `Rollback`, `EarlyStop` y `Abort`.
 - Entropía de la softmax final: helper CPU `mean_softmax_entropy` y kernel CUDA `softmax_entropy_rows_f32`, con test de paridad.
