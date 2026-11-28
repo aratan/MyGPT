@@ -58,6 +58,8 @@
 - Physical validation on an RTX 4060 Laptop GPU (sm_89, driver 13.5): CPU/CUDA weight-gradient parity below `2e-4`, AdamW step parity below `2e-5`, GPU loss reduction over 30 steps, and inference parity with the repository checkpoint (logits max diff `1e-6`, identical greedy generation).
 
 ### Fixed
+- `ActivationTape::clear` ahora suma al contador acumulado los bytes de activaciones que libera; antes el contador podía quedar por debajo de los bytes realmente liberados.
+- El benchmark CUDA sincroniza explícitamente antes y después del tramo de decode para incluir el trabajo encolado en el tiempo medido.
 - `add_position_embeddings_f32` did not declare its output pointer, so the kernel wrote into the embedding buffer and left the output uninitialized. This broke full GPT forward on real hardware and is now covered by the CPU/CUDA parity tests.
 
 ### Notes
