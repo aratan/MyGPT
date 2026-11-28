@@ -1349,6 +1349,7 @@ mod precision_tests {
     }
 }
 
+#[cfg(test)]
 mod attention_composition_tests {
     use super::*;
     use crate::attention::CausalSelfAttention;
