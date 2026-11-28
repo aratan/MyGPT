@@ -14,12 +14,12 @@ y un visor de interpretabilidad.
 **Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`; la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
-carga dinámicamente el Driver API, NVRTC y cuBLAS, y compila kernels CUDA C en
-runtime: no requiere `nvcc`, `build.rs` ni `CMakeLists.txt`. El backend puede
-importar los parámetros de un `GPT` CPU a VRAM y ejecutar forward, loss,
-backward y actualización AdamW. La generación autoregresiva CUDA también está
-disponible, aunque todavía recalcula el contexto completo y descarga logits
-para sampling en CPU. La CI host no sustituye una prueba ejecutada en GPU NVIDIA física.
+carga dinámicamente CUDA Driver API, NVRTC y cuBLAS, y compila kernels en runtime:
+no requiere `nvcc`, `build.rs` ni CMake para compilar. El entrenamiento CUDA
+mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM. La inferencia
+CUDA usa KV cache por capa y sampling residente en GPU; `--dtype bf16` acelera las
+proyecciones lineales de inferencia con acumulación FP32, pero el entrenamiento
+sigue siendo FP32. La CI host no sustituye una prueba ejecutada en GPU NVIDIA física.
 
 ---
 
