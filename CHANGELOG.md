@@ -22,6 +22,14 @@
 
 ## [Unreleased]
 
+### Documentation
+- Añadida la guía `docs/CUDA-TRAINING.md` con arquitectura del backend, compilación,
+  selección `--device`, entrenamiento/reanudación, validación RTX 4060 y límites actuales.
+- Corregida la descripción arquitectónica del documento TTC: el modelo actual usa
+  atención causal multi-cabeza, LayerNorm y MLP GELU; no GQA/SwiGLU/RMSNorm/RoPE.
+- README actualizado con la ruta CUDA real y enlaces a la documentación especializada.
+
+
 ### Added
 - Test-time compute por profundidad recurrente: `TestTimeConfig` reutiliza la pila de bloques con inyección residual y parada adaptativa opcional, sin cambiar pesos ni checkpoints. Disponible en CPU y CUDA, y en `gpt_chat` con `--ttc-cycles`/`--ttc-tolerance`.
 - `--device auto|cpu|cuda` en `gpt_train` y `gpt_chat`: entrenamiento GPU completo (backward, clipping, AdamW, evaluación y checkpoints/reanudación) y generación GPU, con error explícito si se pide CUDA sin soporte.
