@@ -3,7 +3,7 @@
 use super::tensor::{CudaBackend, CudaTensor};
 use super::transformer::CudaTransformerBlock;
 use crate::error::{Error, Result};
-use crate::gpt::{GenerationConfig, GPT, SamplingStrategy, StopCondition};
+use crate::gpt::{GenerationConfig, GPT, StopCondition};
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
@@ -141,7 +141,7 @@ impl CudaGPT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpt::GPT;
+    use crate::gpt::{GPT, SamplingStrategy};
 
     #[test]
     fn complete_gpt_forward_matches_cpu_when_cuda_is_available() {
