@@ -33,6 +33,12 @@
 ### Added
 - KV cache de K/V por capa para generación incremental en CPU y CUDA; el prompt se procesa una vez y cada token nuevo evalúa solo una posición.
 - Best-of-N por verosimilitud media (`GPT::generate_best_of_n`, `--best-of-n`) y scoring teacher-forced (`mean_log_probability`).
+- Sampling en GPU (`sample_token_f32`): penalización por repetición, temperatura y top-k en VRAM; solo se descarga el ID del token. Incluye `CudaSamplingWorkspace` reutilizable.
+- Benchmark reproducible CPU/CUDA en `examples/inference_bench.rs` y `docs/BENCHMARKS.md`.
+
+### Fixed
+- Rollback del monitor restaura también el estado del data loader cuando el checkpoint lo contiene, evitando saltar batches tras volver a pesos anteriores.
+- `write_atomic` sincroniza el directorio tras el `rename` en Unix, y el test de fallo comprueba que no quedan temporales ni se reemplaza el destino.
 - Gradient checkpointing en el backward recurrente CUDA (`cycles > 1`): solo se retienen entradas de bloque/ciclo y se recomputan activaciones, reduciendo el pico de VRAM del bucle.
 - Entrenamiento con profundidad recurrente aleatoria (`--train-ttc-cycles`) y backward a través de varios ciclos con pesos compartidos, en CPU y CUDA.
 - Test-time compute por profundidad recurrente: `TestTimeConfig` reutiliza la pila de bloques con inyección residual y parada adaptativa opcional, sin cambiar pesos ni checkpoints. Disponible en CPU y CUDA, y en `gpt_chat` con `--ttc-cycles`/`--ttc-tolerance`.

@@ -791,6 +791,76 @@ impl CudaKernelModule {
         unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
     }
 
+    /// Muestrea un token en GPU aplicando penalización, temperatura y top-k.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_token(
+        &self,
+        logits: &CudaBuffer,
+        logit_offset: usize,
+        context: &CudaBuffer,
+        context_len: usize,
+        penalty: f32,
+        window: usize,
+        temperature: f32,
+        greedy: bool,
+        top_k: usize,
+        seed: u64,
+        step: u64,
+        vocab: usize,
+        output: &mut CudaBuffer,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        if vocab == 0
+            || logit_offset
+                .checked_add(vocab)
+                .map_or(true, |end| end > logits.len)
+            || context.len < context_len
+            || output.len < 1
+            || !temperature.is_finite()
+            || temperature <= 0.0
+            || !penalty.is_finite()
+            || penalty < 1.0
+            || top_k > 1024
+        {
+            return Err(Error::new("Parámetros incompatibles para sampling CUDA"));
+        }
+        self.validate_contexts(&[logits, context, output], stream)?;
+        let mut logits_arg = logits.pointer;
+        let mut offset_arg = u64::try_from(logit_offset)
+            .map_err(|_| Error::new("Offset de logits fuera de rango"))?;
+        let mut context_arg = context.pointer;
+        let mut context_len_arg =
+            u64::try_from(context_len).map_err(|_| Error::new("Contexto fuera de rango"))?;
+        let mut penalty_arg = penalty;
+        let mut window_arg =
+            u64::try_from(window).map_err(|_| Error::new("Ventana fuera de rango"))?;
+        let mut temperature_arg = temperature;
+        let mut strategy_arg: i32 = if greedy { 0 } else { 1 };
+        let mut top_k_arg = u64::try_from(top_k).map_err(|_| Error::new("top_k fuera de rango"))?;
+        let mut seed_arg = seed;
+        let mut step_arg = step;
+        let mut vocab_arg =
+            u64::try_from(vocab).map_err(|_| Error::new("Vocabulario fuera de rango"))?;
+        let mut output_arg = output.pointer;
+        let mut args = [
+            (&mut logits_arg as *mut u64).cast::<c_void>(),
+            (&mut offset_arg as *mut u64).cast::<c_void>(),
+            (&mut context_arg as *mut u64).cast::<c_void>(),
+            (&mut context_len_arg as *mut u64).cast::<c_void>(),
+            (&mut penalty_arg as *mut f32).cast::<c_void>(),
+            (&mut window_arg as *mut u64).cast::<c_void>(),
+            (&mut temperature_arg as *mut f32).cast::<c_void>(),
+            (&mut strategy_arg as *mut i32).cast::<c_void>(),
+            (&mut top_k_arg as *mut u64).cast::<c_void>(),
+            (&mut seed_arg as *mut u64).cast::<c_void>(),
+            (&mut step_arg as *mut u64).cast::<c_void>(),
+            (&mut vocab_arg as *mut u64).cast::<c_void>(),
+            (&mut output_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("sample_token_f32")?;
+        unsafe { kernel.launch([1, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
     pub fn softmax_rows(
         &self,
         input: &CudaBuffer,
@@ -1802,6 +1872,176 @@ extern "C" __global__ void cached_attention_f32(
             accumulator += (expf(score * scale - maximum) / denominator) * v[key_offset + d];
         }
         output[query_offset + d] = accumulator;
+    }
+}
+#define MYGPT_MAX_TOPK 1024
+__device__ unsigned long long mygpt_splitmix64(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+__device__ float mygpt_repetition_logit(
+    const float* logits, unsigned long long offset, unsigned int token,
+    const unsigned int* context, unsigned long long context_len,
+    unsigned long long window, float penalty
+) {
+    float value = logits[offset + token];
+    if (penalty == 1.0f || context_len == 0) return value;
+    unsigned long long first = (window != 0 && context_len > window) ? context_len - window : 0;
+    for (unsigned long long i = first; i < context_len; ++i) {
+        if (context[i] == token) {
+            if (value > 0.0f) return value / penalty;
+            if (value < 0.0f) return value * penalty;
+            return value;
+        }
+    }
+    return value;
+}
+extern "C" __global__ void sample_token_f32(
+    const float* logits, unsigned long long logit_offset,
+    const unsigned int* context, unsigned long long context_len,
+    float penalty, unsigned long long window, float temperature,
+    int strategy, unsigned long long top_k, unsigned long long seed,
+    unsigned long long step, unsigned long long vocab, unsigned int* output
+) {
+    const int tid = threadIdx.x;
+    const int threads = blockDim.x;
+    __shared__ float s_value[256];
+    __shared__ unsigned int s_index[256];
+    __shared__ float s_sum[256];
+    __shared__ float top_value[MYGPT_MAX_TOPK];
+    __shared__ unsigned int top_index[MYGPT_MAX_TOPK];
+    __shared__ unsigned int selected[MYGPT_MAX_TOPK];
+    __shared__ float threshold;
+    __shared__ float maximum_shared;
+    __shared__ unsigned int chosen;
+
+    unsigned long long chunk_start = (unsigned long long)tid * vocab / threads;
+    unsigned long long chunk_end = (unsigned long long)(tid + 1) * vocab / threads;
+    unsigned long long random_bits = mygpt_splitmix64(seed ^ (step * 0x9E3779B97F4A7C15ULL));
+    float uniform = (float)((random_bits >> 11) * (1.0 / 9007199254740992.0));
+
+    if (strategy == 1 && top_k == 0) {
+        float local_max = -3.402823466e+38F;
+        for (unsigned long long token = chunk_start; token < chunk_end; ++token) {
+            float value = mygpt_repetition_logit(
+                logits, logit_offset, (unsigned int)token, context, context_len, window, penalty);
+            local_max = fmaxf(local_max, value);
+        }
+        s_value[tid] = local_max;
+        __syncthreads();
+        for (int stride = threads / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) s_value[tid] = fmaxf(s_value[tid], s_value[tid + stride]);
+            __syncthreads();
+        }
+        maximum_shared = s_value[0];
+        float local_sum = 0.0f;
+        for (unsigned long long token = chunk_start; token < chunk_end; ++token) {
+            float value = mygpt_repetition_logit(
+                logits, logit_offset, (unsigned int)token, context, context_len, window, penalty);
+            local_sum += expf((value - maximum_shared) / temperature);
+        }
+        s_sum[tid] = local_sum;
+        __syncthreads();
+        for (int stride = threads / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float target = uniform * s_sum[0];
+            float accumulated = 0.0f;
+            unsigned long long block = 0;
+            for (block = 0; block + 1 < (unsigned long long)threads; ++block) {
+                if (target <= accumulated + s_sum[block]) break;
+                accumulated += s_sum[block];
+            }
+            float remaining = target - accumulated;
+            unsigned long long begin = block * vocab / threads;
+            unsigned long long end = (block + 1) * vocab / threads;
+            float running = 0.0f;
+            unsigned int pick = (unsigned int)(vocab - 1);
+            for (unsigned long long token = begin; token < end; ++token) {
+                float value = mygpt_repetition_logit(
+                    logits, logit_offset, (unsigned int)token, context, context_len, window, penalty);
+                running += expf((value - maximum_shared) / temperature);
+                if (remaining <= running) { pick = (unsigned int)token; break; }
+            }
+            output[0] = pick;
+        }
+        return;
+    }
+
+    unsigned long long k = (strategy == 0) ? 1 : top_k;
+    if (k == 0) k = 1;
+    if (k > MYGPT_MAX_TOPK) k = MYGPT_MAX_TOPK;
+    if (k > vocab) k = vocab;
+    if (tid == 0) {
+        threshold = 3.402823466e+38F;
+        chosen = 0;
+    }
+    __syncthreads();
+
+    for (unsigned long long rank = 0; rank < k; ++rank) {
+        float best = -3.402823466e+38F;
+        unsigned int best_index = 0xFFFFFFFFu;
+        for (unsigned long long token = chunk_start; token < chunk_end; ++token) {
+            float value = mygpt_repetition_logit(
+                logits, logit_offset, (unsigned int)token, context, context_len, window, penalty);
+            bool skip = value > threshold;
+            if (!skip && value == threshold) {
+                for (unsigned long long j = 0; j < rank; ++j) {
+                    if (selected[j] == (unsigned int)token) { skip = true; break; }
+                }
+            }
+            if (!skip && (value > best || (value == best && (unsigned int)token < best_index))) {
+                best = value;
+                best_index = (unsigned int)token;
+            }
+        }
+        s_value[tid] = best;
+        s_index[tid] = best_index;
+        __syncthreads();
+        for (int stride = threads / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float other_value = s_value[tid + stride];
+                unsigned int other_index = s_index[tid + stride];
+                if (other_value > s_value[tid]
+                    || (other_value == s_value[tid] && other_index < s_index[tid])) {
+                    s_value[tid] = other_value;
+                    s_index[tid] = other_index;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            top_value[rank] = s_value[0];
+            top_index[rank] = s_index[0];
+            selected[rank] = s_index[0];
+            threshold = s_value[0];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        if (strategy == 0) {
+            output[0] = top_index[0];
+            return;
+        }
+        float maximum = top_value[0];
+        float sum = 0.0f;
+        for (unsigned long long i = 0; i < k; ++i) {
+            top_value[i] = expf((top_value[i] - maximum) / temperature);
+            sum += top_value[i];
+        }
+        float target = uniform * sum;
+        float accumulated = 0.0f;
+        unsigned int pick = top_index[k - 1];
+        for (unsigned long long i = 0; i < k; ++i) {
+            accumulated += top_value[i];
+            if (target <= accumulated) { pick = top_index[i]; break; }
+        }
+        output[0] = pick;
     }
 }
 extern "C" __global__ void softmax_rows_f32(

@@ -477,6 +477,12 @@ fn run() -> Result<()> {
     let previous = if is_resume && PathBuf::from(format!("{resume}.data")).exists() {
         Some(load_training_state(Path::new(&format!("{resume}.data")))?)
     } else {
+        if is_resume {
+            println!(
+                "Aviso: no existe {}.data; se reanudan pesos y AdamW, pero el muestreo empieza de cero.",
+                resume
+            );
+        }
         None
     };
     let corpus_argument = cli::value(&args, "--corpus", "")?;
@@ -708,6 +714,20 @@ fn run() -> Result<()> {
                         restored_optimizer.set_learning_rate(learning_rate)?;
                         trainer = build_trainer(device, restored, restored_optimizer)?;
                         println!("  Restaurado checkpoint seguro: {}", output.model.display());
+                        match load_training_state(&output.state) {
+                            Ok(saved) if same_dataset => {
+                                loader.restore_state(&saved.data)?;
+                                processed_tokens = saved.processed_tokens;
+                                epoch = saved.epoch;
+                                println!(
+                                    "  Estado de datos restaurado: {} tokens procesados.",
+                                    saved.processed_tokens
+                                );
+                            }
+                            _ => println!(
+                                "  Aviso: no se pudo restaurar el estado de datos; el muestreo continúa desde el paso actual."
+                            ),
+                        }
                     } else {
                         println!("  Sin checkpoint seguro en disco; se descarta el paso.");
                     }

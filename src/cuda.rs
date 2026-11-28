@@ -19,6 +19,7 @@ pub mod cublas;
 pub mod gpt;
 pub mod kernels;
 pub mod kv_cache;
+pub mod sampling;
 pub mod tape;
 pub mod tensor;
 pub mod training;
@@ -296,6 +297,32 @@ impl CudaBuffer {
             )));
         }
         let bytes = self.len * std::mem::size_of::<f32>();
+        self.context.make_current()?;
+        check_cuda(
+            unsafe {
+                (self.context.api.memcpy_htod)(
+                    self.pointer,
+                    values.as_ptr().cast::<c_void>(),
+                    bytes,
+                )
+            },
+            "cuMemcpyHtoD_v2",
+        )
+    }
+
+    /// Copia solo el prefijo indicado desde RAM, dejando el resto del buffer.
+    pub fn copy_prefix_from_host(&mut self, values: &[f32]) -> Result<()> {
+        if values.len() > self.len {
+            return Err(Error::new(format!(
+                "Tamaño H2D parcial incorrecto: buffer {}, origen {}",
+                self.len,
+                values.len()
+            )));
+        }
+        if values.is_empty() {
+            return Ok(());
+        }
+        let bytes = values.len() * std::mem::size_of::<f32>();
         self.context.make_current()?;
         check_cuda(
             unsafe {

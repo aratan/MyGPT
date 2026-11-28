@@ -1,12 +1,12 @@
 //! Forward completo GPT sobre CUDA. Los parámetros se copian una vez y quedan en VRAM.
 
 use super::kv_cache::CudaKvCache;
+use super::sampling::CudaSamplingWorkspace;
 use super::tape::ActivationTape;
 use super::tensor::{CudaBackend, CudaTensor};
 use super::transformer::{CudaTransformerBlock, TransformerBlockTape};
 use crate::error::{Error, Result};
 use crate::gpt::{relative_hidden_change, GenerationConfig, StopCondition, TestTimeConfig, GPT};
-use crate::rng::Rng;
 use crate::tensor::Tensor;
 
 const BLOCK_PARAMETERS: usize = 10;
@@ -818,27 +818,26 @@ impl CudaGPT {
         }
     }
 
-    fn sample_logits(
+    fn sample_on_gpu(
         &self,
+        backend: &CudaBackend,
+        logits: &CudaTensor,
+        workspace: &mut CudaSamplingWorkspace,
         context: &[u32],
-        mut last_logits: Vec<f32>,
         config: &GenerationConfig,
-        rng: &mut Rng,
+        step: u64,
     ) -> Result<u32> {
-        if config.repetition_penalty != 1.0 {
-            GPT::apply_repetition_penalty(
-                context,
-                &mut last_logits,
-                config.repetition_penalty,
-                config.repetition_window,
-            )?;
-        }
-        GPT::select_token(
-            &last_logits,
+        backend.sample_token_with(
+            logits,
+            workspace,
+            context,
+            config.repetition_penalty,
+            config.repetition_window,
             config.temperature,
-            config.strategy,
-            rng,
+            config.strategy == crate::gpt::SamplingStrategy::Greedy,
             config.top_k,
+            u64::from(config.seed),
+            step,
         )
     }
 
@@ -858,19 +857,22 @@ impl CudaGPT {
     ) -> Result<Vec<u32>> {
         let mut context = prompt.to_vec();
         let mut generated = Vec::with_capacity(config.max_new_tokens);
-        let mut rng = Rng::new(config.seed);
-        for _ in 0..config.max_new_tokens {
+        let mut sampler = backend.sampling_workspace(self.max_seq_len)?;
+        for step in 0..config.max_new_tokens {
             if context.len() > self.max_seq_len {
                 let excess = context.len() - self.max_seq_len;
                 context.drain(..excess);
             }
             let (logits, _) =
                 self.forward_with_test_time(backend, &context, 1, context.len(), test_time)?;
-            let host_logits = backend.to_host(&logits)?;
-            let last_row = host_logits.shape()[1] - 1;
-            let start = last_row * self.vocab_size;
-            let last_logits = host_logits.data()[start..start + self.vocab_size].to_vec();
-            let next = self.sample_logits(&context, last_logits, config, &mut rng)?;
+            let next = self.sample_on_gpu(
+                backend,
+                &logits,
+                &mut sampler,
+                &context,
+                config,
+                step as u64,
+            )?;
             context.push(next);
             generated.push(next);
             if next == self.stop_id(config) {
@@ -894,13 +896,16 @@ impl CudaGPT {
         let mut cache = self.new_kv_cache(backend, 1)?;
         let mut logits = self.forward_cached(backend, &context, 1, context.len(), &mut cache)?;
         let mut generated = Vec::with_capacity(config.max_new_tokens);
-        let mut rng = Rng::new(config.seed);
-        for _ in 0..config.max_new_tokens {
-            let host_logits = backend.to_host(&logits)?;
-            let last_row = host_logits.shape()[1] - 1;
-            let start = last_row * self.vocab_size;
-            let last_logits = host_logits.data()[start..start + self.vocab_size].to_vec();
-            let next = self.sample_logits(&context, last_logits, config, &mut rng)?;
+        let mut sampler = backend.sampling_workspace(self.max_seq_len)?;
+        for step in 0..config.max_new_tokens {
+            let next = self.sample_on_gpu(
+                backend,
+                &logits,
+                &mut sampler,
+                &context,
+                config,
+                step as u64,
+            )?;
             context.push(next);
             generated.push(next);
             if next == self.stop_id(config) {
@@ -941,6 +946,44 @@ fn accumulate(
 mod tests {
     use super::*;
     use crate::gpt::{SamplingStrategy, GPT};
+
+    #[test]
+    fn cuda_sampling_is_deterministic_and_greedy_matches_argmax_when_cuda_is_available() {
+        let runtime = match super::super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let model = GPT::new(32, 8, 2, 2, 16, 8, 31, 1.0e-5).unwrap();
+        let gpu_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let tokens = [1u32, 4, 7, 2];
+        let mut cache = gpu_model.new_kv_cache(&backend, 1).unwrap();
+        let logits = gpu_model
+            .forward_cached(&backend, &tokens, 1, tokens.len(), &mut cache)
+            .unwrap();
+        let host = backend.to_host(&logits).unwrap();
+        let vocab = gpu_model.vocab_size;
+        let row = host.data().len() - vocab;
+        let expected = host.data()[row..]
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.partial_cmp(right.1).unwrap())
+            .map(|(index, _)| index as u32)
+            .unwrap();
+        let greedy = backend
+            .sample_token(&logits, &tokens, 1.0, 0, 1.0, true, 0, 7, 0)
+            .unwrap();
+        assert_eq!(greedy, expected);
+
+        let first = backend
+            .sample_token(&logits, &tokens, 1.0, 0, 0.8, false, 8, 123, 3)
+            .unwrap();
+        let second = backend
+            .sample_token(&logits, &tokens, 1.0, 0, 0.8, false, 8, 123, 3)
+            .unwrap();
+        assert_eq!(first, second);
+        assert!((first as usize) < vocab);
+    }
 
     #[test]
     fn cuda_kv_cache_matches_cpu_incremental_when_cuda_is_available() {

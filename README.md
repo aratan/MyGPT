@@ -174,11 +174,11 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 - La CI estándar usa `ubuntu-latest` sin GPU garantizada: comprueba compilación, Clippy y tests host; no demuestra ejecución CUDA física.
 - La inferencia CPU sigue disponible como referencia y fallback.
 - El entrenamiento GPU mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM; solo salen de la GPU el escalar de pérdida y, explícitamente, los checkpoints.
-- La generación usa KV cache residente en VRAM: el prompt se procesa una vez y cada paso evalúa solo el token nuevo. El sampling sigue en host (se descargan los logits del token nuevo).
+- La generación usa KV cache residente en VRAM: el prompt se procesa una vez y cada paso evalúa solo el token nuevo. El sampling se ejecuta en GPU (penalización, temperatura y top-k) y solo devuelve el ID elegido; no se descargan los logits del vocabulario.
 - `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. `auto` usa CUDA si el binario se compiló con `--features cuda` y hay dispositivo; `cuda` falla de forma explícita si no está disponible (nunca hay fallback silencioso).
 - El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
 
-Consulta [docs/CUDA-TRAINING.md](docs/CUDA-TRAINING.md) para compilar, seleccionar dispositivo, entrenar/reanudar en GPU y ejecutar las pruebas físicas.
+Consulta [docs/CUDA-TRAINING.md](docs/CUDA-TRAINING.md) para compilar, seleccionar dispositivo, entrenar/reanudar en GPU y ejecutar las pruebas físicas, y [docs/BENCHMARKS.md](docs/BENCHMARKS.md) para la metodología y los resultados CPU/CUDA.
 
 ## 6. Compilación
 
@@ -759,6 +759,10 @@ Se comprobó además:
 - No hay precisión mixta (fp16/bf16). La acumulación de gradientes sí está
   disponible (`--grad-accum`) para aumentar el batch efectivo sin multiplicar
   la memoria de activaciones.
+- Los checkpoints se escriben de forma atómica por archivo (temporal + `fsync` +
+  `rename`), pero modelo, AdamW y estado de datos no forman una transacción
+  única: una interrupción entre ellos puede dejar un trío incompleto. Reanudar
+  desde el checkpoint anterior completo es la recuperación segura.
 - El RNG de inicialización es `xoshiro256**`, determinista para una semilla
   dada.
 - GELU usa una aproximación de `erf` (~1e-7 de error).

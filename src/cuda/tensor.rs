@@ -82,6 +82,11 @@ impl CudaBackend {
     }
 
     /// Reserva un tensor CUDA inicializado a cero.
+    /// Reserva un buffer FP32 del tamaño indicado.
+    pub fn allocate_f32(&self, len: usize) -> Result<CudaBuffer> {
+        self.context.allocate_f32(len)
+    }
+
     pub fn zeros(&self, shape: impl Into<Vec<usize>>) -> Result<CudaTensor> {
         let shape = shape.into();
         let count = checked_numel(&shape)?;
@@ -322,6 +327,95 @@ impl CudaBackend {
             None,
         )?;
         Ok(output)
+    }
+
+    pub fn sampling_workspace(
+        &self,
+        max_context: usize,
+    ) -> Result<super::sampling::CudaSamplingWorkspace> {
+        super::sampling::CudaSamplingWorkspace::new(self, max_context)
+    }
+
+    /// Igual que `sample_token`, reutilizando contexto y salida.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_token_with(
+        &self,
+        logits: &CudaTensor,
+        workspace: &mut super::sampling::CudaSamplingWorkspace,
+        context: &[u32],
+        penalty: f32,
+        window: usize,
+        temperature: f32,
+        greedy: bool,
+        top_k: usize,
+        seed: u64,
+        step: u64,
+    ) -> Result<u32> {
+        if context.len() > workspace.context.len {
+            return Err(Error::new(
+                "El contexto supera la capacidad del workspace de sampling",
+            ));
+        }
+        let vocab = *logits
+            .shape()
+            .last()
+            .ok_or_else(|| Error::new("Logits sin dimensión de vocabulario"))?;
+        if vocab == 0 || logits.len() < vocab {
+            return Err(Error::new("Logits incompatibles para sampling CUDA"));
+        }
+        let encoded: Vec<f32> = context.iter().map(|&id| f32::from_bits(id)).collect();
+        workspace.context.copy_prefix_from_host(&encoded)?;
+        self.kernels.sample_token(
+            &logits.buffer,
+            logits.len() - vocab,
+            &workspace.context,
+            context.len(),
+            penalty,
+            window,
+            temperature,
+            greedy,
+            top_k,
+            seed,
+            step,
+            vocab,
+            &mut workspace.output,
+            None,
+        )?;
+        let values = workspace.output.copy_to_host()?;
+        Ok(values[0].to_bits())
+    }
+
+    /// Muestrea el siguiente token en GPU y devuelve solo su ID.
+    ///
+    /// `logits` puede contener varias posiciones; se usa la última fila. El
+    /// contexto se sube codificado como bits de u32 en un buffer f32 para que el
+    /// kernel aplique la penalización por repetición sin descargar logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_token(
+        &self,
+        logits: &CudaTensor,
+        context: &[u32],
+        penalty: f32,
+        window: usize,
+        temperature: f32,
+        greedy: bool,
+        top_k: usize,
+        seed: u64,
+        step: u64,
+    ) -> Result<u32> {
+        let mut workspace = self.sampling_workspace(context.len().max(1))?;
+        self.sample_token_with(
+            logits,
+            &mut workspace,
+            context,
+            penalty,
+            window,
+            temperature,
+            greedy,
+            top_k,
+            seed,
+            step,
+        )
     }
 
     /// GELU con la misma aproximación de `erf` que el backend CPU.

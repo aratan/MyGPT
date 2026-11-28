@@ -566,6 +566,29 @@ fn binary_writer_replaces_checkpoint_after_complete_write() {
 }
 
 #[test]
+fn failed_atomic_write_keeps_destination_and_removes_temporary_file() {
+    let destination = temp_path("atomic-destination-directory");
+    std::fs::create_dir(&destination).unwrap();
+    let parent = destination.parent().unwrap().to_path_buf();
+
+    let mut writer = mini_gpt::serialize::BytesWriter::new();
+    writer.bytes(b"new checkpoint");
+    assert!(writer.finish(&destination).is_err());
+
+    assert!(destination.is_dir());
+    let leftovers = std::fs::read_dir(&parent)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(".atomic-destination-directory.") && name.ends_with(".tmp")
+        })
+        .count();
+    assert_eq!(leftovers, 0);
+    let _ = std::fs::remove_dir(destination);
+}
+
+#[test]
 fn output_projection_gradient_matches_finite_differences() {
     let mut model = tiny_model();
     let tokens = [1u32, 2, 3, 4];

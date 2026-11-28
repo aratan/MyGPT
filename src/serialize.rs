@@ -42,6 +42,13 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
             path.display()
         )));
     }
+    // Sin sincronizar el directorio, un corte de energía puede perder el
+    // rename aunque los datos ya estén en disco. En sistemas que no permiten
+    // fsync de directorios se conserva el rename ya confirmado.
+    #[cfg(unix)]
+    if let Ok(directory) = fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
     Ok(())
 }
 

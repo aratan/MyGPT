@@ -40,6 +40,19 @@ impl GPT {
 - **Ventana**: si el contexto supera `max_seq_len` se recorta el prefijo y se
   reconstruye el cache, igual que la semántica anterior de ventana deslizante.
 
+## Sampling en GPU
+
+Con KV cache en CUDA, el sampling ya no descarga los logits del vocabulario a
+host. El kernel `sample_token_f32` aplica en VRAM la penalización por
+repetición, la temperatura y el top-k, y devuelve únicamente el ID elegido
+(4 bytes). El contexto se sube como IDs codificados en un buffer reutilizable
+(`CudaSamplingWorkspace`), no se reasigna en cada token.
+
+- `greedy` selecciona el argmax y coincide con CPU.
+- `sampling` usa un RNG contador determinista por `(seed, paso)`; no replica el
+  xoshiro de CPU, así que las secuencias muestreadas CPU/CUDA no son idénticas.
+- `top_k > 0` recorre el vocabulario `k` veces; el máximo aceptado es 1024.
+
 ## Validación
 
 - CPU: prefill cacheado idéntico a `forward` (< `1e-5`); decodificación token a
@@ -55,4 +68,7 @@ impl GPT {
 - No hay cache para TTC ni para entrenamiento.
 - El recorte de ventana reconstruye el cache; en contextos saturados cada token
   vuelve a hacer un prefill completo.
-- El sampling sigue en host (se descargan los logits del token nuevo).
+- El sampling en GPU usa un RNG distinto al de CPU; solo `greedy` es idéntico.
+- `top_k` se limita a 1024 en CUDA; valores mayores devuelven error.
+- El benchmark CPU/CUDA está en `docs/BENCHMARKS.md`; la medición CUDA incluida
+  se tomó con la GPU compartida y no representa un entorno libre.
