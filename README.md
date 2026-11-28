@@ -231,7 +231,7 @@ frase por línea). El vocabulario base tiene 260 tokens y cada merge añade uno.
 
 ### 7.3 Entrenar el modelo
 
-Ejemplo pequeño para comprobar que todo funciona:
+Ejemplo pequeño para comprobar que todo funciona entrena en GPU:
 
 ```bash
 ./target/release/gpt_train \
