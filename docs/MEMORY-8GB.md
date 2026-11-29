@@ -20,14 +20,30 @@ el motor todavía no hace.
 ## Auditoría de contabilidad de VRAM
 
 La contabilidad de `ActivationTape` mide únicamente los payloads FP32 que la
-cinta conserva: bytes vivos, pico y bytes liberados. No representa el consumo
-total del proceso CUDA. Quedan fuera pesos, gradientes, momentos AdamW, KV cache,
-workspaces, módulos y memoria del driver.
+cinta conserva: bytes vivos, pico y bytes liberados. No representa por sí sola
+el consumo total del proceso CUDA.
 
-Además, al soltar un `CudaBuffer`, el allocator puede reciclar su bloque en el
-pool del contexto. El pool conserva hasta 256 MiB de bloques libres por contexto
-para reutilización. Por eso una activación puede dejar de estar viva en la cinta
-sin que `nvidia-smi` muestre una reducción inmediata de VRAM reservada.
+Se ha añadido `CudaContext::memory_snapshot()` y el backend expone la misma
+consulta. El snapshot registra:
+- memoria libre/total del dispositivo mediante `cuMemGetInfo_v2` (global al
+  dispositivo; puede incluir otros procesos);
+- bytes activos de buffers creados por ese contexto;
+- bytes retenidos en el pool de reutilización;
+- pico de bytes activos desde la creación del contexto.
+
+`gpt_train --device cuda` imprime snapshots al inicio (después de cargar
+modelo/AdamW) y al final. Los contadores activos incluyen pesos, gradientes,
+momentos, activaciones, KV cache y workspaces siempre que estén respaldados por
+`CudaBuffer`/`CudaBf16Buffer`. No desglosan cada categoría ni capturan
+memoria externa al allocator, módulos, driver o reservas internas de CUDA.
+Tampoco son un perfil por fase ni sustituyen una medición de VRAM pico con
+`nvidia-smi`.
+
+Al soltar un `CudaBuffer`, el allocator puede reciclar su bloque en el pool del
+contexto. El pool conserva hasta 256 MiB de bloques libres por contexto para
+reutilización. Por eso los bytes activos pueden bajar sin que la VRAM global
+libre aumente en la misma cantidad: la memoria pasa al pool, no necesariamente
+al driver.
 
 La KV cache CUDA usa K y V FP32 por capa. Su coste aproximado es:
 
