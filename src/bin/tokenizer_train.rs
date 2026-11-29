@@ -1,5 +1,5 @@
 use mini_gpt::cli;
-use mini_gpt::data::{read_utf8_file, split_corpus_utf8, utf8_codepoint_count};
+use mini_gpt::data::{ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, utf8_codepoint_count};
 use mini_gpt::BpeTokenizer;
 use std::path::Path;
 
@@ -85,6 +85,7 @@ fn run() -> mini_gpt::Result<()> {
     cli::require_input_file(Path::new(&train_path))?;
     if explicit_splits {
         cli::require_input_file(Path::new(&validation_path))?;
+        ensure_distinct_corpora(Path::new(&train_path), Path::new(&validation_path))?;
     }
     cli::require_output_file(Path::new(&output_path), overwrite)?;
 
