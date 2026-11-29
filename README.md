@@ -25,7 +25,7 @@ sigue siendo FP32. La CI host no sustituye una prueba ejecutada en GPU NVIDIA f�
 
 ## Arquitectura y decisiones de interoperabilidad
 
-Consulta [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) para las reglas que mantienen el motor Rust/CUDA independiente de datasets, tokenizadores, pesos y modelos externos. El documento distingue capacidades implementadas de propuestas y fija criterios para aceptar cambios estructurales. El diseño de lectura incremental, cachés tokenizadas y batches por bloques está en [docs/STREAMING-DATA-PIPELINE.md](docs/STREAMING-DATA-PIPELINE.md); las etapas de codificación, caché y carga por bloques están implementadas, quedan pendientes el BPE acotado y la medición del train completo ([resultados](docs/STREAMING-RESULTS.md)).
+Consulta [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) para las reglas que mantienen el motor Rust/CUDA independiente de datasets, tokenizadores, pesos y modelos externos. El documento distingue capacidades implementadas de propuestas y fija criterios para aceptar cambios estructurales. El diseño de lectura incremental, cachés tokenizadas y batches por bloques está en [docs/STREAMING-DATA-PIPELINE.md](docs/STREAMING-DATA-PIPELINE.md); las etapas A-D están implementadas. BPE aprende merges de una muestra determinista con presupuesto de bytes (no del train completo), mientras que la codificación y el conteo de tokens recorren el train completo por streaming. Hay una ejecución end-to-end registrada sobre TinyStories train (1,92 GB), con límites y métricas en [resultados](docs/STREAMING-RESULTS.md).
 
 ---
 
