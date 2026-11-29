@@ -25,7 +25,7 @@ sigue siendo FP32. La CI host no sustituye una prueba ejecutada en GPU NVIDIA f�
 
 ## Arquitectura y decisiones de interoperabilidad
 
-Consulta [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) para las reglas que mantienen el motor Rust/CUDA independiente de datasets, tokenizadores, pesos y modelos externos. El documento distingue capacidades implementadas de propuestas y fija criterios para aceptar cambios estructurales.
+Consulta [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) para las reglas que mantienen el motor Rust/CUDA independiente de datasets, tokenizadores, pesos y modelos externos. El documento distingue capacidades implementadas de propuestas y fija criterios para aceptar cambios estructurales. El diseño de lectura incremental, cachés tokenizadas y batches por bloques está en [docs/STREAMING-DATA-PIPELINE.md](docs/STREAMING-DATA-PIPELINE.md); distingue la codificación incremental ya añadida del pipeline streaming todavía pendiente.
 
 ---
 
