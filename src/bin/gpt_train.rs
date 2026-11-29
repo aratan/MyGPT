@@ -8,8 +8,8 @@ use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig}
 use mini_gpt::rng::Rng;
 use mini_gpt::checkpoint::CheckpointBundle;
 use mini_gpt::serialize::write_bytes_atomic;
-use mini_gpt::training_state::{load_training_state, TrainingState};
-use mini_gpt::{Error, Result, Tensor, TestTimeConfig, GPT};
+use mini_gpt::training_state::{load_training_state, LoaderState, MemoryFingerprint, TrainingState};
+use mini_gpt::{sha256, Error, Result, Tensor, TestTimeConfig, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -722,18 +722,35 @@ fn run() -> Result<()> {
         ));
     }
 
+    let current_memory_fingerprint = if matches!(&loader, SequenceLoader::Memory(_)) {
+        Some(MemoryFingerprint::from_files(
+            Path::new(&corpus_path),
+            Path::new(&validation_corpus_path),
+            Path::new(&tokenizer_path),
+        )?)
+    } else {
+        None
+    };
     let same_dataset = previous.as_ref().is_some_and(|previous| {
-        normalized_path(&previous.corpus_path) == normalized_path(&corpus_path)
+        let same_paths = normalized_path(&previous.corpus_path) == normalized_path(&corpus_path)
             && (previous.validation_corpus_path.is_empty() && validation_corpus_path.is_empty()
                 || !previous.validation_corpus_path.is_empty()
                     && !validation_corpus_path.is_empty()
                     && normalized_path(&previous.validation_corpus_path)
                         == normalized_path(&validation_corpus_path))
-            && normalized_path(&previous.tokenizer_path) == normalized_path(&tokenizer_path)
+            && normalized_path(&previous.tokenizer_path) == normalized_path(&tokenizer_path);
+        same_paths && match (&previous.loaders, &loader) {
+            (LoaderState::Memory(_), SequenceLoader::Memory(_)) => {
+                previous.memory_fingerprint.is_some()
+                    && previous.memory_fingerprint == current_memory_fingerprint
+            }
+            (LoaderState::Streaming { .. }, SequenceLoader::Streaming(_)) => true,
+            _ => false,
+        }
     });
-    // Los metadatos de progreso solo se restauran si el propio DataLoader
-    // acepta el estado. Comparar rutas no basta: una caché streaming puede
-    // haber cambiado aunque las rutas del corpus y tokenizer sigan iguales.
+    // En memoria se exige identidad SHA-256 de train, validation y tokenizer.
+    // Los estados v1-v3 no tienen fingerprint: se leen, pero no restauran cursores.
+    // Streaming valida su propia CacheIdentity antes de restaurar.
     let restore_result = if same_dataset {
         match &previous {
             Some(previous) => loader
@@ -744,7 +761,7 @@ fn run() -> Result<()> {
     } else {
         if previous.is_some() {
             println!(
-                "Corpus o vocabulario cambiado: se conservan pesos y AdamW, pero se reinicia el muestreo."
+                "Las rutas o fingerprints del dataset/tokenizador no coinciden (o el estado legacy carece de fingerprints): se conservan pesos y AdamW, pero se reinicia el muestreo."
             );
         }
         Err("corpus o vocabulario cambiado".to_string())
@@ -893,7 +910,10 @@ fn run() -> Result<()> {
                         trainer = build_trainer(device, restored, restored_optimizer)?;
                         println!("  Restaurado checkpoint seguro: {}", path.display());
                         match saved {
-                            Some(saved) if same_dataset => {
+                            Some(saved) if same_dataset
+                                && (matches!(&loader, SequenceLoader::Streaming(_))
+                                    || saved.memory_fingerprint.is_some()
+                                        && saved.memory_fingerprint == current_memory_fingerprint) => {
                                 match loader.restore_state(&saved.loaders) {
                                     Ok(()) => {
                                         processed_tokens = saved.processed_tokens;
@@ -1008,6 +1028,7 @@ fn run() -> Result<()> {
                     tokenizer_path: normalized_path(&tokenizer_path),
                     epoch,
                     processed_tokens,
+                    memory_fingerprint: current_memory_fingerprint.clone(),
                     loaders: loader.state(),
                 },
             )?;
@@ -1031,6 +1052,7 @@ fn run() -> Result<()> {
             tokenizer_path: normalized_path(&tokenizer_path),
             epoch,
             processed_tokens,
+            memory_fingerprint: current_memory_fingerprint.clone(),
             loaders: loader.state(),
         },
     )?;
