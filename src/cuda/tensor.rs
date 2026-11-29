@@ -6,7 +6,7 @@
 
 use super::cublas::CudaBlas;
 use super::kernels::CudaKernelModule;
-use super::{CudaBf16Buffer, CudaBuffer, CudaContext, CudaRuntime, Error, Result};
+use super::{CudaBf16Buffer, CudaBuffer, CudaContext, CudaMemorySnapshot, CudaRuntime, Error, Result};
 use crate::tensor::Tensor;
 
 /// Tensor BF16 residente en VRAM, usado para copias de cómputo de pesos.
@@ -80,6 +80,11 @@ impl CudaBackend {
             kernels,
             blas,
         })
+    }
+
+    /// Snapshot de VRAM global y buffers vivos/retendidos por este backend.
+    pub fn memory_snapshot(&self) -> Result<CudaMemorySnapshot> {
+        self.context.memory_snapshot()
     }
 
     /// Sube un tensor CPU a VRAM. No conserva una copia host.
