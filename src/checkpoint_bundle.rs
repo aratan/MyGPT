@@ -53,10 +53,10 @@ impl CheckpointBundle {
             });
         }
         let bundle = Self { generation, entries };
-        let mut text = format!("{MAGIC}\\ngeneration {}\\n", bundle.generation);
+        let mut text = format!("{MAGIC}\ngeneration {}\n", bundle.generation);
         for entry in &bundle.entries {
             text.push_str(&format!(
-                "file {} {} {} {:016x}\\n",
+                "file {} {} {} {:016x}\n",
                 entry.role, entry.file_name, entry.size, entry.digest
             ));
         }
@@ -186,7 +186,7 @@ mod tests {
     fn rejects_manifest_path_traversal() {
         let dir = temp_dir("traversal");
         let manifest = dir.join("checkpoint.manifest");
-        fs::write(&manifest, format!("{MAGIC}\\ngeneration 1\\nfile model ../outside 0 0000000000000000\\n")).unwrap();
+        fs::write(&manifest, format!("{MAGIC}\ngeneration 1\nfile model ../outside 0 0000000000000000\n")).unwrap();
         assert!(CheckpointBundle::load(&manifest).is_err());
         let _ = fs::remove_dir_all(dir);
     }
