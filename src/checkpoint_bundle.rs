@@ -43,7 +43,19 @@ impl CheckpointBundle {
             if !seen_roles.insert(*role) {
                 return Err(Error::new("Duplicate checkpoint component role"));
             }
-            let name = path.file_name()
+            let manifest_parent = manifest.parent().unwrap_or_else(|| Path::new("."));
+            let manifest_parent = fs::canonicalize(manifest_parent).map_err(|e| {
+                Error::new(format!("Cannot resolve checkpoint directory: {e}"))
+            })?;
+            let canonical_file = fs::canonicalize(path).map_err(|e| {
+                Error::new(format!("Cannot resolve checkpoint component {}: {e}", path.display()))
+            })?;
+            if canonical_file.parent() != Some(manifest_parent.as_path()) {
+                return Err(Error::new(
+                    "Checkpoint components must be regular files beside the manifest",
+                ));
+            }
+            let name = canonical_file.file_name()
                 .ok_or_else(|| Error::new("Checkpoint file must have a file name"))?
                 .to_string_lossy().to_string();
             validate_atom(&name)?;
@@ -132,6 +144,8 @@ fn validate_atom(value: &str) -> Result<()> {
     let path = Path::new(value);
     if value.is_empty()
         || value.chars().any(char::is_whitespace)
+        || value.contains('/')
+        || value.contains('\\\\')
         || path.components().count() != 1
         || !matches!(path.components().next(), Some(Component::Normal(_)))
     {
@@ -194,6 +208,23 @@ mod tests {
         fs::write(&model, b"modified").unwrap();
         assert!(CheckpointBundle::load(&manifest).is_err());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_component_outside_manifest_directory() {
+        let dir = temp_dir("outside");
+        let other = temp_dir("other");
+        let model = other.join("model.g1");
+        fs::write(&model, b"model").unwrap();
+        let manifest = dir.join("checkpoint.manifest");
+        assert!(CheckpointBundle::publish(&manifest, 1, &[( "model", &model )]).is_err());
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(other);
+    }
+
+    #[test]
+    fn rejects_backslash_in_manifest_atom() {
+        assert!(validate_atom(r"sub\\file").is_err());
     }
 
     #[test]
