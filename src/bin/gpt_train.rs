@@ -1,6 +1,6 @@
 use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
 use mini_gpt::cli;
-use mini_gpt::data::{read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader};
+use mini_gpt::data::{ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader};
 use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
 use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
@@ -536,6 +536,7 @@ fn run() -> Result<()> {
     cli::require_input_file(Path::new(&corpus_path))?;
     if !validation_corpus_path.is_empty() {
         cli::require_input_file(Path::new(&validation_corpus_path))?;
+        ensure_distinct_corpora(Path::new(&corpus_path), Path::new(&validation_corpus_path))?;
     }
     cli::require_input_file(Path::new(&tokenizer_path))?;
 
@@ -617,7 +618,11 @@ fn run() -> Result<()> {
 
     let same_dataset = previous.as_ref().is_some_and(|previous| {
         normalized_path(&previous.corpus_path) == normalized_path(&corpus_path)
-            && previous.validation_corpus_path == validation_corpus_path
+            && (previous.validation_corpus_path.is_empty() && validation_corpus_path.is_empty()
+                || !previous.validation_corpus_path.is_empty()
+                    && !validation_corpus_path.is_empty()
+                    && normalized_path(&previous.validation_corpus_path)
+                        == normalized_path(&validation_corpus_path))
             && normalized_path(&previous.tokenizer_path) == normalized_path(&tokenizer_path)
     });
     if same_dataset {
