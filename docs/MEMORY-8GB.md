@@ -12,7 +12,8 @@ el motor todavía no hace.
 | Gradient checkpointing CPU | La ruta recurrente guarda solo la entrada de cada bloque; `transformer_block_backward` recomputa el forward del bloque. |
 | Gradient checkpointing CUDA | Implementado para `cycles > 1`: se retiene la entrada de cada bloque/ciclo y se recomputa con una cinta por bloque durante el backward. |
 | KV cache | Implementado en CPU/CUDA para inferencia. |
-| BF16 / FP16 | **No implementado**. Todo el backend es FP32. |
+| BF16 | Implementado solo para proyecciones lineales de inferencia CUDA; entrenamiento BF16 no implementado. |
+| FP16 | **No implementado**. |
 | AdamW 8-bit | **No implementado**. |
 | Offload del optimizador a RAM | **No implementado**. `CudaOptimizerState` mantiene los momentos en VRAM; existen export/import para checkpoints, no para cada paso. |
 
@@ -71,11 +72,11 @@ más de un ciclo:
 
 Esto no reduce pesos, gradientes ni estados del optimizador; solo activaciones.
 
-## Por qué no se añaden BF16 ni AdamW 8-bit en este cambio
+## Por qué no se añade BF16 de entrenamiento ni AdamW 8-bit en este cambio
 
-- BF16 exige kernels y llamadas cuBLAS con otro tipo en todo el backend
-  (atención, LayerNorm, GELU, cross-entropy, backward, AdamW), además de pesos
-  maestros FP32 y conversiones. Es un cambio de backend completo, no un flag.
+- BF16 de entrenamiento exige ampliar la ruta actual de inferencia BF16 a
+  backward, gradientes y actualización de pesos maestros FP32, con acumulación
+  FP32 y validación numérica. No basta con activar `--dtype bf16`.
 - AdamW 8-bit requiere cuantización/descuantización de momentos y cuidado con la
   estabilidad; no hay aún una ruta FP32 validada de referencia para compararlo.
 - El offload real necesita que el paso de AdamW ocurra en host sobre pesos
@@ -88,7 +89,7 @@ explícito y mantener la corrección FP32.
 
 ## Orden recomendado para un 1B real
 
-1. BF16 con pesos maestros FP32 y validación numérica contra FP32.
+1. BF16 de entrenamiento con pesos maestros FP32, acumulación FP32 y validación numérica contra FP32.
 2. Gradient checkpointing por capas (ya hay base para el bucle).
 3. AdamW 8-bit validado contra FP32 en un modelo pequeño.
 4. Offload de momentos a RAM con *pinning* y solapamiento de transferencias.
