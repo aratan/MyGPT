@@ -33,7 +33,7 @@ pub struct TrainingState {
     pub loaders: LoaderState,
 }
 
-pub fn save_training_state(path: &Path, state: &TrainingState) -> Result<()> {
+fn encode_training_state(state: &TrainingState) -> Vec<u8> {
     let mut output = String::new();
     output.push_str("MINI_GPT_TRAINING_STATE 3\n");
     output.push_str(&format!("corpus {}\n", quote(&state.corpus_path)));
@@ -89,7 +89,23 @@ pub fn save_training_state(path: &Path, state: &TrainingState) -> Result<()> {
             push_stream(&mut output, "validation", &state.validation);
         }
     }
-    write_atomic(path, output.as_bytes())
+    output.into_bytes()
+}
+
+pub fn save_training_state(path: &Path, state: &TrainingState) -> Result<()> {
+    write_atomic(path, &state.to_bytes())
+}
+
+impl TrainingState {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        encode_training_state(self)
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(data)
+            .map_err(|error| Error::new(format!("Invalid training state encoding: {error}")))?;
+        parse_training_state(text)
+    }
 }
 
 fn push_list(output: &mut String, key: &str, values: &[usize]) {
@@ -125,6 +141,10 @@ pub fn load_training_state(path: &Path) -> Result<TrainingState> {
             path.display()
         ))
     })?;
+    parse_training_state(&content)
+}
+
+fn parse_training_state(content: &str) -> Result<TrainingState> {
     let mut lines = content.lines();
     let header = lines
         .next()
