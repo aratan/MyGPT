@@ -55,6 +55,23 @@ pub fn split_corpus_utf8(text: &str, validation_ratio: f64) -> Result<CorpusSpli
     })
 }
 
+/// Rechaza que train y validation apunten al mismo archivo (incluidos symlinks).
+/// Evita una fuga accidental del split oficial por reutilizar una única ruta.
+pub fn ensure_distinct_corpora(training: &Path, validation: &Path) -> Result<()> {
+    let training = std::fs::canonicalize(training).map_err(|error| {
+        Error::new(format!("Cannot resolve training corpus path: {error}"))
+    })?;
+    let validation = std::fs::canonicalize(validation).map_err(|error| {
+        Error::new(format!("Cannot resolve validation corpus path: {error}"))
+    })?;
+    if training == validation {
+        return Err(Error::new(
+            "Train y validation deben ser archivos distintos; se detectó la misma ruta",
+        ));
+    }
+    Ok(())
+}
+
 pub fn read_utf8_file(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path)
         .map_err(|error| Error::new(format!("Cannot open corpus {}: {error}", path.display())))?;
