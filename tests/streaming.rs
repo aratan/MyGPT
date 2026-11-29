@@ -164,6 +164,30 @@ fn cache_records_match_encoder_token_stream_exactly() {
 }
 
 #[test]
+fn cache_is_rebuilt_when_source_changes_without_changing_path_or_size() {
+    let fixture = fixture("source-fingerprint");
+    let first = streaming(&fixture, 8, 2, 4, 17);
+    let first_identity = first.cache_identity().clone();
+
+    // Sustituye el corpus por contenido distinto de exactamente la misma
+    // longitud: la ruta y el tamaño no bastan para identificar una caché.
+    let replacement = fixture.train_text.replace("robot", "horse");
+    assert_eq!(replacement.len(), fixture.train_text.len());
+    std::fs::write(&fixture.train_path, &replacement).unwrap();
+
+    let second = streaming(&fixture, 8, 2, 4, 17);
+    let second_identity = second.cache_identity();
+    assert_ne!(
+        first_identity.training_source_sha256,
+        second_identity.training_source_sha256
+    );
+    assert_eq!(
+        second_identity.training_source_sha256,
+        mini_gpt::sha256::file_digest(&fixture.train_path).unwrap()
+    );
+}
+
+#[test]
 fn validation_batches_match_in_memory_loader() {
     let fixture = fixture("validation");
     let seq_len = 8;
