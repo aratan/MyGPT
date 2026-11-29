@@ -169,3 +169,67 @@ fn quote(value: &str) -> String {
     output.push('"');
     output
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_state() -> TrainingState {
+        TrainingState {
+            corpus_path: "train.txt".to_string(),
+            validation_corpus_path: "valid.txt".to_string(),
+            tokenizer_path: "tokenizer.bpe".to_string(),
+            epoch: 3,
+            processed_tokens: 128,
+            data: DataLoaderState {
+                training_order: vec![1, 0],
+                validation_order: vec![0],
+                training_cursor: 1,
+                validation_cursor: 0,
+                generator_state: "1,2,3,4".to_string(),
+            },
+        }
+    }
+
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "mini_gpt_training_state_{}_{}.data",
+            std::process::id(),
+            label
+        ))
+    }
+
+    #[test]
+    fn version_two_roundtrips_both_dataset_paths() {
+        let path = temp_path("v2");
+        let expected = sample_state();
+        save_training_state(&path, &expected).unwrap();
+        let actual = load_training_state(&path).unwrap();
+        assert_eq!(actual, expected);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn version_one_remains_readable_as_legacy_single_corpus() {
+        let path = temp_path("v1");
+        let legacy = concat!(
+            "MINI_GPT_TRAINING_STATE 1\n",
+            "corpus \"legacy.txt\"\n",
+            "tokenizer \"tokenizer.bpe\"\n",
+            "epoch 2\n",
+            "processed_tokens 64\n",
+            "generator \"1,2,3,4\"\n",
+            "training_cursor 1\n",
+            "validation_cursor 0\n",
+            "training_order 0 1\n",
+            "validation_order 0\n"
+        );
+        std::fs::write(&path, legacy).unwrap();
+        let state = load_training_state(&path).unwrap();
+        assert_eq!(state.corpus_path, "legacy.txt");
+        assert!(state.validation_corpus_path.is_empty());
+        assert_eq!(state.epoch, 2);
+        let _ = std::fs::remove_file(path);
+    }
+}
