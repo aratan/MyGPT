@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-29  
 **Rama auditada:** `feature/cuda-training-state`  
-**HEAD auditado:** `e8868f5ac4e9aa70f2dbbb15528ef8b1a1185a82`  
+**HEAD auditado:** `7b09a2ad89cfb6e3113d724d1f6f57ac670ec84f`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría describe el código existente; no atribuye soporte a adaptadores que todavía no existen.
 
 ## 1. Resumen ejecutivo
@@ -23,7 +23,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 | Tokenizador | `src/tokenizer.rs` | Byte-level BPE, formato binario propio `MINIGPTB` |
 | Loader en memoria | `src/data.rs` | Materializa texto, IDs y secuencias |
 | Loader streaming | `src/streaming.rs` | Caché tokenizada por split y bloques; RAM acotada al bloque activo |
-| Estado de entrenamiento | `src/training_state.rs` | Versiones v1-v3; cursor/RNG y metadatos de loader |
+| Estado de entrenamiento | `src/training_state.rs` | Versiones v1-v4; cursor/RNG, fingerprints SHA-256 en memoria y metadatos de loader |
 | Checkpoint | `src/checkpoint.rs`, `src/serialize.rs` | Bundle modelo + AdamW + loader, checksums SHA-256 y publicación atómica |
 | Optimizador CPU | `src/adamw.rs` | AdamW FP32, clipping y serialización propia |
 | CUDA | `src/cuda.rs`, `src/cuda/*.rs` | Driver API dinámica, NVRTC, cuBLAS y kernels propios |
@@ -57,17 +57,17 @@ Los embeddings de token del GPT no son embeddings semánticos de recuperación. 
 
 `CheckpointBundle` publica tres secciones: modelo, AdamW y estado del loader. El bundle es la fuente de verdad y los ficheros separados son espejos de compatibilidad. La cabecera versionada contiene tamaños y SHA-256 por sección; el archivo se publica mediante `AtomicFile`.
 
-El estado de entrenamiento guarda rutas, época, tokens procesados y estado del loader. El tokenizer no se incrusta como sección independiente del bundle: se referencia por ruta y se verifica indirectamente en la identidad de caché streaming.
+El estado de entrenamiento guarda rutas, época, tokens procesados y estado del loader. Desde la versión 4 guarda además SHA-256 de train, validation y tokenizer en modo memoria; streaming mantiene esos hashes en `CacheIdentity`. El tokenizer no se incrusta como sección independiente del bundle: se referencia por ruta y su identidad se verifica, pero el artefacto sigue siendo externo.
 
 ## 5. Hallazgos y riesgos priorizados
 
-### P1 — Identidad del dataset en modo memoria
+### P1 — Identidad del dataset en modo memoria — RESUELTO
 
-En `gpt_train`, `same_dataset` compara rutas normalizadas y tokenizer por ruta. `DataLoaderState` del loader en memoria guarda orden, cursores y RNG, pero no fingerprints del contenido. `TextDataLoader::restore_state` valida dimensiones, permutación, cursores y RNG, no la identidad del corpus.
+La auditoría detectó que `DataLoaderState` conservaba orden, cursores y RNG, pero no la identidad del contenido. Un reemplazo de corpus en la misma ruta podía restaurar el muestreo sobre datos distintos.
 
-**Riesgo reproducible por diseño:** sustituir un corpus en la misma ruta por otro con igual número de secuencias permite restaurar el orden/cursor antiguo sobre contenido nuevo. El modo streaming sí dispone de identidad de caché con SHA-256 de fuentes y tokenizer.
+**Corrección implementada en TrainingState v4 (issue #26):** se persisten SHA-256 independientes de train, validation y tokenizer en modo memoria. Antes de restaurar, `gpt_train` compara los fingerprints además de las rutas. Si falta la identidad (estados legacy v1-v3) o algún contenido cambió, conserva modelo/AdamW y reinicia ambos loaders y los contadores. El camino de rollback aplica la misma validación. Streaming mantiene su `CacheIdentity` con SHA-256.
 
-**Corrección requerida:** versionar el estado de entrenamiento para guardar fingerprints SHA-256 de train, validation y tokenizer también en modo memoria. En versiones antiguas sin fingerprints, no afirmar reanudación exacta del loader en memoria; reiniciar el muestreo o advertir explícitamente.
+**Validación:** tests de round-trip v4, compatibilidad v1-v3, identidad estable y sustitución de train/validation/tokenizer manteniendo ruta y tamaño. CI run `46319586484`: Clippy, tests y compilación release completados con éxito. La issue #26 está cerrada.
 
 ### P1 — El checkpoint no incluye el artefacto tokenizer
 
@@ -113,7 +113,7 @@ No introducir simultáneamente todos los formatos. Cada adaptador debe tener un 
 
 | Prioridad | Trabajo | Criterio de salida |
 |---|---|---|
-| 1 | Fingerprints para loader en memoria y versión nueva de TrainingState | Corpus cambiado en la misma ruta invalida la restauración |
+| 1 | Fingerprints para loader en memoria y TrainingState v4 | **Completado** — issue #26 cerrada; CI verde |
 | 2 | DatasetDescriptor y SampleReader mínimo | Texto/JSONL reproducibles, splits preservados |
 | 3 | Contrato de tokenizer y metadata | Incompatibilidad de vocabulario/IDs rechazada |
 | 4 | Auditoría de memoria y BF16 de entrenamiento | Paridad numérica, estabilidad y VRAM medida |
