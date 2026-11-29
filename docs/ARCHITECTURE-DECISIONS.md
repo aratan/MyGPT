@@ -135,7 +135,7 @@ Esta secuencia no autoriza a fusionar la PR #19 ni a marcar issues como completa
 
 ## 8. Estado verificado y asuntos pendientes
 
-En la revisión del 29-11-2026, la PR #19 estaba abierta y en borrador. Su descripción declara BF16 de inferencia implementado, pero BF16 de entrenamiento, AdamW 8-bit y offload pendientes; el checkpoint sigue siendo atómico por archivo, no como conjunto. La rama declara divergencia respecto a `main`; no debe sincronizarse a ciegas.
+En la revisión del 29-11-2026, la PR #19 estaba abierta y en borrador. Su descripción declara BF16 de inferencia implementado, pero BF16 de entrenamiento, AdamW 8-bit y offload pendientes. El checkpoint ya es transaccional: modelo, AdamW y estado del DataLoader se publican juntos en `<modelo>.ckpt`, y los ficheros separados son un espejo de compatibilidad. La rama declara divergencia respecto a `main`; no debe sincronizarse a ciegas.
 
 La auditoría de la issue #20 identificó que el loader actual materializa corpus/tokens en RAM, el BPE propio no es un motor de embeddings semánticos y no se encontró un importador general de pesos externos en los módulos revisados. Estos hallazgos deben revalidarse al implementar, no convertirse en afirmaciones permanentes si el código cambia.
 

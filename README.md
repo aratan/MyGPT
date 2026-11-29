@@ -64,17 +64,22 @@ flowchart LR
     O -. reanudar .-> GT
 ```
 
-`gpt_train` guarda tres artefactos que van juntos:
+`gpt_train` guarda tres artefactos que van juntos y publica además un bundle
+transaccional con su contenido:
 
 | Archivo | Contenido |
 |---|---|
+| `model.bin.ckpt` | Bundle transaccional: modelo + AdamW + estado del data loader |
 | `model.bin` | Pesos del modelo (`MINIGPTM`) |
 | `model_adamw.bin` | Estado de AdamW (`MINIADAM`) |
 | `model.bin.data` | Estado del data loader y metadatos (texto) |
 
 Los formatos binarios son estables y se conservan byte a byte, incluido el
 orden de los tensores, para que los checkpoints guardados sigan siendo
-legibles entre versiones.
+legibles entre versiones. El bundle escribe las tres secciones con un único
+`rename` atómico y checksums SHA-256 por sección; la reanudación y los
+rollbacks lo prefieren, mientras que los archivos separados quedan como espejo
+de compatibilidad.
 
 ## 2. Arquitectura del modelo
 
@@ -693,6 +698,7 @@ cargo build --release --features cuda
 | `artifacts/model.bin` | Pesos (`MINIGPTM`) |
 | `artifacts/model_adamw.bin` | Estado de AdamW (`MINIADAM`) |
 | `artifacts/model.bin.data` | Estado del data loader y metadatos |
+| `artifacts/model.bin.ckpt` | Bundle transaccional de los tres artefactos |
 | `artifacts/trace.html` | Visor de interpretabilidad |
 
 `artifacts/`, `*.bin` y `*.bpe` están en `.gitignore`.
@@ -768,10 +774,12 @@ Se comprobó además:
   entrenamiento permanece FP32 y el backward rechaza modelos BF16. No hay FP16.
   La acumulación de gradientes sí está disponible (`--grad-accum`) para
   aumentar el batch efectivo sin multiplicar la memoria de activaciones.
-- Los checkpoints se escriben de forma atómica por archivo (temporal + `fsync` +
-  `rename`), pero modelo, AdamW y estado de datos no forman una transacción
-  única: una interrupción entre ellos puede dejar un trío incompleto. Reanudar
-  desde el checkpoint anterior completo es la recuperación segura.
+- Los checkpoints se publican como bundle transaccional `<modelo>.ckpt`
+  (modelo + AdamW + estado del data loader) con un único `rename` atómico y
+  checksums SHA-256 por sección. Los ficheros separados se escriben después
+  como espejo de compatibilidad y no participan en la reanudación cuando el
+  bundle existe; una interrupción entre espejos no deja un estado parcial. Los
+  checkpoints antiguos sin bundle siguen cargándose.
 - El RNG de inicialización es `xoshiro256**`, determinista para una semilla
   dada.
 - GELU usa una aproximación de `erf` (~1e-7 de error).

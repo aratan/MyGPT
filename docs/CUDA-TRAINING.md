@@ -114,7 +114,9 @@ otros drivers o equipos. Vuelve a ejecutar las pruebas en tu instalación.
 - Entrenamiento BF16/FP16: no implementado; backward y AdamW son FP32.
 - AdamW 8-bit: no implementado.
 - Offload de momentos del optimizador a RAM durante el paso: no implementado.
-- Checkpoint transaccional de modelo + AdamW + DataLoader: pendiente.
+- El checkpoint transaccional está implementado: modelo, AdamW y estado del
+  DataLoader se publican juntos en `<modelo>.ckpt` con SHA-256 por sección, y
+  los ficheros separados quedan como espejo de compatibilidad.
 - La CI host no certifica ejecución física de kernels ni rendimiento en GPU.
 
 ## Pruebas recomendadas en una máquina con GPU

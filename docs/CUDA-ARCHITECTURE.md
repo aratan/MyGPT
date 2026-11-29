@@ -24,7 +24,7 @@ Toolkit para compilar.
 | Monitor de entrenamiento | Implementado |
 | AdamW 8-bit y offload del optimizador | No implementados |
 | BF16 en entrenamiento | No implementado |
-| Checkpoint transaccional de varios artefactos | Pendiente |
+| Checkpoint transaccional de varios artefactos | Implementado (`<modelo>.ckpt`) |
 
 ## Diseño y memoria
 
