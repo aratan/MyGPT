@@ -75,13 +75,20 @@ embeddings. Los gradientes se acumulan en buffers del dispositivo.
 gradient clipping. Los checkpoints exportan pesos y momentos del optimizador;
 la reanudación restaura el contador de pasos de AdamW.
 
-**Límite de persistencia:** cada archivo se escribe atómicamente (temporal,
-sincronización y rename), pero el modelo, AdamW y el estado del DataLoader se
-guardan en operaciones separadas. No existe todavía un manifiesto transaccional
-que vincule los tres archivos mediante una generación y hashes. Una
-interrupción entre escrituras puede dejar artefactos de generaciones distintas.
-Hasta implementar esa transacción, conserva el último conjunto completo y no
-mezcles archivos de checkpoints diferentes.
+**Persistencia actual:** el bundle `<modelo>.ckpt` es la fuente de verdad y
+contiene modelo, AdamW y estado del DataLoader en una generación transaccional.
+La cabecera versionada registra tamaños y SHA-256 por sección; la publicación
+se hace mediante escritura temporal y rename atómico. La carga valida y procesa
+las secciones sin duplicar el bundle completo en RAM. Los archivos separados
+de modelo/AdamW/estado se mantienen como espejos de compatibilidad, no como
+fuente de verdad. Si el bundle existe, no mezcles esos espejos con generaciones
+distintas.
+
+El estado del loader usa `TrainingState` v4: en memoria incluye SHA-256 de
+train, validation y tokenizer; streaming conserva su `CacheIdentity`. Los
+estados legacy v1-v3 siguen siendo legibles, pero sin fingerprint de memoria
+reinician el muestreo en lugar de restaurar cursores que podrían pertenecer a
+otro contenido.
 
 El monitor compartido CPU/CUDA observa pérdida, norma de gradientes, validación
 y entropía. Puede omitir pasos anómalos, restaurar el último checkpoint escrito
