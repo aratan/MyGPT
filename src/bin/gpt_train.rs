@@ -82,10 +82,41 @@ Datos:
   --seed <N>                   Semilla de datos (defecto: 42)
   --device <modo>              auto, cpu o cuda (defecto: cpu)
 
-Arquitectura, optimización, monitorización y checkpoints:
-  Consulta la documentación y usa --help en la versión instalada para los valores por defecto.
-  --overwrite                  Autoriza sobrescribir salidas
-  --help                       Muestra esta ayuda
+Arquitectura, solo desde cero:
+  --embedding-dim <N>          Defecto: 256
+  --num-heads <N>              Defecto: 4
+  --num-layers <N>              Defecto: 4
+  --mlp-hidden-dim <N>         Defecto: 1024
+  --max-seq-len <N>             Defecto: 128; máximo: 256
+
+Optimización:
+  --lr <x>                     Defecto: 0.0003
+  --beta1 <x>                   Defecto: 0.9
+  --beta2 <x>                   Defecto: 0.999
+  --epsilon <x>                 Defecto: 1e-8
+  --weight-decay <x>             Defecto: 0.01
+  --clip <x>                     Norma global máxima (defecto: 1.0)
+
+Monitor:
+  --no-monitor                  Desactiva la monitorización
+  --loss-sigma <N>              Desviaciones para pico de pérdida (defecto: 4.0)
+  --grad-limit <x>              Norma anómala de gradientes (defecto: 10.0)
+  --min-entropy-ratio <x>       Entropía mínima / ln(vocab) (defecto: 0.05)
+  --early-stop-patience <N>     Evaluaciones divergentes (defecto: 3)
+  --max-rollbacks <N>           Rollbacks antes de abortar (defecto: 3)
+  --train-ttc-cycles <N>        Profundidad recurrente máxima por paso (defecto: 1)
+
+Registro y checkpoints:
+  --save-every <N>              Guardar cada N pasos; 0 desactiva (defecto: 50)
+  --eval-every <N>              Evaluar cada N pasos; 0 desactiva (defecto: 10)
+  --validation-samples <N>      Secuencias por evaluación (defecto: 16)
+  --log-every <N>               Registrar cada N pasos (defecto: 1)
+  --output-model <ruta>         Modelo de salida
+  --output-optimizer <ruta>     Estado AdamW de salida
+  --output-state <ruta>         Estado de datos de salida
+  --optimizer <ruta>             AdamW de entrada al reanudar
+  --overwrite                    Autoriza sobrescribir salidas
+  --help                         Muestra esta ayuda
 
 Los argumentos train/validation deben proporcionarse juntos y no combinarse con --corpus.
 Los checkpoints v2 guardan ambas rutas; los checkpoints v1 mantienen el modo legacy.
