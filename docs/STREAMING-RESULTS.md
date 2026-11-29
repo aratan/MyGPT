@@ -173,6 +173,10 @@ tamaño del corpus. La construcción inicial de la caché sí sigue siendo linea
 el número de bytes (~0,42 MB/s en CPU single-thread), mientras que las
 reanudaciones posteriores reutilizan la caché sin reconstruirla.
 
+La misma caché se reutilizó el 2026-11-29 para el experimento corregido de 5000
+pasos con splits oficiales (sin reconstruirla): ver
+[DATASET-TINYSTORIES.md](DATASET-TINYSTORIES.md).
+
 ## Límites de esta medición
 
 - El tokenizador de las pruebas de 128 MiB y 1,92 GB se aprendió sobre la

@@ -191,7 +191,7 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 - El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
 
 Consulta [docs/CUDA-TRAINING.md](docs/CUDA-TRAINING.md) para compilar, seleccionar dispositivo, entrenar/reanudar en GPU y ejecutar las pruebas físicas, y [docs/BENCHMARKS.md](docs/BENCHMARKS.md) para la metodología y los resultados CPU/CUDA; [docs/MIXED-PRECISION.md](docs/MIXED-PRECISION.md) detalla BF16 y sus límites.
-El flujo reproducible de TinyStories con splits oficiales independientes está documentado en [docs/DATASET-TINYSTORIES.md](docs/DATASET-TINYSTORIES.md); las métricas antiguas se conservan solo como referencia histórica.
+El flujo reproducible de TinyStories con splits oficiales independientes está documentado en [docs/DATASET-TINYSTORIES.md](docs/DATASET-TINYSTORIES.md): el experimento corregido de 5000 pasos obtuvo validación 2,8417 (perplejidad 17,14) en el paso 5000; las métricas antiguas se conservan solo como referencia histórica.
 
 ## 6. Compilación
 
@@ -572,7 +572,7 @@ El monitor está activo por defecto y se puede ajustar o desactivar:
 | `--context-length` | `128` | Tokens por secuencia |
 | `--embedding-dim`, `--num-heads`, `--num-layers`, `--mlp-hidden-dim` | `256/4/4/1024` | Arquitectura (solo desde cero) |
 | `--max-seq-len` | `128` | Longitud máxima (≤ 256) |
-| `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización |
+| `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización; al reanudar, `--lr` solo se aplica si se indica |
 | `--device` | `cpu` | `auto`, `cpu` o `cuda` |
 | `--train-ttc-cycles` | `1` | Profundidad recurrente máxima muestreada por batch |
 | `--loss-sigma`, `--grad-limit` | `4.0/10.0` | Umbrales del monitor |

@@ -139,7 +139,7 @@ En la revisión del 29-11-2026, la PR #19 estaba abierta y en borrador. Su descr
 
 La auditoría de la issue #20 identificó que el loader actual materializa corpus/tokens en RAM, el BPE propio no es un motor de embeddings semánticos y no se encontró un importador general de pesos externos en los módulos revisados. Estos hallazgos deben revalidarse al implementar, no convertirse en afirmaciones permanentes si el código cambia.
 
-La documentación de TinyStories usa actualmente `TinyStories-valid.txt` como origen del experimento. Las métricas publicadas quedan pendientes de repetición con los splits oficiales separados y no deben presentarse como evaluación estándar del dataset.
+El experimento de TinyStories se repitió el 29-11-2026 con los splits oficiales separados: BPE aprendido de una muestra determinista de `train`, GPT entrenado solo con `train` y evaluación solo con `validation`. Las métricas corregidas (validación 2,8417 y perplejidad 17,14 en el paso 5000) están en `docs/DATASET-TINYSTORIES.md`; las cifras antiguas siguen marcadas como no comparables porque usaban parte de validación para entrenar.
 
 ## 9. Documentos relacionados
 

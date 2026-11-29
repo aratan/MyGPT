@@ -45,8 +45,10 @@
 - Caché de buffers por contexto (hasta 256 MiB) para reutilizar asignaciones exactas y evitar `cuMemAlloc`/`cuMemFree` por operación.
 - Kernel fusionado `add_layer_norm_rows_f32`: suma residual y LayerNorm por fila en un solo lanzamiento, usado en el decode cacheado FP32/BF16. Validado contra las operaciones separadas; bajo la GPU compartida no se midió mejora (ver `docs/BENCHMARKS.md`).
 - Experimento histórico de TinyStories con BPE 1024 y 5000 pasos CUDA. **Advertencia añadida posteriormente:** se entrenó usando `TinyStories-valid.txt` como corpus único y un split interno; la perplejidad 13,8 no es una evaluación estándar del split oficial. El protocolo corregido usa train/validation oficiales separados y requiere repetir el experimento.
+- Experimento de TinyStories repetido con los splits oficiales completos: 5000 pasos CUDA (5 282 304 parámetros, dos tramos de LR), caché de 584,8 M tokens reutilizada y validación final 2,8417 (perplejidad 17,14) en el paso 5000, con 719,2 MiB de RSS pico. Ver `docs/DATASET-TINYSTORIES.md`.
 
 ### Fixed
+- `gpt_train --lr` al reanudar aplica ahora el learning rate indicado; antes se ignoraba en silencio y el tramo continuaba con el valor guardado en AdamW, lo que impedía reproducir schedules por tramos.
 - Rollback del monitor restaura también el estado del data loader cuando el checkpoint lo contiene, evitando saltar batches tras volver a pesos anteriores.
 - `write_atomic` sincroniza el directorio tras el `rename` en Unix, y el test de fallo comprueba que no quedan temporales ni se reemplaza el destino.
 - Gradient checkpointing en el backward recurrente CUDA (`cycles > 1`): solo se retienen entradas de bloque/ciclo y se recomputan activaciones, reduciendo el pico de VRAM del bucle.
