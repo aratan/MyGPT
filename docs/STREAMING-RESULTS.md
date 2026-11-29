@@ -127,6 +127,25 @@ extremo. El mismo comando lo procesaría con el mismo pico de RSS, pero a la
 velocidad observada de codificación (del orden de 0,45 MB/s) tardaría más de una
 hora. La ruta está implementada y medida a 128 MiB; falta la ejecución completa.
 
+### End-to-end con el tokenizador de muestra
+
+El mismo corpus de 128 MiB, tokenizado con el vocabulario de 1024 aprendido de
+la muestra de 32 MiB:
+
+| Métrica | Valor |
+|---|---:|
+| Registros de caché (train / validation) | 318 150 / 45 998 |
+| Bloque | 4096 registros (~2,02 MiB) |
+| Tiempo total (caché + 5 pasos) | 355,4 s |
+| Pico de RSS | 534,5 MiB |
+| Throughput CUDA por paso | ~19 400 tokens/s |
+| Loss (5 pasos) | 6,9399 → 6,8712 |
+| Checkpoint | bundle `<model>.ckpt` |
+
+El pico de RSS corresponde sobre todo a la construcción de la caché (tokenizador,
+buffer de bloque y solapamiento de codificación), no al tamaño del corpus. El
+entrenamiento usa el mismo contrato `SequenceBatch` y no toca kernels CUDA.
+
 ## Límites de esta medición
 
 - El BPE de la primera medición se aprendió sobre 64 MiB completos. La etapa D
