@@ -2,9 +2,10 @@
 //!
 //! Versión 1: un único corpus legacy.
 //! Versión 2: splits oficiales train/validation.
-//! Versión 3: añade el cargador streaming (caché tokenizada + bloques); la
-//! versión 1 y 2 se siguen leyendo y siempre se interpretan como cargador en
-//! memoria, nunca como streaming.
+//! Versión 3: añade el cargador streaming (caché tokenizada + bloques).
+//! Versión 4: añade fingerprints SHA-256 para el cargador en memoria.
+//! Las versiones 1-3 se siguen leyendo; los estados legacy en memoria no
+//! restauran cursores porque carecen de identidad del contenido.
 
 use crate::data::DataLoaderState;
 use crate::error::{Error, Result};
@@ -523,7 +524,7 @@ mod tests {
 
     #[test]
     fn version_four_roundtrips_memory_loader() {
-        let path = temp_path("v3_memory");
+        let path = temp_path("v4_memory");
         let expected = sample_state();
         save_training_state(&path, &expected).unwrap();
         let actual = load_training_state(&path).unwrap();
@@ -533,7 +534,7 @@ mod tests {
 
     #[test]
     fn version_four_roundtrips_streaming_loader() {
-        let path = temp_path("v3_streaming");
+        let path = temp_path("v4_streaming");
         let expected = sample_streaming_state();
         save_training_state(&path, &expected).unwrap();
         let actual = load_training_state(&path).unwrap();
