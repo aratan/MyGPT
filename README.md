@@ -559,7 +559,7 @@ El monitor está activo por defecto y se puede ajustar o desactivar:
 
 | Opción | Defecto | Descripción |
 |---|---|---|
-| `--corpus`, `--tokenizer` | obligatorios al empezar | Datos de entrenamiento |
+| `--corpus` o `--train-corpus` + `--validation-corpus`, y `--tokenizer` | obligatorios al empezar | Corpus único legacy o splits oficiales separados |
 | `--resume` | – | Checkpoint a continuar |
 | `--steps` | `20` | Pasos de optimizador |
 | `--batch-size` | `2` | Secuencias por micro-batch |
