@@ -1,6 +1,6 @@
 # Decisiones de arquitectura e interoperabilidad
 
-**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md) (HEAD `7b09a2a`, 29-11-2026). Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
+**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md) (HEAD `e4b580b`, 29-11-2026). Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
 
 **Estado:** propuesta arquitectónica aprobada para guiar el trabajo; los contratos y adaptadores descritos aquí no implican que ya estén implementados.
 **Ámbito:** rama `feature/cuda-training-state`, seguimiento en PR #19 e issues #20–#22.
@@ -131,7 +131,7 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 2 | Issue #26 | **Completada** — fingerprints SHA-256 y TrainingState v4 |
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
 | 4 | Issue #21 | Siguiente — contrato mínimo de datasets; texto/JSONL primero |
-| 5 | PR #19 | Auditoría CUDA, memoria/rendimiento, BF16 de entrenamiento y validación física |
+| 5 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
 | 6 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
 
 Esta secuencia no autoriza a fusionar la PR #19 ni a marcar issues como completadas antes de que sus criterios se verifiquen. Los cambios de código se harán en la rama de trabajo, tras revisar el HEAD y los diffs actuales, y con pruebas registradas.
@@ -140,7 +140,7 @@ Esta secuencia no autoriza a fusionar la PR #19 ni a marcar issues como completa
 
 En la revisión del 29-11-2026, la PR #19 sigue abierta y en borrador. BF16 de inferencia está implementado; BF16 de entrenamiento, AdamW 8-bit y offload siguen pendientes. El checkpoint es transaccional: modelo, AdamW y estado del DataLoader se publican juntos en `<modelo>.ckpt`, y los ficheros separados son espejos de compatibilidad. `TrainingState` v4 incorpora fingerprints SHA-256 para el loader en memoria; los estados legacy v1-v3 se leen pero reinician el muestreo. Issue #26 cerrada tras CI verde. La rama declara divergencia respecto a `main`; no debe sincronizarse a ciegas.
 
-La auditoría de la issue #20 identificó que el loader actual materializa corpus/tokens en RAM, el BPE propio no es un motor de embeddings semánticos y no se encontró un importador general de pesos externos en los módulos revisados. Estos hallazgos deben revalidarse al implementar, no convertirse en afirmaciones permanentes si el código cambia.
+La auditoría de la issue #20 identificó que el loader en memoria materializa corpus/tokens, el BPE propio no es un motor de embeddings semánticos y no se encontró un importador general de pesos externos. La ruta streaming reduce la memoria del corpus mediante cachés por bloques. En CUDA se añadió un snapshot de memoria global/contextual, pero falta contrastarlo con una ejecución física y perfilar picos por fase.
 
 El experimento de TinyStories se repitió el 29-11-2026 con los splits oficiales separados: BPE aprendido de una muestra determinista de `train`, GPT entrenado solo con `train` y evaluación solo con `validation`. Las métricas corregidas (validación 2,8417 y perplejidad 17,14 en el paso 5000) están en `docs/DATASET-TINYSTORIES.md`; las cifras antiguas siguen marcadas como no comparables porque usaban parte de validation para entrenar. Issue #22 queda cerrada tras revisar origen, revisión, licencia, hashes, comandos y resultados.
 
