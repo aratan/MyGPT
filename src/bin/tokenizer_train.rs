@@ -1,6 +1,10 @@
 use mini_gpt::cli;
-use mini_gpt::data::{ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, utf8_codepoint_count};
+use mini_gpt::data::{
+    ensure_distinct_corpora, read_utf8_file, sample_corpus_utf8, split_corpus_utf8,
+    utf8_codepoint_count,
+};
 use mini_gpt::BpeTokenizer;
+use std::borrow::Cow;
 use std::path::Path;
 
 fn print_help() {
@@ -17,6 +21,7 @@ Datos:
   --corpus <ruta>              Corpus único legacy con split interno
   --validation-ratio <x>       Fracción interna legacy reservada (defecto: 0.1; 0 desactiva)
   --vocab-size <N>             Vocabulario máximo (defecto: 2048)
+  --max-train-bytes <N>        Muestra determinista de train para BPE (0 = corpus completo)
   --output <ruta>              Vocabulario de salida (defecto: tokenizer.bpe)
   --progress-every <N>         Mostrar progreso cada N merges (defecto: 25)
   --overwrite                  Autoriza sobrescribir la salida
@@ -50,6 +55,7 @@ fn run() -> mini_gpt::Result<()> {
             "--train-corpus",
             "--validation-corpus",
             "--vocab-size",
+            "--max-train-bytes",
             "--output",
             "--validation-ratio",
             "--progress-every",
@@ -74,6 +80,17 @@ fn run() -> mini_gpt::Result<()> {
     let validation_path = validation_argument;
     let output_path = cli::value(&args, "--output", "tokenizer.bpe")?;
     let vocab_size = cli::size_value(&args, "--vocab-size", 2048, 260)?;
+    let max_train_bytes = cli::size_value(&args, "--max-train-bytes", 0, 0)?;
+    if max_train_bytes != 0 && max_train_bytes < 64 * 1024 {
+        return Err(mini_gpt::Error::new(
+            "--max-train-bytes debe ser 0 o al menos 65536 bytes",
+        ));
+    }
+    if max_train_bytes != 0 && !explicit_splits {
+        return Err(mini_gpt::Error::new(
+            "--max-train-bytes requiere --train-corpus y --validation-corpus",
+        ));
+    }
     let validation_ratio = cli::float_value(&args, "--validation-ratio", 0.1)?;
     let progress_every = cli::size_value(&args, "--progress-every", 25, 1)?;
     let overwrite = cli::has(&args, "--overwrite");
@@ -89,14 +106,29 @@ fn run() -> mini_gpt::Result<()> {
     }
     cli::require_output_file(Path::new(&output_path), overwrite)?;
 
-    let corpus = read_utf8_file(Path::new(&train_path))?;
-    let (training_text, validation_text) = if explicit_splits {
-        (corpus, read_utf8_file(Path::new(&validation_path))?)
-    } else if validation_ratio == 0.0 {
-        (corpus, String::new())
+    let train_file_bytes = std::fs::metadata(Path::new(&train_path))
+        .map_err(|error| mini_gpt::Error::new(format!("Cannot inspect corpus: {error}")))?
+        .len();
+    let sample = if max_train_bytes != 0 && train_file_bytes > max_train_bytes as u64 {
+        Some(sample_corpus_utf8(
+            Path::new(&train_path),
+            max_train_bytes,
+        )?)
     } else {
-        let split = split_corpus_utf8(&corpus, f64::from(validation_ratio))?;
-        (split.training, split.validation)
+        None
+    };
+    let mut training_text: Cow<'_, str> = match &sample {
+        Some(sample) => Cow::Borrowed(&sample.text),
+        None => Cow::Owned(read_utf8_file(Path::new(&train_path))?),
+    };
+    let validation_text = if explicit_splits {
+        read_utf8_file(Path::new(&validation_path))?
+    } else if validation_ratio == 0.0 {
+        String::new()
+    } else {
+        let split = split_corpus_utf8(&training_text, f64::from(validation_ratio))?;
+        training_text = Cow::Owned(split.training);
+        split.validation
     };
     if training_text.is_empty() {
         return Err(mini_gpt::Error::new("El split train está vacío"));
@@ -104,15 +136,26 @@ fn run() -> mini_gpt::Result<()> {
     if explicit_splits && validation_text.is_empty() {
         return Err(mini_gpt::Error::new("El split validation está vacío"));
     }
-    let total_bytes = training_text.len() + validation_text.len();
+    let total_bytes = train_file_bytes as usize + validation_text.len();
     println!("Corpus de entrenamiento: {train_path}");
     if explicit_splits {
         println!("Corpus de validación: {validation_path}");
     } else {
         println!("Validación: split interno legacy ({validation_ratio:.3})");
     }
-    println!("Bytes entrenamiento: {}", training_text.len());
+    println!("Bytes entrenamiento: {train_file_bytes} (total del archivo)");
+    println!("Bytes muestra BPE: {}", training_text.len());
     println!("Bytes validación: {}", validation_text.len());
+    if let Some(sample) = &sample {
+        println!(
+            "Muestra determinista: {} bloques de {} bytes, paso {}; sha256={}",
+            sample.chunks,
+            sample.chunk_bytes,
+            sample.stride_bytes,
+            mini_gpt::sha256::hex(&sample.sha256)
+        );
+        println!("Aviso: el vocabulario se aprende de la muestra, no del train completo");
+    }
     println!("Puntos de código entrenamiento: {}", utf8_codepoint_count(&training_text));
     println!("Puntos de código validación: {}", utf8_codepoint_count(&validation_text));
     println!("Iniciando BPE con máximo {vocab_size} tokens...");
@@ -139,7 +182,13 @@ fn run() -> mini_gpt::Result<()> {
     }
     tokenizer.save(Path::new(&output_path))?;
 
-    let train_tokens = tokenizer.encode(training_text.as_bytes()).len();
+    let train_tokens = if sample.is_some() {
+        let mut file = std::fs::File::open(Path::new(&train_path))
+            .map_err(|error| mini_gpt::Error::new(format!("Cannot open corpus: {error}")))?;
+        tokenizer.encode_reader(&mut file, &mut std::io::sink())? as usize
+    } else {
+        tokenizer.encode(training_text.as_bytes()).len()
+    };
     let validation_tokens = tokenizer.encode(validation_text.as_bytes()).len();
     let total_tokens = train_tokens + validation_tokens;
     let lines = (nonempty_lines(&training_text) + nonempty_lines(&validation_text)).max(1);
