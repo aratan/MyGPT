@@ -40,7 +40,7 @@ El entrenamiento BPE ya admite un presupuesto de muestra determinista con `--max
   --output artifacts/tinystories/tokenizer.bpe --overwrite
 ```
 
-Queda pendiente ejecutar el archivo completo de 1,92 GB de extremo a extremo; la ruta está medida con 128 MiB (220 MiB de RSS) en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
+La ruta completa de 1,92 GB ya se ejecutó de extremo a extremo (caché de 4 568 812 registros / 584,8 M tokens + 30 pasos CUDA con `538,2 MiB` de RSS pico); los detalles figuran en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
 
 ## Entrenar el tokenizador
 

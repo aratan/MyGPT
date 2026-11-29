@@ -36,7 +36,7 @@
 - Caché tokenizada por split y cargador por bloques con RAM acotada (`src/streaming.rs`): cabecera autodescriptiva con fingerprints SHA-256 de fuente y tokenizador, checksum del payload, publicación atómica y lectura por bloques barajados. Se activa con `--cache-dir` y `--block-size`; el camino en memoria se conserva para corpus pequeños.
 - Estado de entrenamiento v3 con `LoaderState::{Memory, Streaming}`, compatible con la lectura de checkpoints v1/v2; la reanudación valida identidad de caché, bloque, cursor y RNG.
 - SHA-256 incremental sin dependencias (`src/sha256.rs`) y `AtomicFile` reutilizable para cachés de gran tamaño.
-- Medición real del pipeline streaming en RTX 4060 con 64 MiB de TinyStories y reanudación CUDA; ver `docs/STREAMING-RESULTS.md`.
+- Medición real del pipeline streaming en RTX 4060 con 64 MiB, 128 MiB y el split oficial completo de 1,92 GB de TinyStories (584,8 M tokens, 538,2 MiB de RSS pico, ~40 000 tokens/s por paso CUDA) y reanudación CUDA; ver `docs/STREAMING-RESULTS.md`.
 - KV cache de K/V por capa para generación incremental en CPU y CUDA; el prompt se procesa una vez y cada token nuevo evalúa solo una posición.
 - Best-of-N por verosimilitud media (`GPT::generate_best_of_n`, `--best-of-n`) y scoring teacher-forced (`mean_log_probability`).
 - Sampling en GPU (`sample_token_f32`): penalización por repetición, temperatura y top-k en VRAM; solo se descarga el ID del token. Incluye `CudaSamplingWorkspace` reutilizable.
@@ -70,7 +70,7 @@
 
 ### Notes
 - CUDA inference includes KV cache CPU/CUDA and GPU-resident sampling; only the selected token ID returns to host. BF16 is available for inference projections with FP32 accumulation; training remains FP32.
-- The checkpoint files are individually atomic but are not yet a multi-file transaction. BF16 training, AdamW 8-bit and optimizer offload remain unimplemented.
+- Transactional checkpoint bundle `<model>.ckpt` (model + AdamW + DataLoader state with SHA-256) is implemented alongside legacy file mirrors. BF16 training, AdamW 8-bit and optimizer offload remain unimplemented.
 - Automatic release is already wired to pushes on `main` associated with a merged PR; `release:major`, `release:minor` and `release:skip` control SemVer behavior.
 - `gpt_train` and `gpt_chat` accept `--device auto|cpu|cuda`; CUDA is used only when built with `--features cuda` and a device is available.
 - The training monitor checks loss and gradients every step, and validation/entropy every `--eval-every`; rollbacks restore the last on-disk checkpoint.

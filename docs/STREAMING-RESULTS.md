@@ -122,10 +122,7 @@ El conteo de tokens de train se hace con `encode_reader` y un sink; no se
 guarda el vector completo de IDs. La comprobación encode/decode cubre la muestra
 y validation, no el train completo.
 
-**Límite:** no se ha ejecutado el archivo completo de 1,92 GB de extremo a
-extremo. El mismo comando lo procesaría con el mismo pico de RSS, pero a la
-velocidad observada de codificación (del orden de 0,45 MB/s) tardaría más de una
-hora. La ruta está implementada y medida a 128 MiB; falta la ejecución completa.
+**Nota sobre la ejecución completa:** la prueba de 128 MiB fue un paso intermedio; la ejecución completa de extremo a extremo sobre el archivo oficial de 1,92 GB (`TinyStories-train.txt`) figura más abajo.
 
 ### End-to-end con el tokenizador de muestra
 
@@ -146,11 +143,42 @@ El pico de RSS corresponde sobre todo a la construcción de la caché (tokenizad
 buffer de bloque y solapamiento de codificación), no al tamaño del corpus. El
 entrenamiento usa el mismo contrato `SequenceBatch` y no toca kernels CUDA.
 
+## Ejecución completa sobre TinyStories oficial (1,92 GB)
+
+Corpus oficial completo de `roneneldan/TinyStories` (revisión `5485261731eaac25dd8e5ebbc3839d0a9870b185`):
+
+- `data/tinystories-train.txt`: 1 924 281 556 bytes, SHA-256 `c5cf5e22ff13614e830afbe61a99fbcbe8bcb7dd72252b989fa1117a368d401f`.
+- `data/tinystories-valid.txt`: 19 447 282 bytes, SHA-256 `94e431816c4cce81ff71e4408ff8d3bda9a42e8d2663986697c3954288cb38b4`.
+- Tokenizador usado: vocabulario 1024 aprendido en la muestra determinista de 32 MiB (`37cf6e740e698a154a8a14cde5ebc16024149770997b540c3f3a169cc1699738`).
+
+Comando ejecutado: `gpt_train --cache-dir ... --block-size 4096 --device cuda --steps 30 --batch-size 8 --embedding-dim 128 --num-heads 4 --num-layers 2 --mlp-hidden-dim 512 --context-length 128 --eval-every 10 --save-every 30 --log-every 5`.
+
+| Métrica | Valor |
+|---|---:|
+| Caché train (`train-6503be9490b8ce78.mgptc`) | 4 568 812 registros, 584 807 830 tokens, 2248,29 MiB, 4554,7 s |
+| Caché validation (`validation-b88e40cc7edb6a02.mgptc`) | 45 998 registros, 5 887 720 tokens, 22,64 MiB, 54,7 s |
+| Bloque activo | 4096 registros (~2,02 MiB) |
+| Tiempo total del proceso (cachés + 30 pasos CUDA) | 4611,1 s (exit 0) |
+| **Pico de RSS del proceso completo** | **538,2 MiB** |
+| Pasos CUDA (batch 8, contexto 128, 673 024 parámetros) | 30 pasos en 1,47 s (~40 000 tokens/s por paso, 20 884,27 tokens/s medio) |
+| Loss (paso 5 → paso 30) | 6,8469 → 6,4382 |
+| Validation loss (inicial → final) | 6,9457 → 6,4470 |
+| Perplexity (inicial → final) | 1038,72 → 630,78 |
+| Rollbacks del monitor | 0 |
+| Checkpoint | bundle `<model>.ckpt` (8 121 218 bytes) |
+
+Comparando 128 MiB (`534,5 MiB` RSS) frente a 1,92 GB (`538,2 MiB` RSS), la
+memoria residente permanece prácticamente constante al multiplicar por 15 el
+tamaño del corpus. La construcción inicial de la caché sí sigue siendo lineal en
+el número de bytes (~0,42 MB/s en CPU single-thread), mientras que las
+reanudaciones posteriores reutilizan la caché sin reconstruirla.
+
 ## Límites de esta medición
 
-- El BPE de la primera medición se aprendió sobre 64 MiB completos. La etapa D
-  ya permite presupuestar la muestra, pero el train completo de 1,92 GB no se ha
-  ejecutado de extremo a extremo.
+- El tokenizador de las pruebas de 128 MiB y 1,92 GB se aprendió sobre la
+  muestra determinista de 32 MiB (`--max-train-bytes`), no sobre el train
+  completo; la etapa de convergencia larga (miles de pasos) queda fuera de esta
+  prueba de humo de 30 pasos.
 - Solo se midió una GPU y una configuración de modelo.
 - No se comparó contra el cargador en memoria con el mismo corpus; el objetivo
   de esta tanda era demostrar corrección y RAM acotada, no una mejora de

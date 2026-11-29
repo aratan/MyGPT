@@ -103,7 +103,7 @@ No se cambiará el comportamiento por defecto ni se afirmará equivalencia hasta
 6. [x] Versionar checkpoint y probar reanudación exacta en mitad de un bloque y entre bloques.
 7. [x] Resolver el entrenamiento BPE acotado en memoria mediante muestra determinista explícita (`--max-train-bytes`).
 8. [x] Medir RSS, tiempo de preparación y tokens/s con un recorte determinista de train (64 MiB).
-9. [ ] Ejecutar TinyStories oficial completo solo después de resolver la etapa D y validar RAM/almacenamiento.
+9. [x] Ejecutar TinyStories oficial completo (1,92 GB, 584,8 M tokens en caché, 30 pasos CUDA) con pico de RSS acotado en 538,2 MiB; ver [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
 
 ### Pruebas obligatorias
 
