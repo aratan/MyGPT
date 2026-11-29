@@ -65,7 +65,7 @@ fn print_help() {
          Reanudar:\n  gpt_train --resume <checkpoint> --steps <N> [opciones]\n\n\
          Datos:\n\
            --corpus <ruta>          Corpus único legacy; split interno 90/10\n\
-           --train-corpus <ruta>    Split oficial train (junto a validation)\\n\\\n           --validation-corpus <ruta> Split oficial validation\\n\\\n           --tokenizer <ruta>       Vocabulario BPE\n\
+           --train-corpus <ruta> Split oficial train; --validation-corpus <ruta> Split oficial validation; --tokenizer <ruta>       Vocabulario BPE\n\
            --resume <ruta>          Checkpoint a continuar\n\
            --steps <N>              Pasos adicionales (defecto: 20)\n\
            --batch-size <N>         Tamaño de batch (defecto: 2)\n\
