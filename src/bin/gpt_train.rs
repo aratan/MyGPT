@@ -746,6 +746,13 @@ fn run() -> Result<()> {
             println!("El estado de datos no es compatible ({error}); se inicia un nuevo muestreo.");
         }
     }
+    // restore_state puede haber restaurado train antes de detectar un estado
+    // inválido en validation. Si falla la restauración, reinicia ambos splits
+    // para no mezclar un cursor parcial con contadores de progreso nuevos.
+    if same_dataset && previous.is_some() && restore_result.is_err() {
+        loader.reset_epoch();
+        loader.reset_validation();
+    }
 
     let (mut epoch, mut processed_tokens) = progress_after_restore(
         previous.as_ref().map(|value| (value.epoch, value.processed_tokens)),
