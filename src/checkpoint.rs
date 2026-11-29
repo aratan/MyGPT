@@ -68,6 +68,9 @@ impl CheckpointBundle {
     /// contigua del checkpoint completo en RAM.
     pub fn save(&self, path: &Path) -> Result<()> {
         let sections = [&self.model, &self.optimizer, &self.state];
+        if sections.iter().any(|section| section.is_empty()) {
+            return Err(Error::new("Checkpoint bundle sections must not be empty"));
+        }
         let mut header = Vec::with_capacity(HEADER_BYTES);
         header.extend_from_slice(MAGIC);
         header.extend_from_slice(&VERSION.to_le_bytes());
@@ -264,6 +267,35 @@ mod tests {
         assert_eq!(decoded.model(), &[1, 2, 3]);
         assert_eq!(decoded.optimizer(), &[4, 5]);
         assert_eq!(decoded.state(), &[6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn streaming_save_matches_in_memory_encoding_and_loads() {
+        let original = bundle();
+        let path = std::env::temp_dir().join(format!(
+            "mini_gpt_streaming_bundle_{}_{}.ckpt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        original.save(&path).unwrap();
+        let disk_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(disk_bytes, original.to_bytes());
+        assert_eq!(CheckpointBundle::load(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bundle_save_rejects_empty_sections() {
+        let empty = CheckpointBundle::new(Vec::new(), vec![1], vec![2]);
+        let path = std::env::temp_dir().join(format!(
+            "mini_gpt_empty_bundle_{}.ckpt",
+            std::process::id()
+        ));
+        assert!(empty.save(&path).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
