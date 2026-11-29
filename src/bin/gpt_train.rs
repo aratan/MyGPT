@@ -58,6 +58,20 @@ fn bundle_path(model: &Path) -> PathBuf {
     PathBuf::from(format!("{}.ckpt", model.display()))
 }
 
+/// Decides the epoch and token counters after trying to restore the loader.
+/// A rejected loader state must reset progress even when the corpus and
+/// tokenizer paths still match; otherwise the run reports tokens that were
+/// never processed with the new cache.
+fn progress_after_restore(
+    previous: Option<(usize, usize)>,
+    restored: std::result::Result<(), String>,
+) -> (usize, usize) {
+    match (restored, previous) {
+        (Ok(()), Some(progress)) => progress,
+        _ => (1, 0),
+    }
+}
+
 fn normalized_path(path: &str) -> String {
     std::fs::canonicalize(path)
         .unwrap_or_else(|_| PathBuf::from(path))
@@ -712,19 +726,12 @@ fn run() -> Result<()> {
     // Los metadatos de progreso solo se restauran si el propio DataLoader
     // acepta el estado. Comparar rutas no basta: una caché streaming puede
     // haber cambiado aunque las rutas del corpus y tokenizer sigan iguales.
-    let data_state_restored = if same_dataset {
-        if let Some(previous) = &previous {
-            match loader.restore_state(&previous.loaders) {
-                Ok(()) => true,
-                Err(error) => {
-                    println!(
-                        "El estado de datos no es compatible ({error}); se inicia un nuevo muestreo."
-                    );
-                    false
-                }
-            }
-        } else {
-            false
+    let restore_result = if same_dataset {
+        match &previous {
+            Some(previous) => loader
+                .restore_state(&previous.loaders)
+                .map_err(|error| error.to_string()),
+            None => Err("no hay estado de datos previo".to_string()),
         }
     } else {
         if previous.is_some() {
@@ -732,22 +739,18 @@ fn run() -> Result<()> {
                 "Corpus o vocabulario cambiado: se conservan pesos y AdamW, pero se reinicia el muestreo."
             );
         }
-        false
+        Err("corpus o vocabulario cambiado".to_string())
     };
+    if same_dataset && previous.is_some() {
+        if let Err(error) = &restore_result {
+            println!("El estado de datos no es compatible ({error}); se inicia un nuevo muestreo.");
+        }
+    }
 
-    let mut epoch = if data_state_restored {
-        previous.as_ref().map(|value| value.epoch).unwrap_or(1)
-    } else {
-        1
-    };
-    let mut processed_tokens = if data_state_restored {
-        previous
-            .as_ref()
-            .map(|value| value.processed_tokens)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let (mut epoch, mut processed_tokens) = progress_after_restore(
+        previous.as_ref().map(|value| (value.epoch, value.processed_tokens)),
+        restore_result,
+    );
     let mut session_tokens = 0usize;
     let mut completed = 0usize;
     let mut last_loss = 0.0f32;
@@ -1019,4 +1022,30 @@ fn run() -> Result<()> {
     println!("AdamW: {}", output.optimizer.display());
     println!("Datos: {}", output.state.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::progress_after_restore;
+
+    #[test]
+    fn accepted_restore_keeps_previous_progress() {
+        assert_eq!(progress_after_restore(Some((4, 12_345)), Ok(())), (4, 12_345));
+    }
+
+    #[test]
+    fn rejected_restore_resets_progress_even_with_previous_state() {
+        // Una caché distinta con las mismas rutas de corpus y tokenizador debe
+        // empezar en época 1 y 0 tokens, no heredar el progreso anterior.
+        assert_eq!(
+            progress_after_restore(Some((4, 12_345)), Err("cache cambiada".into())),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn restore_without_previous_state_starts_from_zero() {
+        assert_eq!(progress_after_restore(None, Ok(())), (1, 0));
+        assert_eq!(progress_after_restore(None, Err("sin estado".into())), (1, 0));
+    }
 }
