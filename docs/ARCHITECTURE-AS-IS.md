@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-29  
 **Rama auditada:** `feature/cuda-training-state`  
-**HEAD auditado:** `7b09a2ad89cfb6e3113d724d1f6f57ac670ec84f`  
+**HEAD auditado:** `e4b580b02197f67c755d081edd1d333cdb6ad27c`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría describe el código existente; no atribuye soporte a adaptadores que todavía no existen.
 
 ## 1. Resumen ejecutivo
@@ -26,7 +26,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 | Estado de entrenamiento | `src/training_state.rs` | Versiones v1-v4; cursor/RNG, fingerprints SHA-256 en memoria y metadatos de loader |
 | Checkpoint | `src/checkpoint.rs`, `src/serialize.rs` | Bundle modelo + AdamW + loader, checksums SHA-256 y publicación atómica |
 | Optimizador CPU | `src/adamw.rs` | AdamW FP32, clipping y serialización propia |
-| CUDA | `src/cuda.rs`, `src/cuda/*.rs` | Driver API dinámica, NVRTC, cuBLAS y kernels propios |
+| CUDA | `src/cuda.rs`, `src/cuda/*.rs` | Driver API dinámica, NVRTC, cuBLAS, kernels propios y snapshot de memoria global/contextual |
 | Selección de dispositivo | `src/device.rs` | `auto/cpu/cuda`; CUDA solicitada falla explícitamente si no está disponible |
 | Monitor | `src/monitor.rs` | Detección de anomalías, rollback y early stopping |
 | CLI | `src/bin/*.rs`, `src/cli.rs` | Entrenamiento, tokenizador, chat y datos sintéticos |
@@ -77,9 +77,9 @@ El estado conserva la ruta del tokenizer y el loader streaming guarda su fingerp
 
 ### P1 — Soporte CUDA y validación física
 
-CI comprueba calidad y compilación en host, pero no certifica ejecución CUDA. La ruta CUDA solo está soportada en Linux y depende del driver NVIDIA y de NVRTC/cuBLAS disponibles en ejecución.
+CI comprueba calidad, tests y compilación en host, pero no certifica ejecución CUDA. La ruta CUDA solo está soportada en Linux y depende del driver NVIDIA y de NVRTC/cuBLAS disponibles en ejecución. `CudaContext::memory_snapshot()` ya consulta memoria libre/total del dispositivo y bytes activos, pool y pico de buffers del contexto; `gpt_train` imprime snapshots inicial/final.
 
-**Criterio:** cada cambio de kernels, backward, optimizer o gestión de memoria requiere pruebas físicas reproducibles; no inferir soporte por un build verde.
+**Pendiente:** ejecutar entrenamiento físico y contrastar el snapshot con `nvidia-smi`; todavía no existe un desglose por fase ni por categoría de buffer. No inferir rendimiento ni pico total de VRAM por un build verde.
 
 ### P2 — Contrato de dataset limitado a texto
 
@@ -116,7 +116,7 @@ No introducir simultáneamente todos los formatos. Cada adaptador debe tener un 
 | 1 | Fingerprints para loader en memoria y TrainingState v4 | **Completado** — issue #26 cerrada; CI verde |
 | 2 | DatasetDescriptor y SampleReader mínimo | Texto/JSONL reproducibles, splits preservados |
 | 3 | Contrato de tokenizer y metadata | Incompatibilidad de vocabulario/IDs rechazada |
-| 4 | Auditoría de memoria y BF16 de entrenamiento | Paridad numérica, estabilidad y VRAM medida |
+| 4 | Auditoría de memoria y BF16 de entrenamiento | Instrumentación inicial implementada; medición física y desglose por fase pendientes |
 | 5 | Importador de contenedor para una arquitectura | Tensores completos, nombres/formas/dtypes validados |
 | 6 | EmbeddingModel semántico separado | Dimensión, pooling, tokenizer y versión declarados |
 
