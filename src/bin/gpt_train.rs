@@ -262,7 +262,10 @@ impl Trainer {
 
     fn step(&mut self, config: AdamWConfig) -> Result<()> {
         match self {
-            Self::Cpu { model, optimizer } => optimizer.step(model),
+            Self::Cpu { model, optimizer } => {
+                let _ = config;
+                optimizer.step(model)
+            }
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             Self::Cuda {
                 backend,

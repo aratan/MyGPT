@@ -1,6 +1,8 @@
 use mini_gpt::chat_mode::{build_chat_prompt, parse_chat_mode, ChatMode};
 use mini_gpt::cli;
-use mini_gpt::device::{self, Device, DevicePreference};
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::device::Device;
+use mini_gpt::device::{self, DevicePreference};
 use mini_gpt::inference::{evaluate_continuation, top_token_probabilities, TokenProbability};
 use mini_gpt::{
     BpeTokenizer, Error, GenerationConfig, Result, SamplingStrategy, StopCondition, TestTimeConfig,
@@ -373,8 +375,8 @@ fn run() -> Result<()> {
         None
     };
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-    let cuda: Option<()> = {
-        let _ = device;
+    let _cuda: Option<()> = {
+        let _ = (device, use_bf16);
         None
     };
     if test_time.enabled() {
