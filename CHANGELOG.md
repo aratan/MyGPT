@@ -38,7 +38,7 @@
 - BF16 de inferencia para proyecciones lineales CUDA (`--dtype bf16`) con pesos maestros FP32, `cublasGemmEx` y acumulación FP32; validación de logits contra FP32 en `docs/MIXED-PRECISION.md`.
 - Caché de buffers por contexto (hasta 256 MiB) para reutilizar asignaciones exactas y evitar `cuMemAlloc`/`cuMemFree` por operación.
 - Kernel fusionado `add_layer_norm_rows_f32`: suma residual y LayerNorm por fila en un solo lanzamiento, usado en el decode cacheado FP32/BF16. Validado contra las operaciones separadas; bajo la GPU compartida no se midió mejora (ver `docs/BENCHMARKS.md`).
-- Flujo documentado de entrenamiento con TinyStories: descarga, tokenizador BPE de 1024, 5000 pasos en CUDA y métricas (perplejidad 13,8). Artefactos en `artifacts/tinystories/` (ignorados por Git).
+- Experimento histórico de TinyStories con BPE 1024 y 5000 pasos CUDA. **Advertencia añadida posteriormente:** se entrenó usando `TinyStories-valid.txt` como corpus único y un split interno; la perplejidad 13,8 no es una evaluación estándar del split oficial. El protocolo corregido usa train/validation oficiales separados y requiere repetir el experimento.
 
 ### Fixed
 - Rollback del monitor restaura también el estado del data loader cuando el checkpoint lo contiene, evitando saltar batches tras volver a pesos anteriores.
