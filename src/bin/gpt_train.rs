@@ -20,7 +20,7 @@ use std::time::Instant;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use mini_gpt::cuda::tensor::CudaBackend;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-use mini_gpt::cuda::{CudaGPT, CudaOptimizerState, CudaRuntime};
+use mini_gpt::cuda::{CudaGPT, CudaMemorySnapshot, CudaOptimizerState, CudaRuntime};
 
 struct CheckpointPaths {
     model: PathBuf,
@@ -206,6 +206,14 @@ impl Trainer {
             Self::Cpu { optimizer, .. } => optimizer.step_count(),
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             Self::Cuda { optimizer, .. } => optimizer.step_count(),
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn cuda_memory_snapshot(&self) -> Result<Option<CudaMemorySnapshot>> {
+        match self {
+            Self::Cpu { .. } => Ok(None),
+            Self::Cuda { backend, .. } => Ok(Some(backend.memory_snapshot()?)),
         }
     }
 
@@ -801,6 +809,17 @@ fn run() -> Result<()> {
         None
     };
     let mut trainer = build_trainer(device, model, optimizer)?;
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if let Some(snapshot) = trainer.cuda_memory_snapshot()? {
+        println!(
+            "VRAM inicial: libre {:.1}/{:.1} MiB; buffers contexto activos {:.1} MiB; pool {:.1} MiB; pico activo {:.1} MiB",
+            snapshot.free_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.total_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.active_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.pooled_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.peak_active_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
     let initial_parameter = trainer.output_weight()?;
     let start_time = Instant::now();
 
@@ -1073,6 +1092,17 @@ fn run() -> Result<()> {
         let validation = trainer.evaluate(&mut loader, validation_samples)?;
         println!("Validation Loss final: {validation:.6}");
         println!("Perplexity final: {:.6}", perplexity(validation as f32)?);
+    }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if let Some(snapshot) = trainer.cuda_memory_snapshot()? {
+        println!(
+            "VRAM final: libre {:.1}/{:.1} MiB; buffers contexto activos {:.1} MiB; pool {:.1} MiB; pico activo {:.1} MiB",
+            snapshot.free_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.total_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.active_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.pooled_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.peak_active_bytes as f64 / (1024.0 * 1024.0),
+        );
     }
     let elapsed = start_time.elapsed().as_secs_f64();
     println!("Última training loss: {last_loss:.6}");
