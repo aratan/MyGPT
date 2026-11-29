@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-29
 **Commit probado:** `b46966a` (rama `feature/streaming-data-loader`, rebasada sobre `d0eafcc`)
-**Estado:** etapas A, B y C implementadas y verificadas en hardware real. Etapa D (BPE acotado) sigue pendiente.
+**Estado:** etapas A, B, C y D implementadas y verificadas en hardware real. La etapa D usa una muestra determinista con presupuesto de bytes, no un BPE exacto del corpus completo.
 
 Este documento registra una ejecución concreta. No es un benchmark del dataset
 completo ni una comparación de rendimiento frente al cargador en memoria.
@@ -97,10 +97,41 @@ pasos adicionales, en CUDA y con la misma caché:
 - Sin advertencias de estado incompatible: se restauraron orden de bloques,
   bloque activo, cursor y RNG.
 
+## Etapa D: BPE acotado sobre un corpus mayor
+
+Corpus: primeros 134 217 728 bytes de `TinyStories-train.txt`
+(SHA-256 `d37cd3af93083e3504803f4f836755bfafb8b32cd046165f85ad91d6bdd2a1b5`).
+Presupuesto `--max-train-bytes 33554432` (32 MiB): 64 bloques de 524 288
+bytes, paso 2 122 118, SHA-256 de la muestra
+`619fc40e96921f969f565ef1d2b48ba033922151684cbac0e1eeeff1f61288fb`.
+
+| Métrica | Valor |
+|---|---:|
+| Tiempo total | 535,3 s |
+| Pico de RSS | 220,0 MiB |
+| Tokens de train (contados por streaming) | 40 723 181 |
+| Tokens de validation | 5 887 720 |
+| Bytes por token | 3,2968 |
+
+El corpus de 128 MiB no se materializa: solo se retienen la muestra de 32 MiB,
+validation (19 MiB) y las estructuras del tokenizador. El pico de RSS baja a
+220 MiB frente a los 418 MiB del BPE sobre 64 MiB completos, pese a procesar el
+doble de corpus: la memoria ya no escala con el tamaño del archivo.
+
+El conteo de tokens de train se hace con `encode_reader` y un sink; no se
+guarda el vector completo de IDs. La comprobación encode/decode cubre la muestra
+y validation, no el train completo.
+
+**Límite:** no se ha ejecutado el archivo completo de 1,92 GB de extremo a
+extremo. El mismo comando lo procesaría con el mismo pico de RSS, pero a la
+velocidad observada de codificación (del orden de 0,45 MB/s) tardaría más de una
+hora. La ruta está implementada y medida a 128 MiB; falta la ejecución completa.
+
 ## Límites de esta medición
 
-- El BPE se aprendió sobre 64 MiB, no sobre el train completo; la etapa D sigue
-  abierta.
+- El BPE de la primera medición se aprendió sobre 64 MiB completos. La etapa D
+  ya permite presupuestar la muestra, pero el train completo de 1,92 GB no se ha
+  ejecutado de extremo a extremo.
 - Solo se midió una GPU y una configuración de modelo.
 - No se comparó contra el cargador en memoria con el mismo corpus; el objetivo
   de esta tanda era demostrar corrección y RAM acotada, no una mejora de

@@ -30,7 +30,17 @@ Verifica los hashes localmente antes de entrenar. Los valores anteriores son los
 
 El cargador por bloques ya está implementado: con `--cache-dir <dir>`, `gpt_train` construye una caché tokenizada por split y entrena leyendo bloques, sin materializar todos los tokens ni una permutación global. La memoria queda acotada por el bloque activo; hay una medición real de 64 MiB de train en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
 
-**El bloqueo restante es el entrenamiento BPE (etapa D).** `BpeTokenizer::train` materializa el corpus, así que tokenizar el train completo de 1,92 GB todavía no es viable en un equipo de 8 GB. Mientras la etapa D no esté resuelta, usa un recorte determinista de train, registra su SHA-256 y no presentes el vocabulario resultante como el del corpus completo. La caché ya construida sí puede entrenarse con RAM acotada.
+El entrenamiento BPE ya admite un presupuesto de muestra determinista con `--max-train-bytes <N>`: toma 64 bloques equiespaciados del train, imprime su SHA-256 y aprende merges solo de esa muestra. El conteo de tokens del archivo completo se hace por streaming, sin retener IDs. El vocabulario **no** es equivalente al del corpus completo y el valor por defecto sigue siendo 0 (corpus completo en memoria).
+
+```bash
+./target/release/tokenizer_train \
+  --train-corpus data/tinystories-train.txt \
+  --validation-corpus data/tinystories-valid.txt \
+  --max-train-bytes 33554432 --vocab-size 1024 \
+  --output artifacts/tinystories/tokenizer.bpe --overwrite
+```
+
+Queda pendiente ejecutar el archivo completo de 1,92 GB de extremo a extremo; la ruta está medida con 128 MiB (220 MiB de RSS) en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
 
 ## Entrenar el tokenizador
 
