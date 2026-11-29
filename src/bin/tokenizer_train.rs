@@ -1,13 +1,13 @@
 use mini_gpt::cli;
-use mini_gpt::data::{read_utf8_file, split_corpus_utf8, utf8_codepoint_count, CorpusSplit};
+use mini_gpt::data::{read_utf8_file, split_corpus_utf8, utf8_codepoint_count};
 use mini_gpt::BpeTokenizer;
 use std::path::Path;
 
 fn print_help() {
     println!(
         "tokenizer_train - Entrena Byte-Level BPE\n\n\
-         Uso: tokenizer_train --corpus <archivo> [opciones]\n\n\
-           --corpus <ruta>          Corpus UTF-8 (obligatorio)\n\
+         Uso: tokenizer_train --train-corpus <train> --validation-corpus <validation> [opciones]\n\n\
+           --train-corpus <ruta>    Split oficial train (obligatorio con validation)\\n\\\n           --validation-corpus <ruta> Split oficial validation\\n\\\n           --corpus <ruta>          Corpus único legacy con split interno\n\
            --vocab-size <N>         Vocabulario máximo (defecto: 2048)\n\
            --output <ruta>          Vocabulario de salida (defecto: tokenizer.bpe)\n\
            --validation-ratio <x>   Fracción reservada, no usada para BPE (defecto: 0.1; 0 desactiva)\n\
@@ -80,18 +80,14 @@ fn run() -> mini_gpt::Result<()> {
     }
     cli::require_output_file(Path::new(&output_path), overwrite)?;
 
-    let training_text = read_utf8_file(Path::new(&train_path))?;
-    let validation_text = if explicit_splits {
-        read_utf8_file(Path::new(&validation_path))?
+    let corpus = read_utf8_file(Path::new(&train_path))?;
+    let (training_text, validation_text) = if explicit_splits {
+        (corpus, read_utf8_file(Path::new(&validation_path))?)
     } else if validation_ratio == 0.0 {
-        String::new()
+        (corpus, String::new())
     } else {
-        split_corpus_utf8(&training_text, f64::from(validation_ratio))?.validation
-    };
-    let training_text = if explicit_splits || validation_ratio == 0.0 {
-        training_text
-    } else {
-        split_corpus_utf8(&training_text, f64::from(validation_ratio))?.training
+        let split = split_corpus_utf8(&corpus, f64::from(validation_ratio))?;
+        (split.training, split.validation)
     };
     let total_bytes = training_text.len() + validation_text.len();
     println!("Corpus de entrenamiento: {train_path}");
