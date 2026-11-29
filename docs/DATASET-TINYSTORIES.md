@@ -7,21 +7,24 @@ TinyStories debe consumirse mediante sus archivos oficiales independientes:
 - `TinyStories-train.txt`: entrenamiento del tokenizador BPE y del GPT.
 - `TinyStories-valid.txt`: validación y evaluación exclusivamente; nunca participa en el aprendizaje de merges BPE ni en los batches de entrenamiento.
 
-Fuente: [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories). La licencia y la procedencia de cada archivo deben conservarse junto con los datos descargados. No se versionan los corpus en Git.
+Fuente: [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories). Para reproducibilidad se fija la revisión de los archivos en `5485261731eaac25dd8e5ebbc3839d0a9870b185` (commit `5485261`). Licencia declarada: `CDLA-Sharing-1.0`. No se versionan los corpus en Git.
 
 Descarga de referencia:
 
 ```bash
 mkdir -p data
 curl -L --fail -o data/tinystories-train.txt \
-  https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStories-train.txt
+  https://huggingface.co/datasets/roneneldan/TinyStories/resolve/5485261731eaac25dd8e5ebbc3839d0a9870b185/TinyStories-train.txt
 curl -L --fail -o data/tinystories-valid.txt \
-  https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStories-valid.txt
+  https://huggingface.co/datasets/roneneldan/TinyStories/resolve/5485261731eaac25dd8e5ebbc3839d0a9870b185/TinyStories-valid.txt
 
 sha256sum data/tinystories-train.txt data/tinystories-valid.txt
+# SHA-256 publicado para esta revisión:
+# train: c5cf5e22ff13614e830afbe61a99fbcbe8bcb7dd72252b989fa1117a368d401f
+# valid: 94e431816c4cce81ff71e4408ff8d3bda9a42e8d2663986697c3954288cb38b4
 ```
 
-Registra los SHA-256 obtenidos, fecha de descarga, revisión del dataset y licencia en los metadatos del experimento. No reutilices el hash histórico de otro archivo o revisión.
+Verifica los hashes localmente antes de entrenar. Los valores anteriores son los publicados para esa revisión; registra además la fecha de descarga, la revisión del dataset y la licencia en los metadatos del experimento.
 
 ## Entrenar el tokenizador
 
