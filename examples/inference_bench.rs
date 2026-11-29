@@ -8,7 +8,9 @@ use std::time::Instant;
 const PROMPT_TOKENS: usize = 96;
 const NEW_TOKENS: usize = 96;
 const REPETITIONS: usize = 2;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 const DECODE_REPETITIONS: usize = 3;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 const DECODE_WARMUP_TOKENS: usize = 8;
 
 fn reference_recompute(model: &GPT, prompt: &[u32], config: &GenerationConfig) -> Result<usize> {
