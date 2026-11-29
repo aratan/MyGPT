@@ -8,6 +8,8 @@ use std::path::Path;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrainingState {
     pub corpus_path: String,
+    /// Ruta del split oficial de validación; vacío para checkpoints legacy v1.
+    pub validation_corpus_path: String,
     pub tokenizer_path: String,
     pub epoch: usize,
     pub processed_tokens: usize,
@@ -16,8 +18,12 @@ pub struct TrainingState {
 
 pub fn save_training_state(path: &Path, state: &TrainingState) -> Result<()> {
     let mut output = String::new();
-    output.push_str("MINI_GPT_TRAINING_STATE 1\n");
+    output.push_str("MINI_GPT_TRAINING_STATE 2\n");
     output.push_str(&format!("corpus {}\n", quote(&state.corpus_path)));
+    output.push_str(&format!(
+        "validation_corpus {}\n",
+        quote(&state.validation_corpus_path)
+    ));
     output.push_str(&format!("tokenizer {}\n", quote(&state.tokenizer_path)));
     output.push_str(&format!("epoch {}\n", state.epoch));
     output.push_str(&format!("processed_tokens {}\n", state.processed_tokens));
@@ -56,11 +62,18 @@ pub fn load_training_state(path: &Path) -> Result<TrainingState> {
     let header = lines
         .next()
         .ok_or_else(|| Error::new("Invalid training state header"))?;
-    if header.trim() != "MINI_GPT_TRAINING_STATE 1" {
-        return Err(Error::new("Invalid training state header"));
-    }
+    let version = match header.trim() {
+        "MINI_GPT_TRAINING_STATE 1" => 1,
+        "MINI_GPT_TRAINING_STATE 2" => 2,
+        _ => return Err(Error::new("Invalid training state header")),
+    };
 
     let corpus_path = parse_quoted(next_line(&mut lines, "corpus")?, "corpus")?;
+    let validation_corpus_path = if version >= 2 {
+        parse_quoted(next_line(&mut lines, "validation_corpus")?, "validation_corpus")?
+    } else {
+        String::new()
+    };
     let tokenizer_path = parse_quoted(next_line(&mut lines, "tokenizer")?, "tokenizer")?;
     let epoch = parse_number(next_line(&mut lines, "epoch")?, "epoch")?;
     let processed_tokens = parse_number(
@@ -82,6 +95,7 @@ pub fn load_training_state(path: &Path) -> Result<TrainingState> {
 
     Ok(TrainingState {
         corpus_path,
+        validation_corpus_path,
         tokenizer_path,
         epoch,
         processed_tokens,
