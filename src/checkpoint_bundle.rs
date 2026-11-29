@@ -36,12 +36,20 @@ impl CheckpointBundle {
             return Err(Error::new("A checkpoint bundle must contain files"));
         }
         let mut entries = Vec::with_capacity(files.len());
+        let mut seen_roles = std::collections::HashSet::new();
+        let mut seen_files = std::collections::HashSet::new();
         for (role, path) in files {
             validate_atom(role)?;
+            if !seen_roles.insert(*role) {
+                return Err(Error::new("Duplicate checkpoint component role"));
+            }
             let name = path.file_name()
                 .ok_or_else(|| Error::new("Checkpoint file must have a file name"))?
                 .to_string_lossy().to_string();
             validate_atom(&name)?;
+            if !seen_files.insert(name.clone()) {
+                return Err(Error::new("Duplicate checkpoint component file"));
+            }
             let bytes = fs::read(path).map_err(|e| Error::new(format!(
                 "Cannot read checkpoint component {}: {e}", path.display()
             )))?;
@@ -80,6 +88,8 @@ impl CheckpointBundle {
         let parent = manifest.parent().unwrap_or_else(|| Path::new("."));
         let mut entries = Vec::new();
         let mut paths = Vec::new();
+        let mut seen_roles = std::collections::HashSet::new();
+        let mut seen_files = std::collections::HashSet::new();
         for line in lines {
             let fields: Vec<&str> = line.split_whitespace().collect();
             if fields.len() != 5 || fields[0] != "file" {
@@ -87,6 +97,9 @@ impl CheckpointBundle {
             }
             validate_atom(fields[1])?;
             validate_atom(fields[2])?;
+            if !seen_roles.insert(fields[1]) || !seen_files.insert(fields[2]) {
+                return Err(Error::new("Duplicate checkpoint manifest entry"));
+            }
             let size = fields[3].parse::<u64>()
                 .map_err(|_| Error::new("Invalid checkpoint file size"))?;
             let digest = u64::from_str_radix(fields[4], 16)
@@ -119,7 +132,8 @@ fn validate_atom(value: &str) -> Result<()> {
     let path = Path::new(value);
     if value.is_empty()
         || value.chars().any(char::is_whitespace)
-        || path.components().any(|part| !matches!(part, Component::Normal(_)))
+        || path.components().count() != 1
+        || !matches!(path.components().next(), Some(Component::Normal(_)))
     {
         return Err(Error::new("Invalid checkpoint manifest atom"));
     }
