@@ -384,6 +384,8 @@ fn run() -> Result<()> {
             "--max-rollbacks",
             "--train-ttc-cycles",
             "--corpus",
+            "--train-corpus",
+            "--validation-corpus",
             "--tokenizer",
             "--resume",
             "--steps",
@@ -486,14 +488,25 @@ fn run() -> Result<()> {
         None
     };
     let corpus_argument = cli::value(&args, "--corpus", "")?;
-    let tokenizer_argument = cli::value(&args, "--tokenizer", "")?;
-    let corpus_path = if !corpus_argument.is_empty() {
-        corpus_argument
+    let train_argument = cli::value(&args, "--train-corpus", "")?;
+    let validation_argument = cli::value(&args, "--validation-corpus", "")?;
+    let explicit_splits = !train_argument.is_empty() || !validation_argument.is_empty();
+    if explicit_splits && (!corpus_argument.is_empty() || train_argument.is_empty() || validation_argument.is_empty()) {
+        return Err(Error::new(
+            "Usa --train-corpus y --validation-corpus juntos, sin combinarlos con --corpus",
+        ));
+    }
+    let (corpus_path, validation_corpus_path) = if explicit_splits {
+        (train_argument, validation_argument)
+    } else if !corpus_argument.is_empty() {
+        (corpus_argument, String::new())
     } else if let Some(previous) = &previous {
-        previous.corpus_path.clone()
+        (previous.corpus_path.clone(), previous.validation_corpus_path.clone())
     } else {
-        String::new()
+        (String::new(), String::new())
     };
+    let tokenizer_argument = cli::value(&args, "--tokenizer", "")?;
+
     let tokenizer_path = if !tokenizer_argument.is_empty() {
         tokenizer_argument
     } else if let Some(previous) = &previous {
@@ -503,10 +516,13 @@ fn run() -> Result<()> {
     };
     if corpus_path.is_empty() || tokenizer_path.is_empty() {
         return Err(Error::new(
-            "Debes indicar --corpus y --tokenizer, o usar un checkpoint con metadatos",
+            "Debes indicar --corpus o ambos splits oficiales, además de --tokenizer; o usar un checkpoint con metadatos",
         ));
     }
     cli::require_input_file(Path::new(&corpus_path))?;
+    if !validation_corpus_path.is_empty() {
+        cli::require_input_file(Path::new(&validation_corpus_path))?;
+    }
     cli::require_input_file(Path::new(&tokenizer_path))?;
 
     let optimizer_config = AdamWConfig {
@@ -555,12 +571,20 @@ fn run() -> Result<()> {
         AdamW::new(&model, optimizer_config)?
     };
 
-    let corpus = read_utf8_file(Path::new(&corpus_path))?;
-    let split = split_corpus_utf8(&corpus, 0.1)?;
+    let training_corpus = read_utf8_file(Path::new(&corpus_path))?;
+    let (training_text, validation_text) = if validation_corpus_path.is_empty() {
+        let split = split_corpus_utf8(&training_corpus, 0.1)?;
+        (split.training, split.validation)
+    } else {
+        (
+            training_corpus,
+            read_utf8_file(Path::new(&validation_corpus_path))?,
+        )
+    };
     let mut loader = TextDataLoader::new(
         &tokenizer,
-        &split.training,
-        &split.validation,
+        &training_text,
+        &validation_text,
         context_length,
         batch_size,
         seed,
@@ -574,6 +598,7 @@ fn run() -> Result<()> {
 
     let same_dataset = previous.as_ref().is_some_and(|previous| {
         normalized_path(&previous.corpus_path) == normalized_path(&corpus_path)
+            && previous.validation_corpus_path == validation_corpus_path
             && normalized_path(&previous.tokenizer_path) == normalized_path(&tokenizer_path)
     });
     if same_dataset {
@@ -802,6 +827,7 @@ fn run() -> Result<()> {
                 &output.state,
                 &TrainingState {
                     corpus_path: normalized_path(&corpus_path),
+                    validation_corpus_path: if validation_corpus_path.is_empty() { String::new() } else { normalized_path(&validation_corpus_path) },
                     tokenizer_path: normalized_path(&tokenizer_path),
                     epoch,
                     processed_tokens,
@@ -820,6 +846,7 @@ fn run() -> Result<()> {
         &output.state,
         &TrainingState {
             corpus_path: normalized_path(&corpus_path),
+            validation_corpus_path: if validation_corpus_path.is_empty() { String::new() } else { normalized_path(&validation_corpus_path) },
             tokenizer_path: normalized_path(&tokenizer_path),
             epoch,
             processed_tokens,
