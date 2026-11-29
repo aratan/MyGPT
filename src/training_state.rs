@@ -33,8 +33,17 @@ pub struct MemoryFingerprint {
 impl MemoryFingerprint {
     pub fn from_files(training: &Path, validation: &Path, tokenizer: &Path) -> Result<Self> {
         let training_sha256 = sha256::file_digest(training)?;
-        let validation_sha256 = if validation.as_os_str().is_empty() { training_sha256 } else { sha256::file_digest(validation)? };
-        Ok(Self { training_sha256, validation_sha256, tokenizer_sha256: sha256::file_digest(tokenizer)? })
+        let validation_sha256 = if validation.as_os_str().is_empty() {
+            training_sha256
+        } else {
+            sha256::file_digest(validation)?
+        };
+        let tokenizer_sha256 = sha256::file_digest(tokenizer)?;
+        Ok(Self {
+            training_sha256,
+            validation_sha256,
+            tokenizer_sha256,
+        })
     }
 }
 
@@ -63,7 +72,12 @@ fn encode_training_state(state: &TrainingState) -> Vec<u8> {
     output.push_str(&format!("epoch {}\n", state.epoch));
     output.push_str(&format!("processed_tokens {}\n", state.processed_tokens));
     match &state.memory_fingerprint {
-        Some(fingerprint) => output.push_str(&format!("memory_fingerprint {} {} {}\n", sha256::hex(&fingerprint.training_sha256), sha256::hex(&fingerprint.validation_sha256), sha256::hex(&fingerprint.tokenizer_sha256))),
+        Some(fingerprint) => output.push_str(&format!(
+            "memory_fingerprint {} {} {}\n",
+            sha256::hex(&fingerprint.training_sha256),
+            sha256::hex(&fingerprint.validation_sha256),
+            sha256::hex(&fingerprint.tokenizer_sha256)
+        )),
         None => output.push_str("memory_fingerprint none\n"),
     }
     match &state.loaders {
@@ -197,16 +211,22 @@ fn parse_training_state(content: &str) -> Result<TrainingState> {
 
     let memory_fingerprint = if version >= 4 {
         let value = next_line(&mut lines, "memory_fingerprint")?;
-        if value == "none" { None } else {
+        if value == "none" {
+            None
+        } else {
             let parts: Vec<&str> = value.split_whitespace().collect();
-            if parts.len() != 3 { return Err(Error::new("Invalid memory dataset fingerprint")); }
+            if parts.len() != 3 {
+                return Err(Error::new("Invalid memory dataset fingerprint"));
+            }
             Some(MemoryFingerprint {
                 training_sha256: parse_hash(parts[0], "memory training fingerprint")?,
                 validation_sha256: parse_hash(parts[1], "memory validation fingerprint")?,
                 tokenizer_sha256: parse_hash(parts[2], "memory tokenizer fingerprint")?,
             })
         }
-    } else { None };
+    } else {
+        None
+    };
 
     let loaders = if version >= 3 {
         parse_loader(&mut lines)?
@@ -438,7 +458,11 @@ mod tests {
             tokenizer_path: "tokenizer.bpe".to_string(),
             epoch: 3,
             processed_tokens: 128,
-            memory_fingerprint: Some(MemoryFingerprint { training_sha256: [4u8; 32], validation_sha256: [5u8; 32], tokenizer_sha256: [6u8; 32] }),
+            memory_fingerprint: Some(MemoryFingerprint {
+                training_sha256: [4u8; 32],
+                validation_sha256: [5u8; 32],
+                tokenizer_sha256: [6u8; 32],
+            }),
             loaders: LoaderState::Memory(DataLoaderState {
                 training_order: vec![1, 0],
                 validation_order: vec![0],
@@ -609,6 +633,9 @@ mod tests {
         std::fs::write(&validation, b"validation").unwrap();
         std::fs::write(&tokenizer, b"tokenizer-a").unwrap();
         let original = MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
+        let identical = MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
+        assert_eq!(original, identical);
+
         std::fs::write(&train, b"omega corpus").unwrap();
         let replaced = MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
         assert_ne!(original.training_sha256, replaced.training_sha256);
@@ -616,8 +643,15 @@ mod tests {
         assert_eq!(original.tokenizer_sha256, replaced.tokenizer_sha256);
         std::fs::write(&train, b"alpha corpus").unwrap();
         std::fs::write(&tokenizer, b"tokenizer-b").unwrap();
-        let changed_tokenizer = MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
+        let changed_tokenizer =
+            MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
         assert_ne!(original.tokenizer_sha256, changed_tokenizer.tokenizer_sha256);
+
+        std::fs::write(&tokenizer, b"tokenizer-a").unwrap();
+        std::fs::write(&validation, b"validatxon").unwrap();
+        let changed_validation =
+            MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
+        assert_ne!(original.validation_sha256, changed_validation.validation_sha256);
         let _ = std::fs::remove_dir_all(root);
     }
 
