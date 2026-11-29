@@ -106,7 +106,10 @@ impl CheckpointBundle {
             .iter()
             .try_fold(0usize, |total, &length| total.checked_add(length))
             .ok_or_else(|| Error::new("Checkpoint bundle section sizes overflow"))?;
-        if data.len() != HEADER_BYTES + payload_bytes {
+        let expected_bytes = HEADER_BYTES
+            .checked_add(payload_bytes)
+            .ok_or_else(|| Error::new("Checkpoint bundle total size overflows usize"))?;
+        if data.len() != expected_bytes {
             return Err(Error::new(
                 "Checkpoint bundle sizes do not match the file length",
             ));
@@ -190,6 +193,13 @@ mod tests {
         let mut encoded = bundle().to_bytes();
         let last = encoded.len() - 1;
         encoded[last] ^= 0xff;
+        assert!(CheckpointBundle::from_bytes(&encoded).is_err());
+    }
+
+    #[test]
+    fn bundle_rejects_total_size_overflow() {
+        let mut encoded = bundle().to_bytes();
+        encoded[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(CheckpointBundle::from_bytes(&encoded).is_err());
     }
 
