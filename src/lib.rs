@@ -26,6 +26,8 @@ pub mod monitor;
 pub mod ops;
 pub mod rng;
 pub mod serialize;
+pub mod sha256;
+pub mod streaming;
 pub mod synthetic;
 pub mod tensor;
 pub mod tokenizer;
@@ -36,6 +38,7 @@ pub mod transformer;
 pub use attention::CausalSelfAttention;
 pub use backprop::GPTGradients;
 pub use data::{CorpusSplit, DataLoaderState, SequenceBatch, TextDataLoader};
+pub use streaming::{SequenceLoader, StreamingDataLoader};
 pub use embedding::Embedding;
 pub use error::{Error, Result};
 pub use gpt::{
@@ -46,7 +49,7 @@ pub use layer_norm::LayerNorm;
 pub use loss::{cross_entropy, cross_entropy_backward, perplexity, shift_tokens};
 pub use tensor::Tensor;
 pub use tokenizer::BpeTokenizer;
-pub use training_state::{load_training_state, save_training_state, TrainingState};
+pub use training_state::{load_training_state, save_training_state, LoaderState, TrainingState};
 pub use transformer::TransformerBlock;
 
 pub mod optim {

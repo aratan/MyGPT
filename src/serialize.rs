@@ -15,41 +15,86 @@ static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// stays on the same filesystem. The destination remains untouched if writing
 /// or syncing the temporary file fails.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| Error::new(format!("Invalid output path: {}", path.display())))?;
+    let mut atomic = AtomicFile::new(path)?;
+    atomic
+        .file_mut()
+        .write_all(contents)
+        .map_err(|error| Error::new(format!("Failed to write {}: {error}", path.display())))?;
+    atomic.commit()
+}
 
-    let (temporary_path, mut file) = create_temporary_file(parent, file_name)?;
-    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
-    drop(file);
+/// Escritura atómica por streaming: los datos se escriben en un temporal
+/// contiguo y solo se publican con `commit`, tras `fsync` del archivo y del
+/// directorio. Si se descarta sin `commit`, el temporal se elimina.
+pub(crate) struct AtomicFile {
+    destination: PathBuf,
+    temporary: PathBuf,
+    parent: PathBuf,
+    file: Option<fs::File>,
+}
 
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(Error::new(format!(
-            "Failed to write {}: {error}",
-            path.display()
-        )));
+impl AtomicFile {
+    pub(crate) fn new(path: &Path) -> Result<Self> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| Error::new(format!("Invalid output path: {}", path.display())))?;
+        let (temporary, file) = create_temporary_file(&parent, file_name)?;
+        Ok(Self {
+            destination: path.to_path_buf(),
+            temporary,
+            parent,
+            file: Some(file),
+        })
     }
 
-    if let Err(error) = fs::rename(&temporary_path, path) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(Error::new(format!(
-            "Cannot replace {}: {error}",
-            path.display()
-        )));
+    pub(crate) fn file_mut(&mut self) -> &mut fs::File {
+        self.file
+            .as_mut()
+            .expect("atomic file is available until commit")
     }
-    // Sin sincronizar el directorio, un corte de energía puede perder el
-    // rename aunque los datos ya estén en disco. En sistemas que no permiten
-    // fsync de directorios se conserva el rename ya confirmado.
-    #[cfg(unix)]
-    if let Ok(directory) = fs::File::open(parent) {
-        let _ = directory.sync_all();
+
+    pub(crate) fn commit(mut self) -> Result<()> {
+        let file = self.file.take().expect("atomic file commits only once");
+        file.sync_all().map_err(|error| {
+            Error::new(format!(
+                "Failed to write {}: {error}",
+                self.destination.display()
+            ))
+        })?;
+        drop(file);
+        if let Err(error) = fs::rename(&self.temporary, &self.destination) {
+            return Err(Error::new(format!(
+                "Cannot replace {}: {error}",
+                self.destination.display()
+            )));
+        }
+        // Marca el temporal como publicado antes de salir del scope.
+        self.temporary = PathBuf::new();
+        // Sin sincronizar el directorio, un corte de energía puede perder el
+        // rename aunque los datos ya estén en disco. En sistemas que no permiten
+        // fsync de directorios se conserva el rename ya confirmado.
+        #[cfg(unix)]
+        if let Ok(directory) = fs::File::open(&self.parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            drop(file);
+        }
+        if !self.temporary.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
 }
 
 fn create_temporary_file(
