@@ -28,9 +28,9 @@ Verifica los hashes localmente antes de entrenar. Los valores anteriores son los
 
 ## Limitación de memoria actual
 
-**No lances todavía el archivo train completo de 1,92 GB como si el pipeline fuera streaming.** `read_utf8_file`, el entrenamiento BPE y `TextDataLoader` materializan datos y tokens en RAM. La representación interna puede ocupar varias veces el tamaño del archivo. La separación correcta de splits evita fuga de validación, pero no resuelve todavía el consumo de memoria. La lectura incremental/streaming sigue pendiente en la auditoría #20/#21.
+El cargador por bloques ya está implementado: con `--cache-dir <dir>`, `gpt_train` construye una caché tokenizada por split y entrena leyendo bloques, sin materializar todos los tokens ni una permutación global. La memoria queda acotada por el bloque activo; hay una medición real de 64 MiB de train en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
 
-Antes de entrenar el dataset completo, mide el pico de RSS con un subconjunto de train reproducible y escala gradualmente. No declares reproducibilidad a escala completa hasta completar esa prueba y disponer de streaming o demostrar que cabe con margen en RAM.
+**El bloqueo restante es el entrenamiento BPE (etapa D).** `BpeTokenizer::train` materializa el corpus, así que tokenizar el train completo de 1,92 GB todavía no es viable en un equipo de 8 GB. Mientras la etapa D no esté resuelta, usa un recorte determinista de train, registra su SHA-256 y no presentes el vocabulario resultante como el del corpus completo. La caché ya construida sí puede entrenarse con RAM acotada.
 
 ## Entrenar el tokenizador
 
