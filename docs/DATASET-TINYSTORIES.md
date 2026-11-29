@@ -26,6 +26,12 @@ sha256sum data/tinystories-train.txt data/tinystories-valid.txt
 
 Verifica los hashes localmente antes de entrenar. Los valores anteriores son los publicados para esa revisión; registra además la fecha de descarga, la revisión del dataset y la licencia en los metadatos del experimento.
 
+## Limitación de memoria actual
+
+**No lances todavía el archivo train completo de 1,92 GB como si el pipeline fuera streaming.** `read_utf8_file`, el entrenamiento BPE y `TextDataLoader` materializan datos y tokens en RAM. La representación interna puede ocupar varias veces el tamaño del archivo. La separación correcta de splits evita fuga de validación, pero no resuelve todavía el consumo de memoria. La lectura incremental/streaming sigue pendiente en la auditoría #20/#21.
+
+Antes de entrenar el dataset completo, mide el pico de RSS con un subconjunto de train reproducible y escala gradualmente. No declares reproducibilidad a escala completa hasta completar esa prueba y disponer de streaming o demostrar que cabe con margen en RAM.
+
 ## Entrenar el tokenizador
 
 El CLI admite los dos splits explícitos. BPE aprende merges únicamente del archivo train; el archivo validation solo se codifica para comprobar round-trip y contabilizar tokens:
