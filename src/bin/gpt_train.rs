@@ -709,24 +709,38 @@ fn run() -> Result<()> {
                         == normalized_path(&validation_corpus_path))
             && normalized_path(&previous.tokenizer_path) == normalized_path(&tokenizer_path)
     });
-    if same_dataset {
+    // Los metadatos de progreso solo se restauran si el propio DataLoader
+    // acepta el estado. Comparar rutas no basta: una caché streaming puede
+    // haber cambiado aunque las rutas del corpus y tokenizer sigan iguales.
+    let data_state_restored = if same_dataset {
         if let Some(previous) = &previous {
-            if loader.restore_state(&previous.loaders).is_err() {
-                println!("El estado de datos no es compatible; se inicia un nuevo muestreo.");
+            match loader.restore_state(&previous.loaders) {
+                Ok(()) => true,
+                Err(error) => {
+                    println!(
+                        "El estado de datos no es compatible ({error}); se inicia un nuevo muestreo."
+                    );
+                    false
+                }
             }
+        } else {
+            false
         }
-    } else if previous.is_some() {
-        println!(
-            "Corpus o vocabulario cambiado: se conservan pesos y AdamW, pero se reinicia el muestreo."
-        );
-    }
+    } else {
+        if previous.is_some() {
+            println!(
+                "Corpus o vocabulario cambiado: se conservan pesos y AdamW, pero se reinicia el muestreo."
+            );
+        }
+        false
+    };
 
-    let mut epoch = if same_dataset {
+    let mut epoch = if data_state_restored {
         previous.as_ref().map(|value| value.epoch).unwrap_or(1)
     } else {
         1
     };
-    let mut processed_tokens = if same_dataset {
+    let mut processed_tokens = if data_state_restored {
         previous
             .as_ref()
             .map(|value| value.processed_tokens)
