@@ -60,56 +60,39 @@ fn normalized_path(path: &str) -> String {
 
 fn print_help() {
     println!(
-        "gpt_train - Entrena o reanuda un GPT\n\n\
-         Desde cero:\n  gpt_train --corpus <ruta> --tokenizer <bpe> [opciones]\n\
-         Reanudar:\n  gpt_train --resume <checkpoint> --steps <N> [opciones]\n\n\
-         Datos:\n\
-           --corpus <ruta>          Corpus único legacy; split interno 90/10\n\
-           --train-corpus <ruta> Split oficial train; --validation-corpus <ruta> Split oficial validation; --tokenizer <ruta>       Vocabulario BPE\n\
-           --resume <ruta>          Checkpoint a continuar\n\
-           --steps <N>              Pasos adicionales (defecto: 20)\n\
-           --batch-size <N>         Tamaño de batch (defecto: 2)\n\
-           --grad-accum <N>         Micro-batches acumulados por paso (defecto: 1)\n\
-           --context-length <N>     Tokens por secuencia (defecto: 128)\n\
-           --seed <N>               Semilla de datos (defecto: 42)\n\
-           --device <modo>          auto, cpu o cuda (defecto: cpu)\n\n\
-         Arquitectura, solo desde cero:\n\
-           --embedding-dim <N>      Defecto: 256\n\
-           --num-heads <N>          Defecto: 4\n\
-           --num-layers <N>         Defecto: 4\n\
-           --mlp-hidden-dim <N>     Defecto: 1024\n\
-           --max-seq-len <N>        Defecto: 128; máximo: 256\n\n\
-         Optimización:\n\
-           --lr <x>                 Defecto: 0.0003\n\
-           --beta1 <x>              Defecto: 0.9\n\
-           --beta2 <x>              Defecto: 0.999\n\
-           --epsilon <x>            Defecto: 1e-8\n\
-           --weight-decay <x>       Defecto: 0.01\n\
-           --clip <x>               Norma global máxima (defecto: 1.0)\n\n\
-         Monitor y parada de emergencia:\n\
-           --no-monitor             Desactiva la monitorización\n\
-           --loss-sigma <N>         Desviaciones para pico de pérdida (defecto: 4.0)\n\
-           --grad-limit <x>         Norma anómala de gradientes (defecto: 10.0)\n\
-           --min-entropy-ratio <x>  Entropía mínima / ln(vocab) (defecto: 0.05)\n\
-           --early-stop-patience <N> Evaluaciones divergentes (defecto: 3)\n\
-           --max-rollbacks <N>      Rollbacks antes de abortar (defecto: 3)\n\
-           --train-ttc-cycles <N>   Profundidad recurrente máxima por paso (defecto: 1)\n\n\
-         Registro y checkpoints:\n\
-           --save-every <N>         Guardar cada N pasos; 0 desactiva (defecto: 50)\n\
-           --eval-every <N>         Evaluar cada N pasos; 0 desactiva (defecto: 10)\n\
-           --validation-samples <N> Secuencias por evaluación (defecto: 16)\n\
-           --log-every <N>          Registrar cada N pasos (defecto: 1)\n\
-           --output-model <ruta>    Modelo de salida\n\
-           --output-optimizer <ruta> Estado AdamW de salida\n\
-           --output-state <ruta>    Estado de datos de salida\n\
-           --optimizer <ruta>       AdamW de entrada al reanudar\n\
-           --overwrite             Autoriza sobrescribir salidas\n\
-           --help                  Muestra esta ayuda\n\n\
-         Los rollbacks restauran el último checkpoint escrito en disco.\n\
-         Por defecto no se sobrescribe el checkpoint de entrada: se crea *_next.bin."
+        r#"gpt_train - Entrena o reanuda un GPT
+
+Desde cero:
+  gpt_train --train-corpus <train> --validation-corpus <validation> --tokenizer <bpe> [opciones]
+  Compatibilidad legacy: --corpus <archivo> (split interno 90/10)
+
+Reanudar:
+  gpt_train --resume <checkpoint> --steps <N> [opciones]
+
+Datos:
+  --corpus <ruta>              Corpus único legacy; split interno 90/10
+  --train-corpus <ruta>        Split oficial de entrenamiento
+  --validation-corpus <ruta>   Split oficial de validación (junto a train)
+  --tokenizer <ruta>           Vocabulario BPE
+  --resume <ruta>              Checkpoint a continuar
+  --steps <N>                  Pasos adicionales (defecto: 20)
+  --batch-size <N>             Tamaño de batch (defecto: 2)
+  --grad-accum <N>             Micro-batches acumulados por paso (defecto: 1)
+  --context-length <N>         Tokens por secuencia (defecto: 128)
+  --seed <N>                   Semilla de datos (defecto: 42)
+  --device <modo>              auto, cpu o cuda (defecto: cpu)
+
+Arquitectura, optimización, monitorización y checkpoints:
+  Consulta la documentación y usa --help en la versión instalada para los valores por defecto.
+  --overwrite                  Autoriza sobrescribir salidas
+  --help                       Muestra esta ayuda
+
+Los argumentos train/validation deben proporcionarse juntos y no combinarse con --corpus.
+Los checkpoints v2 guardan ambas rutas; los checkpoints v1 mantienen el modo legacy.
+Los rollbacks restauran el último checkpoint escrito en disco.
+Por defecto, al reanudar se crea *_next.bin."#
     );
 }
-
 fn evaluate_subset(loader: &mut TextDataLoader, model: &GPT, max_samples: usize) -> Result<f64> {
     loader.reset_validation();
     let mut loss_sum = 0.0f64;
