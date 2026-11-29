@@ -69,6 +69,31 @@ pub fn ensure_distinct_corpora(training: &Path, validation: &Path) -> Result<()>
             "Train y validation deben ser archivos distintos; se detectó la misma ruta",
         ));
     }
+
+    // canonicalize resuelve symlinks, pero no identifica hardlinks. En Unix,
+    // comparar dispositivo e inode detecta también dos nombres para el mismo
+    // archivo físico. En otras plataformas se conserva la comprobación portable
+    // de rutas canónicas anterior.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let training_metadata = std::fs::metadata(&training).map_err(|error| {
+            Error::new(format!("Cannot inspect training corpus: {error}"))
+        })?;
+        let validation_metadata = std::fs::metadata(&validation).map_err(|error| {
+            Error::new(format!("Cannot inspect validation corpus: {error}"))
+        })?;
+
+        if training_metadata.dev() == validation_metadata.dev()
+            && training_metadata.ino() == validation_metadata.ino()
+        {
+            return Err(Error::new(
+                "Train y validation no pueden ser hardlinks del mismo archivo físico",
+            ));
+        }
+    }
+
     Ok(())
 }
 
