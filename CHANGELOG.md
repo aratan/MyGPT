@@ -31,6 +31,8 @@
 
 
 ### Added
+- Checkpoint transaccional: modelo, AdamW y estado del DataLoader se publican juntos en `<model>.ckpt` con un único `rename` atómico (checksums SHA-256 por sección). Los ficheros separados se mantienen como espejo y la reanudación y los rollbacks prefieren el bundle; los checkpoints antiguos siguen cargándose.
+- Entrenamiento BPE acotado en memoria con `--max-train-bytes`: muestra determinista de 64 bloques equiespaciados, hash de la muestra y conteo del train completo por streaming. Medido con 128 MiB de corpus y 32 MiB de muestra: 220 MiB de RSS.
 - Caché tokenizada por split y cargador por bloques con RAM acotada (`src/streaming.rs`): cabecera autodescriptiva con fingerprints SHA-256 de fuente y tokenizador, checksum del payload, publicación atómica y lectura por bloques barajados. Se activa con `--cache-dir` y `--block-size`; el camino en memoria se conserva para corpus pequeños.
 - Estado de entrenamiento v3 con `LoaderState::{Memory, Streaming}`, compatible con la lectura de checkpoints v1/v2; la reanudación valida identidad de caché, bloque, cursor y RNG.
 - SHA-256 incremental sin dependencias (`src/sha256.rs`) y `AtomicFile` reutilizable para cachés de gran tamaño.

@@ -1,6 +1,6 @@
 # Pipeline de datos incremental y acotado en memoria
 
-**Estado:** etapas A, B y C implementadas y probadas en hardware real (2026-11-29). La etapa D sigue pendiente: el entrenamiento BPE actual materializa el corpus, así que el archivo train completo de 1,92 GB todavía no puede tokenizarse con RAM acotada. Una vez construida la caché, el entrenamiento sí lee por bloques. Medición reproducible en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
+**Estado:** etapas A, B, C y D implementadas y probadas en hardware real (2026-11-29). La etapa D usa una **muestra determinista con presupuesto de bytes** (`--max-train-bytes`), no un BPE exacto de corpus completo: el vocabulario resultante no es idéntico al que produciría el train completo. Con esa salvedad, el CLI ya no materializa el train para aprender merges ni para contar tokens; la codificación completa se hace por streaming. Medición reproducible en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
 
 ## 1. Problema real
 
@@ -91,6 +91,8 @@ El entrenamiento BPE actual sigue siendo el bloqueo para procesar el split train
 
 No se cambiará el comportamiento por defecto ni se afirmará equivalencia hasta comparar ambos enfoques en corpus pequeños donde el resultado exacto sea verificable.
 
+**Implementación efectiva (2026-11-29):** se eligió la muestra determinista. `--max-train-bytes N` toma 64 bloques equiespaciados del archivo, en orden, sin superar N bytes (se descartan caracteres UTF-8 incompletos en los bordes). El CLI imprime número de bloques, tamaño, paso y SHA-256 de la muestra. BPE aprende solo de esos bytes; la comprobación encode/decode cubre la muestra y validation, y el conteo de tokens del train completo se hace con `encode_reader` y un sink, sin retener IDs. Requiere splits oficiales y un presupuesto mínimo de 64 KiB. El valor por defecto sigue siendo 0 (corpus completo en memoria), así que la ruta acotada es opt-in.
+
 ## 8. Plan de implementación y puertas de calidad
 
 1. [x] Verificar `encode_reader` contra `encode` en particiones adversariales y CI.
@@ -99,7 +101,7 @@ No se cambiará el comportamiento por defecto ni se afirmará equivalencia hasta
 4. [x] Implementar lectura de registros y cargador por bloques.
 5. [x] Integrar cargador en CPU/CUDA manteniendo `SequenceBatch`.
 6. [x] Versionar checkpoint y probar reanudación exacta en mitad de un bloque y entre bloques.
-7. [ ] Resolver el entrenamiento BPE acotado en memoria (external-memory exacto o muestra determinista explícita).
+7. [x] Resolver el entrenamiento BPE acotado en memoria mediante muestra determinista explícita (`--max-train-bytes`).
 8. [x] Medir RSS, tiempo de preparación y tokens/s con un recorte determinista de train (64 MiB).
 9. [ ] Ejecutar TinyStories oficial completo solo después de resolver la etapa D y validar RAM/almacenamiento.
 
@@ -115,6 +117,8 @@ No se cambiará el comportamiento por defecto ni se afirmará equivalencia hasta
 - Lectura de checkpoint antiguo sin reinterpretación del formato.
 - Error de disco lleno/escritura fallida sin publicar una caché válida.
 - Benchmarks de RSS y throughput, sin asumir que streaming será automáticamente más rápido.
+- Muestra BPE determinista, dentro del presupuesto, válida en UTF-8 y con hash estable.
+- Presupuesto cero, presupuesto menor que 64 KiB y uso con `--corpus` legacy rechazados.
 
 ## 9. Lo que no se hará en esta etapa
 

@@ -24,8 +24,10 @@ GPU no es una validación física del backend.
   entrenamiento y backward continúan FP32.
 - TTC: profundidad recurrente CPU/CUDA y gradient checkpointing CUDA para
   ciclos múltiples.
-- Persistencia: cada archivo es atómico, pero el conjunto modelo + AdamW +
-  estado del DataLoader todavía no es transaccional.
+- Persistencia: modelo + AdamW + estado del DataLoader se publican juntos en
+  un bundle `<model>.ckpt` con un único `rename` atómico; los ficheros
+  separados se escriben después como espejo de compatibilidad y la reanudación
+  prefiere el bundle.
 
 ## 3. Pruebas en Arch Linux
 
@@ -75,6 +77,9 @@ sí usó la GPU: el log imprime `Dispositivo: CUDA` y el proceso reservó VRAM.
   ~315 MiB de escritorio).
 - Reanudación de 10 pasos con estado de datos v3: AdamW 30 → 40 y validation
 desde exactamente 6,466586, sin reiniciar el muestreo.
+- Checkpoint transaccional probado en CPU y CUDA: se guardó el bundle, se
+  borraron modelo/AdamW/estado separados y la reanudación funcionó solo con
+  `<model>.ckpt` (AdamW 1 → 2 en la prueba CUDA de humo).
 - `cargo test --all-features -- --test-threads=1`: 47 tests unitarios
   (incluidos los módulos CUDA), 21 de integración, 4 de splits, 1 de gradientes
   y 11 de streaming, todos correctos. Los tests CUDA pueden salir sin ejecutar
