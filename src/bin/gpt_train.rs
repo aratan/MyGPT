@@ -889,16 +889,40 @@ fn run() -> Result<()> {
                         println!("  Restaurado checkpoint seguro: {}", path.display());
                         match saved {
                             Some(saved) if same_dataset => {
-                                loader.restore_state(&saved.loaders)?;
-                                processed_tokens = saved.processed_tokens;
-                                epoch = saved.epoch;
+                                match loader.restore_state(&saved.loaders) {
+                                    Ok(()) => {
+                                        processed_tokens = saved.processed_tokens;
+                                        epoch = saved.epoch;
+                                        println!(
+                                            "  Estado de datos restaurado: {} tokens procesados.",
+                                            saved.processed_tokens
+                                        );
+                                    }
+                                    Err(error) => {
+                                        // El checkpoint de pesos/AdamW sigue siendo válido aunque
+                                        // la caché haya cambiado. Reinicia ambos splits para no
+                                        // conservar un cursor parcialmente restaurado.
+                                        loader.reset_epoch();
+                                        loader.reset_validation();
+                                        processed_tokens = 0;
+                                        epoch = 1;
+                                        println!(
+                                            "  Aviso: checkpoint de modelo/AdamW recuperado, pero el estado de datos no es compatible ({error}); se reinicia el muestreo."
+                                        );
+                                    }
+                                }
+                            }
+                            Some(_) => {
+                                loader.reset_epoch();
+                                loader.reset_validation();
+                                processed_tokens = 0;
+                                epoch = 1;
                                 println!(
-                                    "  Estado de datos restaurado: {} tokens procesados.",
-                                    saved.processed_tokens
+                                    "  Aviso: dataset/tokenizador distinto; se recuperan pesos y AdamW, pero se reinicia el muestreo."
                                 );
                             }
-                            _ => println!(
-                                "  Aviso: no se pudo restaurar el estado de datos; el muestreo continúa desde el paso actual."
+                            None => println!(
+                                "  Aviso: checkpoint sin estado de datos; el muestreo continúa desde el paso actual."
                             ),
                         }
                     } else {
