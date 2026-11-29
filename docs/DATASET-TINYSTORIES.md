@@ -1,5 +1,10 @@
 # Entrenamiento con TinyStories
 
+> [!WARNING]
+> **Experimento histórico pendiente de corrección (issue #22).** Este documento utiliza `TinyStories-valid.txt` como corpus de entrenamiento y vuelve a dividirlo internamente. Por tanto, el 90 % del split oficial de validación participa en el entrenamiento del tokenizador y del modelo. Las métricas y el comando de abajo solo describen ese experimento histórico; **no son una evaluación estándar de TinyStories ni deben compararse con resultados obtenidos usando los splits oficiales**.
+>
+> Protocolo correcto pendiente de implementar y repetir: entrenar el tokenizador y el modelo exclusivamente con el split oficial `train`; reservar `validation` para evaluación; registrar procedencia, licencia y SHA-256 de ambos archivos. No se deben reutilizar las cifras históricas como métricas corregidas.
+
 ## Dataset
 
 - Fuente: [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories)
