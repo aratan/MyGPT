@@ -6,6 +6,7 @@
 pub mod attention;
 pub mod backprop;
 pub mod chat_mode;
+pub mod checkpoint_bundle;
 
 // CUDA Driver API support is opt-in and currently targets Linux.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
