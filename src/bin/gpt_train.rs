@@ -592,7 +592,12 @@ fn run() -> Result<()> {
     )?;
     if loader.training_sample_count() == 0 {
         return Err(Error::new(
-            "El corpus no contiene suficientes tokens para entrenar",
+            "El split train no contiene suficientes tokens para entrenar",
+        ));
+    }
+    if loader.validation_sample_count() == 0 {
+        return Err(Error::new(
+            "El split validation no contiene suficientes tokens para evaluar",
         ));
     }
 
