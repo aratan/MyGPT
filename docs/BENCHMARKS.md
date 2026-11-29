@@ -43,6 +43,33 @@ Las cifras varían entre ejecuciones (se han observado 640–1010 tok/s en CPU y
 23–29 tok/s en CUDA FP32) porque la GPU está compartida. No se deben comparar
 runs distintos como si fueran una mejora del código.
 
+## Medición con GPU libre (2026-11-29)
+
+Commit `b46966a`, RTX 4060 Laptop, driver 620.73.04. Antes y durante la prueba
+no había procesos de cómputo en la GPU (`nvidia-smi --query-compute-apps`),
+salvo el compositor y Chrome (~86 MiB). El monitor registró pico de 2520 MHz,
+100 % de utilización y 593 MiB de VRAM. `cargo build --release --features cuda
+--example inference_bench`; una sola ejecución.
+
+| Ruta | Tokens/s | Tiempo |
+|---|---:|---:|
+| CPU con KV cache | 679,8 | 282 ms (192 tokens) |
+| CPU recomputando el contexto | 16,1 | 11,90 s (192 tokens) |
+| CUDA FP32 decode sin sampling | 34,1 | 2,81 s (96 tokens, 3 repeticiones) |
+| CUDA FP32 con KV cache y sampling GPU | 26,5 | 7,25 s (192 tokens) |
+| CUDA BF16 decode sin sampling | 34,0 | 2,82 s (96 tokens, 3 repeticiones) |
+| CUDA BF16 con KV cache y sampling GPU | 26,5 | 7,25 s (192 tokens) |
+
+El decode puro sube de ~25–30 a ~34 tok/s respecto a las mediciones con la GPU
+ocupada, pero sigue por debajo de la CPU. La causa no era solo la contención:
+en este modelo de ~3,75 M parámetros el coste por token (lanzamientos de kernel,
+sincronización del ID y sampling) domina al cómputo. BF16 no mejora el decode
+en esta ejecución (34,0 frente a 34,1 tok/s), así que no se atribuye ventaja a
+la precisión reducida.
+
+La generación con KV cache (26,5 tok/s) incluye prefill de 96 tokens y sampling
+GPU por token; no es comparable directamente con el decode sin sampling.
+
 ### Fusión `add + LayerNorm`
 
 El decode cacheado usa un kernel que suma el residual y aplica LayerNorm por
@@ -62,10 +89,11 @@ que no se ha observado.
 
 ## Aviso sobre la medición CUDA
 
-La medición se ejecutó con otro proceso (`llama-server`) ocupando ~5.8 GB de
-VRAM y con el reloj SM bloqueado a 210 MHz durante la prueba. Los números CUDA
-no representan el rendimiento limpio de la RTX 4060 y sirven solo como cota
-inferior en ese estado del sistema. La GPU compartida también provoca que los
+La tabla histórica se ejecutó con otro proceso (`llama-server`) ocupando ~5.8 GB
+de VRAM y con el reloj SM bloqueado a 210 MHz durante la prueba. Esos números no
+representan el rendimiento limpio de la RTX 4060 y sirven solo como cota
+inferior en ese estado del sistema. La medición del 29-11-2026 sí se hizo con la
+GPU libre y el reloj boosting a 2520 MHz. La GPU compartida también provoca que los
 tests CUDA en paralelo puedan fallar con `cuCtxCreate_v2` por falta de memoria;
 la suite CUDA debe ejecutarse con `--test-threads=1` en ese entorno.
 

@@ -1,6 +1,6 @@
 # Pipeline de datos incremental y acotado en memoria
 
-**Estado:** diseño técnico en curso. La API de codificación incremental está implementada en `BpeTokenizer::encode_reader`, pero todavía no existe un pipeline completo de caché en disco ni un cargador streaming. No usar este documento como afirmación de que TinyStories completo ya puede entrenarse con memoria acotada.
+**Estado:** etapas A, B y C implementadas y probadas en hardware real (2026-11-29). La etapa D sigue pendiente: el entrenamiento BPE actual materializa el corpus, así que el archivo train completo de 1,92 GB todavía no puede tokenizarse con RAM acotada. Una vez construida la caché, el entrenamiento sí lee por bloques. Medición reproducible en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
 
 ## 1. Problema real
 
@@ -51,6 +51,8 @@ La generación de caché debe leer la fuente por chunks y pasarla por `encode_re
 
 No se aceptará una caché solo por ruta/tamaño/mtime: se requiere identidad de contenido y tokenizer. El SHA-256 debe calcularse en streaming; no se debe añadir una dependencia de ML para ello.
 
+**Implementación efectiva:** en lugar de un manifiesto separado, cada caché es un único fichero autodescriptivo con cabecera de 256 bytes (magic `MGPTTC01`, versión, `seq_len`, vocabulario, fingerprints SHA-256 de fuente y tokenizador, checksum del payload y `tail_tokens`). El nombre del fichero deriva de fuente, tokenizador y `seq_len`. La publicación usa temporal + `fsync` + rename, y el conjunto caché+loader se publica atómicamente respecto a la reanudación.
+
 ## 5. Etapa C: cargador por bloques
 
 Un cargador de disco lee registros de tamaño fijo y construye `SequenceBatch` directamente. El acceso a disco queda fuera de kernels y del modelo.
@@ -91,15 +93,15 @@ No se cambiará el comportamiento por defecto ni se afirmará equivalencia hasta
 
 ## 8. Plan de implementación y puertas de calidad
 
-1. Verificar `encode_reader` contra `encode` en particiones adversariales y CI.
-2. Añadir checksum SHA-256 incremental con vectores de prueba estándar.
-3. Implementar formato y constructor atómico de caché tokenizada.
-4. Implementar lectura de registros y cargador por bloques.
-5. Integrar cargador en CPU/CUDA manteniendo `SequenceBatch`.
-6. Versionar checkpoint y probar reanudación exacta en mitad de un bloque y entre bloques.
-7. Resolver el entrenamiento BPE acotado en memoria (external-memory exacto o muestra determinista explícita).
-8. Medir RSS, tiempo de preparación, throughput de batches, I/O y tokens/s frente al cargador actual en un corpus pequeño reproducible.
-9. Ejecutar TinyStories oficial solo después de validar el pico de RAM y el almacenamiento temporal disponible.
+1. [x] Verificar `encode_reader` contra `encode` en particiones adversariales y CI.
+2. [x] Añadir checksum SHA-256 incremental con vectores de prueba estándar.
+3. [x] Implementar formato y constructor atómico de caché tokenizada.
+4. [x] Implementar lectura de registros y cargador por bloques.
+5. [x] Integrar cargador en CPU/CUDA manteniendo `SequenceBatch`.
+6. [x] Versionar checkpoint y probar reanudación exacta en mitad de un bloque y entre bloques.
+7. [ ] Resolver el entrenamiento BPE acotado en memoria (external-memory exacto o muestra determinista explícita).
+8. [x] Medir RSS, tiempo de preparación y tokens/s con un recorte determinista de train (64 MiB).
+9. [ ] Ejecutar TinyStories oficial completo solo después de resolver la etapa D y validar RAM/almacenamiento.
 
 ### Pruebas obligatorias
 

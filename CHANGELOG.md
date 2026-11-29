@@ -31,6 +31,10 @@
 
 
 ### Added
+- Caché tokenizada por split y cargador por bloques con RAM acotada (`src/streaming.rs`): cabecera autodescriptiva con fingerprints SHA-256 de fuente y tokenizador, checksum del payload, publicación atómica y lectura por bloques barajados. Se activa con `--cache-dir` y `--block-size`; el camino en memoria se conserva para corpus pequeños.
+- Estado de entrenamiento v3 con `LoaderState::{Memory, Streaming}`, compatible con la lectura de checkpoints v1/v2; la reanudación valida identidad de caché, bloque, cursor y RNG.
+- SHA-256 incremental sin dependencias (`src/sha256.rs`) y `AtomicFile` reutilizable para cachés de gran tamaño.
+- Medición real del pipeline streaming en RTX 4060 con 64 MiB de TinyStories y reanudación CUDA; ver `docs/STREAMING-RESULTS.md`.
 - KV cache de K/V por capa para generación incremental en CPU y CUDA; el prompt se procesa una vez y cada token nuevo evalúa solo una posición.
 - Best-of-N por verosimilitud media (`GPT::generate_best_of_n`, `--best-of-n`) y scoring teacher-forced (`mean_log_probability`).
 - Sampling en GPU (`sample_token_f32`): penalización por repetición, temperatura y top-k en VRAM; solo se descarga el ID del token. Incluye `CudaSamplingWorkspace` reutilizable.

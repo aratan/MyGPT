@@ -61,6 +61,30 @@ La PR registra resultados en una NVIDIA RTX 4060 Laptop, sm_89, driver 13.5:
 - BF16 de inferencia comparado con FP32: diferencia máxima de logits inferior
   a `0.1` en la prueba descrita en [MIXED-PRECISION.md](MIXED-PRECISION.md).
 
+### Medición local sobre el pipeline streaming (2026-11-29)
+
+Commit `b46966a`, RTX 4060 Laptop 8188 MiB, driver 620.73.04. Esta ejecución
+sí usó la GPU: el log imprime `Dispositivo: CUDA` y el proceso reservó VRAM.
+
+- Caché construida desde un recorte determinista de 64 MiB de train (158 937
+  registros, 78,21 MiB) y el valid oficial completo (45 969 registros,
+  22,62 MiB).
+- 30 pasos CUDA con modelo de 673 024 parámetros: ~20 400 tokens/s, loss
+  6,9370 → 6,4727, validation 6,9412 → 6,4666.
+- Pico de RSS del proceso: 523,8 MiB; pico de VRAM total: 469 MiB (incluye
+  ~315 MiB de escritorio).
+- Reanudación de 10 pasos con estado de datos v3: AdamW 30 → 40 y validation
+desde exactamente 6,466586, sin reiniciar el muestreo.
+- `cargo test --all-features -- --test-threads=1`: 47 tests unitarios
+  (incluidos los módulos CUDA), 21 de integración, 4 de splits, 1 de gradientes
+  y 11 de streaming, todos correctos. Los tests CUDA pueden salir sin ejecutar
+  si no hay dispositivo; la prueba física de esta tanda es el entrenamiento CLI
+  con `--device cuda`.
+
+Los detalles y límites están en [STREAMING-RESULTS.md](STREAMING-RESULTS.md).
+La caché se construye en CPU; esta medición no convierte la preparación del
+corpus en un benchmark GPU.
+
 Los resultados TinyStories de `docs/DATASET-TINYSTORIES.md` son una prueba
 funcional con el archivo `TinyStories-valid.txt` usado como corpus completo y
 dividido de nuevo por el proyecto. No equivalen a un benchmark oficial con los
