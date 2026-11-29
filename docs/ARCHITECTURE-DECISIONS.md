@@ -152,6 +152,7 @@ El experimento de TinyStories se repitió el 29-11-2026 con los splits oficiales
 - [Benchmarks](BENCHMARKS.md)
 - [Precisión mixta](MIXED-PRECISION.md)
 - [Experimento TinyStories](DATASET-TINYSTORIES.md)
+- [Contrato de datasets e importación](DATASET-CONTRACT.md)
 - [Issue #20: auditoría](https://github.com/aratan/MyGPT/issues/20)
 - [Issue #21: contrato de datasets](https://github.com/aratan/MyGPT/issues/21)
 - [Issue #22: splits TinyStories](https://github.com/aratan/MyGPT/issues/22)
