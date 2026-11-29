@@ -144,7 +144,7 @@ fn validate_atom(value: &str) -> Result<()> {
     let path = Path::new(value);
     if value.is_empty()
         || value.chars().any(char::is_whitespace)
-        || value.contains('/')
+        || value.contains('\\')
         || value.contains('\\\\')
         || path.components().count() != 1
         || !matches!(path.components().next(), Some(Component::Normal(_)))
