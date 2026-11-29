@@ -7,8 +7,9 @@
 //! mezcla.
 
 use crate::error::{Error, Result};
-use crate::serialize::write_bytes_atomic;
-use crate::sha256;
+use crate::serialize::AtomicFile;
+use crate::sha256::{self, Sha256};
+use std::io::{Read, Write};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"MGPTCP01";
@@ -63,15 +64,74 @@ impl CheckpointBundle {
         output
     }
 
-    /// Publica el bundle con un `rename` atómico y `fsync` previo.
+    /// Publica el bundle por streaming, sin construir una segunda copia
+    /// contigua del checkpoint completo en RAM.
     pub fn save(&self, path: &Path) -> Result<()> {
-        write_bytes_atomic(path, &self.to_bytes())
+        let sections = [&self.model, &self.optimizer, &self.state];
+        let mut header = Vec::with_capacity(HEADER_BYTES);
+        header.extend_from_slice(MAGIC);
+        header.extend_from_slice(&VERSION.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        for section in sections {
+            let length = u64::try_from(section.len())
+                .map_err(|_| Error::new("Checkpoint section exceeds u64 range"))?;
+            header.extend_from_slice(&length.to_le_bytes());
+            header.extend_from_slice(&sha256::digest(section));
+        }
+
+        let mut atomic = AtomicFile::new(path)?;
+        atomic.file_mut().write_all(&header).map_err(|error| {
+            Error::new(format!("Cannot write checkpoint header: {error}"))
+        })?;
+        for section in sections {
+            atomic.file_mut().write_all(section).map_err(|error| {
+                Error::new(format!("Cannot write checkpoint section: {error}"))
+            })?;
+        }
+        atomic.commit()
     }
 
+    /// Carga las secciones una a una: evita mantener simultáneamente el fichero
+    /// completo y las tres copias extraídas.
     pub fn load(path: &Path) -> Result<Self> {
-        let data = std::fs::read(path)
+        let mut file = std::fs::File::open(path)
             .map_err(|error| Error::new(format!("Cannot open {}: {error}", path.display())))?;
-        Self::from_bytes(&data)
+        let file_len = file.metadata()
+            .map_err(|error| Error::new(format!("Cannot stat {}: {error}", path.display())))?
+            .len();
+        let mut header = [0u8; HEADER_BYTES];
+        file.read_exact(&mut header)
+            .map_err(|error| Error::new(format!("Checkpoint header is truncated: {error}")))?;
+        let (lengths, checksums) = parse_header(&header)?;
+        let payload_len = lengths.iter().try_fold(0u64, |total, length| {
+            total.checked_add(*length as u64)
+        }).ok_or_else(|| Error::new("Checkpoint bundle section sizes overflow"))?;
+        let expected_len = (HEADER_BYTES as u64).checked_add(payload_len)
+            .ok_or_else(|| Error::new("Checkpoint bundle total size overflows u64"))?;
+        if file_len != expected_len {
+            return Err(Error::new("Checkpoint bundle sizes do not match the file length"));
+        }
+
+        let mut sections: [Vec<u8>; SECTION_COUNT] = Default::default();
+        for index in 0..SECTION_COUNT {
+            if lengths[index] == 0 {
+                return Err(Error::new("Checkpoint bundle contains an empty section"));
+            }
+            let mut section = vec![0u8; lengths[index]];
+            file.read_exact(&mut section).map_err(|error| {
+                Error::new(format!("Checkpoint section {index} is truncated: {error}"))
+            })?;
+            let mut hasher = Sha256::new();
+            for chunk in section.chunks(64 * 1024) {
+                hasher.update(chunk);
+            }
+            if hasher.finish() != checksums[index] {
+                return Err(Error::new("Checkpoint bundle section checksum does not match"));
+            }
+            sections[index] = section;
+        }
+        let [model, optimizer, state] = sections;
+        Ok(Self { model, optimizer, state })
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
@@ -136,6 +196,33 @@ impl CheckpointBundle {
             state,
         })
     }
+}
+
+fn parse_header(header: &[u8; HEADER_BYTES]) -> Result<([usize; SECTION_COUNT], [[u8; 32]; SECTION_COUNT])> {
+    if &header[..MAGIC.len()] != MAGIC {
+        return Err(Error::new("Invalid checkpoint bundle magic"));
+    }
+    let mut cursor = MAGIC.len();
+    let version = read_u32(header, &mut cursor)?;
+    if version != VERSION {
+        return Err(Error::new(format!("Unsupported checkpoint bundle version {version}")));
+    }
+    if read_u32(header, &mut cursor)? != 0 {
+        return Err(Error::new("Invalid checkpoint bundle reserved field"));
+    }
+    let mut lengths = [0usize; SECTION_COUNT];
+    let mut checksums = [[0u8; 32]; SECTION_COUNT];
+    for index in 0..SECTION_COUNT {
+        let length = read_u64(header, &mut cursor)?;
+        lengths[index] = usize::try_from(length)
+            .map_err(|_| Error::new("Checkpoint bundle section exceeds usize range"))?;
+        let end = cursor.checked_add(32)
+            .filter(|end| *end <= header.len())
+            .ok_or_else(|| Error::new("Checkpoint header is truncated"))?;
+        checksums[index].copy_from_slice(&header[cursor..end]);
+        cursor = end;
+    }
+    Ok((lengths, checksums))
 }
 
 fn read_u32(data: &[u8], cursor: &mut usize) -> Result<u32> {
