@@ -22,6 +22,22 @@ pub enum LoaderState {
     },
 }
 
+/// Fingerprints del contenido fuente para reanudación del cargador en memoria.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryFingerprint {
+    pub training_sha256: [u8; 32],
+    pub validation_sha256: [u8; 32],
+    pub tokenizer_sha256: [u8; 32],
+}
+
+impl MemoryFingerprint {
+    pub fn from_files(training: &Path, validation: &Path, tokenizer: &Path) -> Result<Self> {
+        let training_sha256 = sha256::file_digest(training)?;
+        let validation_sha256 = if validation.as_os_str().is_empty() { training_sha256 } else { sha256::file_digest(validation)? };
+        Ok(Self { training_sha256, validation_sha256, tokenizer_sha256: sha256::file_digest(tokenizer)? })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrainingState {
     pub corpus_path: String,
@@ -30,12 +46,14 @@ pub struct TrainingState {
     pub tokenizer_path: String,
     pub epoch: usize,
     pub processed_tokens: usize,
+    /// None en streaming (la identidad vive en CacheIdentity) y en estados legacy.
+    pub memory_fingerprint: Option<MemoryFingerprint>,
     pub loaders: LoaderState,
 }
 
 fn encode_training_state(state: &TrainingState) -> Vec<u8> {
     let mut output = String::new();
-    output.push_str("MINI_GPT_TRAINING_STATE 3\n");
+    output.push_str("MINI_GPT_TRAINING_STATE 4\n");
     output.push_str(&format!("corpus {}\n", quote(&state.corpus_path)));
     output.push_str(&format!(
         "validation_corpus {}\n",
@@ -44,6 +62,10 @@ fn encode_training_state(state: &TrainingState) -> Vec<u8> {
     output.push_str(&format!("tokenizer {}\n", quote(&state.tokenizer_path)));
     output.push_str(&format!("epoch {}\n", state.epoch));
     output.push_str(&format!("processed_tokens {}\n", state.processed_tokens));
+    match &state.memory_fingerprint {
+        Some(fingerprint) => output.push_str(&format!("memory_fingerprint {} {} {}\n", sha256::hex(&fingerprint.training_sha256), sha256::hex(&fingerprint.validation_sha256), sha256::hex(&fingerprint.tokenizer_sha256))),
+        None => output.push_str("memory_fingerprint none\n"),
+    }
     match &state.loaders {
         LoaderState::Memory(data) => {
             output.push_str("loader memory\n");
@@ -153,6 +175,7 @@ fn parse_training_state(content: &str) -> Result<TrainingState> {
         "MINI_GPT_TRAINING_STATE 1" => 1,
         "MINI_GPT_TRAINING_STATE 2" => 2,
         "MINI_GPT_TRAINING_STATE 3" => 3,
+        "MINI_GPT_TRAINING_STATE 4" => 4,
         _ => return Err(Error::new("Invalid training state header")),
     };
 
@@ -172,6 +195,19 @@ fn parse_training_state(content: &str) -> Result<TrainingState> {
         "processed_tokens",
     )?;
 
+    let memory_fingerprint = if version >= 4 {
+        let value = next_line(&mut lines, "memory_fingerprint")?;
+        if value == "none" { None } else {
+            let parts: Vec<&str> = value.split_whitespace().collect();
+            if parts.len() != 3 { return Err(Error::new("Invalid memory dataset fingerprint")); }
+            Some(MemoryFingerprint {
+                training_sha256: parse_hash(parts[0], "memory training fingerprint")?,
+                validation_sha256: parse_hash(parts[1], "memory validation fingerprint")?,
+                tokenizer_sha256: parse_hash(parts[2], "memory tokenizer fingerprint")?,
+            })
+        }
+    } else { None };
+
     let loaders = if version >= 3 {
         parse_loader(&mut lines)?
     } else {
@@ -184,6 +220,7 @@ fn parse_training_state(content: &str) -> Result<TrainingState> {
         tokenizer_path,
         epoch,
         processed_tokens,
+        memory_fingerprint,
         loaders,
     })
 }
@@ -401,6 +438,7 @@ mod tests {
             tokenizer_path: "tokenizer.bpe".to_string(),
             epoch: 3,
             processed_tokens: 128,
+            memory_fingerprint: Some(MemoryFingerprint { training_sha256: [4u8; 32], validation_sha256: [5u8; 32], tokenizer_sha256: [6u8; 32] }),
             loaders: LoaderState::Memory(DataLoaderState {
                 training_order: vec![1, 0],
                 validation_order: vec![0],
@@ -418,6 +456,7 @@ mod tests {
             tokenizer_path: "tokenizer.bpe".to_string(),
             epoch: 2,
             processed_tokens: 64,
+            memory_fingerprint: None,
             loaders: LoaderState::Streaming {
                 identity: Box::new(CacheIdentity {
                     training_cache: "cache/train.mgptc".to_string(),
@@ -459,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn version_three_roundtrips_memory_loader() {
+    fn version_four_roundtrips_memory_loader() {
         let path = temp_path("v3_memory");
         let expected = sample_state();
         save_training_state(&path, &expected).unwrap();
@@ -469,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn version_three_roundtrips_streaming_loader() {
+    fn version_four_roundtrips_streaming_loader() {
         let path = temp_path("v3_streaming");
         let expected = sample_streaming_state();
         save_training_state(&path, &expected).unwrap();
@@ -499,6 +538,7 @@ mod tests {
         assert_eq!(state.corpus_path, "train.txt");
         assert_eq!(state.validation_corpus_path, "valid.txt");
         assert_eq!(state.epoch, 3);
+        assert!(state.memory_fingerprint.is_none());
         match state.loaders {
             LoaderState::Memory(data) => {
                 assert_eq!(data.training_order, vec![1, 0]);
@@ -529,10 +569,56 @@ mod tests {
         assert_eq!(state.corpus_path, "legacy.txt");
         assert!(state.validation_corpus_path.is_empty());
         assert_eq!(state.epoch, 2);
+        assert!(state.memory_fingerprint.is_none());
         match state.loaders {
             LoaderState::Memory(_) => {}
             _ => panic!("v1 must load as memory loader"),
         }
         let _ = std::fs::remove_file(path);
     }
+
+    #[test]
+    fn version_three_remains_readable_without_memory_fingerprint() {
+        let legacy = concat!(
+            "MINI_GPT_TRAINING_STATE 3\n",
+            "corpus \"train.txt\"\n",
+            "validation_corpus \"valid.txt\"\n",
+            "tokenizer \"tokenizer.bpe\"\n",
+            "epoch 3\n",
+            "processed_tokens 128\n",
+            "loader memory\n",
+            "generator \"1,2,3,4\"\n",
+            "training_cursor 1\n",
+            "validation_cursor 0\n",
+            "training_order 1 0\n",
+            "validation_order 0\n"
+        );
+        let state = TrainingState::from_bytes(legacy.as_bytes()).unwrap();
+        assert!(state.memory_fingerprint.is_none());
+        assert!(matches!(state.loaders, LoaderState::Memory(_)));
+    }
+
+    #[test]
+    fn memory_fingerprint_detects_same_path_same_size_replacement() {
+        let root = std::env::temp_dir().join(format!("mini_gpt_fp_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let train = root.join("train.txt");
+        let validation = root.join("validation.txt");
+        let tokenizer = root.join("tokenizer.bpe");
+        std::fs::write(&train, b"alpha corpus").unwrap();
+        std::fs::write(&validation, b"validation").unwrap();
+        std::fs::write(&tokenizer, b"tokenizer-a").unwrap();
+        let original = MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
+        std::fs::write(&train, b"omega corpus").unwrap();
+        let replaced = MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
+        assert_ne!(original.training_sha256, replaced.training_sha256);
+        assert_eq!(original.validation_sha256, replaced.validation_sha256);
+        assert_eq!(original.tokenizer_sha256, replaced.tokenizer_sha256);
+        std::fs::write(&train, b"alpha corpus").unwrap();
+        std::fs::write(&tokenizer, b"tokenizer-b").unwrap();
+        let changed_tokenizer = MemoryFingerprint::from_files(&train, &validation, &tokenizer).unwrap();
+        assert_ne!(original.tokenizer_sha256, changed_tokenizer.tokenizer_sha256);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
 }
