@@ -1,6 +1,7 @@
 use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
 use mini_gpt::cli;
 use mini_gpt::data::{ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader};
+use mini_gpt::streaming::{SequenceLoader, StreamingDataLoader, DEFAULT_BLOCK_SIZE};
 use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
 use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
@@ -70,10 +71,12 @@ Reanudar:
   gpt_train --resume <checkpoint> --steps <N> [opciones]
 
 Datos:
-  --corpus <ruta>              Corpus único legacy; split interno 90/10
-  --train-corpus <ruta>        Split oficial de entrenamiento
-  --validation-corpus <ruta>   Split oficial de validación (junto a train)
-  --tokenizer <ruta>           Vocabulario BPE
+             --corpus <ruta>              Corpus único legacy; split interno 90/10
+           --train-corpus <ruta>        Split oficial de entrenamiento
+           --validation-corpus <ruta>   Split oficial de validación (junto a train)
+           --cache-dir <ruta>           Caché tokenizada en disco y loader por bloques
+           --block-size <N>             Registros por bloque en streaming (defecto: 4096)
+           --tokenizer <ruta>           Vocabulario BPE
   --resume <ruta>              Checkpoint a continuar
   --steps <N>                  Pasos adicionales (defecto: 20)
   --batch-size <N>             Tamaño de batch (defecto: 2)
@@ -124,13 +127,13 @@ Los rollbacks restauran el último checkpoint escrito en disco.
 Por defecto, al reanudar se crea *_next.bin."#
     );
 }
-fn evaluate_subset(loader: &mut TextDataLoader, model: &GPT, max_samples: usize) -> Result<f64> {
+fn evaluate_subset(loader: &mut SequenceLoader, model: &GPT, max_samples: usize) -> Result<f64> {
     loader.reset_validation();
     let mut loss_sum = 0.0f64;
     let mut tokens = 0usize;
     let mut samples = 0usize;
     while samples < max_samples {
-        let Some(batch) = loader.next_validation_batch() else {
+        let Some(batch) = loader.next_validation_batch()? else {
             break;
         };
         let logits: Tensor = model.forward(&batch.inputs, batch.batch_size, batch.seq_len)?;
@@ -248,7 +251,7 @@ impl Trainer {
         }
     }
 
-    fn evaluate(&mut self, loader: &mut TextDataLoader, max_samples: usize) -> Result<f64> {
+    fn evaluate(&mut self, loader: &mut SequenceLoader, max_samples: usize) -> Result<f64> {
         match self {
             Self::Cpu { model, .. } => evaluate_subset(loader, model, max_samples),
             #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -342,7 +345,7 @@ fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 fn evaluate_subset_cuda(
-    loader: &mut TextDataLoader,
+    loader: &mut SequenceLoader,
     backend: &CudaBackend,
     model: &CudaGPT,
     max_samples: usize,
@@ -352,7 +355,7 @@ fn evaluate_subset_cuda(
     let mut tokens = 0usize;
     let mut samples = 0usize;
     while samples < max_samples {
-        let Some(batch) = loader.next_validation_batch() else {
+        let Some(batch) = loader.next_validation_batch()? else {
             break;
         };
         let loss = model.cross_entropy_loss(
@@ -400,6 +403,8 @@ fn run() -> Result<()> {
             "--corpus",
             "--train-corpus",
             "--validation-corpus",
+            "--cache-dir",
+            "--block-size",
             "--tokenizer",
             "--resume",
             "--steps",
@@ -586,25 +591,46 @@ fn run() -> Result<()> {
         AdamW::new(&model, optimizer_config)?
     };
 
-    let training_corpus = read_utf8_file(Path::new(&corpus_path))?;
-    let (training_text, validation_text) = if validation_corpus_path.is_empty() {
-        let split = split_corpus_utf8(&training_corpus, 0.1)?;
-        (split.training, split.validation)
+    let cache_dir = cli::value(&args, "--cache-dir", "")?;
+    let block_size = cli::size_value(&args, "--block-size", DEFAULT_BLOCK_SIZE, 1)?;
+    let mut loader = if !cache_dir.is_empty() {
+        if validation_corpus_path.is_empty() {
+            return Err(Error::new(
+                "--cache-dir requiere --train-corpus y --validation-corpus; --corpus legacy se divide en memoria",
+            ));
+        }
+        SequenceLoader::Streaming(StreamingDataLoader::open_or_build(
+            Path::new(&cache_dir),
+            Path::new(&corpus_path),
+            Path::new(&validation_corpus_path),
+            Path::new(&tokenizer_path),
+            &tokenizer,
+            context_length,
+            batch_size,
+            block_size,
+            seed,
+        )?)
     } else {
-        (
-            training_corpus,
-            read_utf8_file(Path::new(&validation_corpus_path))?,
-        )
+        let training_corpus = read_utf8_file(Path::new(&corpus_path))?;
+        let (training_text, validation_text) = if validation_corpus_path.is_empty() {
+            let split = split_corpus_utf8(&training_corpus, 0.1)?;
+            (split.training, split.validation)
+        } else {
+            (
+                training_corpus,
+                read_utf8_file(Path::new(&validation_corpus_path))?,
+            )
+        };
+        SequenceLoader::Memory(TextDataLoader::new(
+            &tokenizer,
+            &training_text,
+            &validation_text,
+            context_length,
+            batch_size,
+            seed,
+            true,
+        )?)
     };
-    let mut loader = TextDataLoader::new(
-        &tokenizer,
-        &training_text,
-        &validation_text,
-        context_length,
-        batch_size,
-        seed,
-        true,
-    )?;
     if loader.training_sample_count() == 0 {
         return Err(Error::new(
             "El split train no contiene suficientes tokens para entrenar",
@@ -627,7 +653,7 @@ fn run() -> Result<()> {
     });
     if same_dataset {
         if let Some(previous) = &previous {
-            if loader.restore_state(&previous.data).is_err() {
+            if loader.restore_state(&previous.loaders).is_err() {
                 println!("El estado de datos no es compatible; se inicia un nuevo muestreo.");
             }
         }
@@ -703,13 +729,13 @@ fn run() -> Result<()> {
         let mut accumulated_loss = 0.0f64;
         let mut accumulated_tokens = 0usize;
         for _ in 0..grad_accum {
-            let batch = match loader.next_batch() {
+            let batch = match loader.next_batch()? {
                 Some(batch) => batch,
                 None => {
                     epoch += 1;
                     loader.reset_epoch();
                     loader
-                        .next_batch()
+                        .next_batch()?
                         .ok_or_else(|| Error::new("No hay más batches de entrenamiento"))?
                 }
             };
@@ -765,7 +791,7 @@ fn run() -> Result<()> {
                         println!("  Restaurado checkpoint seguro: {}", output.model.display());
                         match load_training_state(&output.state) {
                             Ok(saved) if same_dataset => {
-                                loader.restore_state(&saved.data)?;
+                                loader.restore_state(&saved.loaders)?;
                                 processed_tokens = saved.processed_tokens;
                                 epoch = saved.epoch;
                                 println!(
@@ -832,7 +858,7 @@ fn run() -> Result<()> {
                 }
                 if stop_reason.is_none() {
                     loader.reset_validation();
-                    if let Some(batch) = loader.next_validation_batch() {
+                    if let Some(batch) = loader.next_validation_batch()? {
                         let entropy = trainer.softmax_entropy(&batch)?;
                         println!("  Entropía softmax final: {entropy:.4} nats");
                         if let MonitorDecision::EarlyStop { reason } =
@@ -855,7 +881,7 @@ fn run() -> Result<()> {
                     tokenizer_path: normalized_path(&tokenizer_path),
                     epoch,
                     processed_tokens,
-                    data: loader.state(),
+                    loaders: loader.state(),
                 },
             )?;
             println!("  Checkpoint guardado en {}", output.model.display());
@@ -874,7 +900,7 @@ fn run() -> Result<()> {
             tokenizer_path: normalized_path(&tokenizer_path),
             epoch,
             processed_tokens,
-            data: loader.state(),
+            loaders: loader.state(),
         },
     )?;
     if initial_parameter == trainer.output_weight()? && completed != 0 {
