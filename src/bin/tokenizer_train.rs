@@ -7,7 +7,7 @@ fn print_help() {
     println!(
         "tokenizer_train - Entrena Byte-Level BPE\n\n\
          Uso: tokenizer_train --train-corpus <train> --validation-corpus <validation> [opciones]\n\n\
-           --train-corpus <ruta>    Split oficial train (obligatorio con validation)\\n\\\n           --validation-corpus <ruta> Split oficial validation\\n\\\n           --corpus <ruta>          Corpus único legacy con split interno\n\
+           --train-corpus <ruta> Split oficial train; --validation-corpus <ruta> Split oficial validation; --corpus <ruta>          Corpus único legacy con split interno\n\
            --vocab-size <N>         Vocabulario máximo (defecto: 2048)\n\
            --output <ruta>          Vocabulario de salida (defecto: tokenizer.bpe)\n\
            --validation-ratio <x>   Fracción reservada, no usada para BPE (defecto: 0.1; 0 desactiva)\n\
