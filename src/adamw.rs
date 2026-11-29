@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::gpt::GPT;
-use crate::serialize::{read_file, BytesWriter};
+use crate::serialize::{read_file, write_atomic, BytesReader, BytesWriter};
 use std::path::Path;
 
 const FILE_MAGIC: &[u8; 8] = b"MINIADAM";
@@ -124,7 +124,7 @@ impl AdamW {
         Ok(())
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut writer = BytesWriter::new();
         writer.bytes(FILE_MAGIC);
         writer.u32(FILE_VERSION);
@@ -151,11 +151,22 @@ impl AdamW {
                 writer.f32(value);
             }
         }
-        writer.finish(path)
+        Ok(writer.into_bytes())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_atomic(path, &self.to_bytes()?)
     }
 
     pub fn load(path: &Path, model: &GPT) -> Result<Self> {
-        let mut reader = read_file(path)?;
+        Self::from_reader(read_file(path)?, model)
+    }
+
+    pub fn from_bytes(data: &[u8], model: &GPT) -> Result<Self> {
+        Self::from_reader(BytesReader::from_bytes(data.to_vec()), model)
+    }
+
+    fn from_reader(mut reader: BytesReader, model: &GPT) -> Result<Self> {
         reader.magic(FILE_MAGIC)?;
         if reader.u32()? != FILE_VERSION {
             return Err(Error::new("Unsupported AdamW file version"));

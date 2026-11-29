@@ -22,6 +22,7 @@ pub mod gpt;
 pub mod inference;
 pub mod layer_norm;
 pub mod loss;
+pub mod checkpoint;
 pub mod monitor;
 pub mod ops;
 pub mod rng;
@@ -37,6 +38,7 @@ pub mod transformer;
 
 pub use attention::CausalSelfAttention;
 pub use backprop::GPTGradients;
+pub use checkpoint::CheckpointBundle;
 pub use data::{CorpusSplit, DataLoaderState, SequenceBatch, TextDataLoader};
 pub use streaming::{SequenceLoader, StreamingDataLoader};
 pub use embedding::Embedding;

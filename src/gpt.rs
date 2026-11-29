@@ -11,7 +11,7 @@ use crate::layer_norm::LayerNorm;
 use crate::loss::{cross_entropy, cross_entropy_backward};
 use crate::ops::linear;
 use crate::rng::Rng;
-use crate::serialize::{read_file, BytesWriter};
+use crate::serialize::{read_file, write_atomic, BytesReader, BytesWriter};
 use crate::tensor::Tensor;
 use crate::trace::{ActivationTrace, LayerTrace};
 use crate::transformer::TransformerBlock;
@@ -874,7 +874,7 @@ impl GPT {
         Ok(())
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.validate_parameters()?;
         let mut writer = BytesWriter::new();
         writer.bytes(FILE_MAGIC);
@@ -903,11 +903,22 @@ impl GPT {
         writer.tensor(self.final_norm.gamma());
         writer.tensor(self.final_norm.beta());
         writer.tensor(&self.output_weights);
-        writer.finish(path)
+        Ok(writer.into_bytes())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_atomic(path, &self.to_bytes()?)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let mut reader = read_file(path)?;
+        Self::from_reader(read_file(path)?)
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::from_reader(BytesReader::from_bytes(data.to_vec()))
+    }
+
+    fn from_reader(mut reader: BytesReader) -> Result<Self> {
         reader.magic(FILE_MAGIC)?;
         if reader.u32()? != FILE_VERSION {
             return Err(Error::new("Unsupported GPT file version"));

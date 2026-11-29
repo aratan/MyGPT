@@ -14,6 +14,10 @@ static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// The temporary file is created beside the destination, so the final rename
 /// stays on the same filesystem. The destination remains untouched if writing
 /// or syncing the temporary file fails.
+pub fn write_bytes_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    write_atomic(path, contents)
+}
+
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let mut atomic = AtomicFile::new(path)?;
     atomic
@@ -167,6 +171,10 @@ impl BytesWriter {
 
     pub fn finish(self, path: &Path) -> Result<()> {
         write_atomic(path, &self.buffer)
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buffer
     }
 }
 

@@ -6,7 +6,9 @@ use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
 use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
 use mini_gpt::rng::Rng;
-use mini_gpt::training_state::{load_training_state, save_training_state, TrainingState};
+use mini_gpt::checkpoint::CheckpointBundle;
+use mini_gpt::serialize::write_bytes_atomic;
+use mini_gpt::training_state::{load_training_state, TrainingState};
 use mini_gpt::{Error, Result, Tensor, TestTimeConfig, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -50,6 +52,10 @@ fn next_paths(resume: &Path) -> CheckpointPaths {
         .map(|value| format!(".{}", value.to_string_lossy()))
         .unwrap_or_default();
     derived_paths(&parent.join(format!("{stem}_next{extension}")))
+}
+
+fn bundle_path(model: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.ckpt", model.display()))
 }
 
 fn normalized_path(path: &str) -> String {
@@ -123,6 +129,8 @@ Registro y checkpoints:
 
 Los argumentos train/validation deben proporcionarse juntos y no combinarse con --corpus.
 Los checkpoints v2 guardan ambas rutas; los checkpoints v1 mantienen el modo legacy.
+El checkpoint se publica como <model>.ckpt (modelo + AdamW + datos) y luego se
+actualizan los ficheros separados como espejo; al reanudar se prefiere el bundle.
 Los rollbacks restauran el último checkpoint escrito en disco.
 Por defecto, al reanudar se crea *_next.bin."#
     );
@@ -286,13 +294,12 @@ impl Trainer {
         }
     }
 
-    /// Guarda un checkpoint compatible con la ruta CPU. En CUDA sincroniza
-    /// pesos y momentos una sola vez, fuera del bucle de entrenamiento.
-    fn save(&mut self, model_path: &Path, optimizer_path: &Path) -> Result<()> {
+    /// Serializa pesos y momentos para el checkpoint. En CUDA sincroniza una
+    /// sola vez, fuera del bucle de entrenamiento.
+    fn serialized(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
         match self {
             Self::Cpu { model, optimizer } => {
-                model.save(model_path)?;
-                optimizer.save(optimizer_path)
+                Ok((model.to_bytes()?, optimizer.to_bytes()?))
             }
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             Self::Cuda {
@@ -305,11 +312,42 @@ impl Trainer {
             } => {
                 model.copy_parameters_to_cpu(backend, host_model)?;
                 optimizer.export_to_adamw(backend, host_optimizer)?;
-                host_model.save(model_path)?;
-                host_optimizer.save(optimizer_path)
+                Ok((host_model.to_bytes()?, host_optimizer.to_bytes()?))
             }
         }
     }
+}
+
+/// Publica modelo, AdamW y estado en un único bundle atómico y, después,
+/// actualiza los ficheros separados como espejo de compatibilidad.
+fn write_checkpoint(
+    trainer: &mut Trainer,
+    output: &CheckpointPaths,
+    state: &TrainingState,
+) -> Result<()> {
+    let (model_bytes, optimizer_bytes) = trainer.serialized()?;
+    let bundle = CheckpointBundle::new(model_bytes, optimizer_bytes, state.to_bytes());
+    let path = bundle_path(&output.model);
+    bundle.save(&path)?;
+    let mut mirror_error = None;
+    for (mirror, bytes) in [
+        (&output.model, bundle.model()),
+        (&output.optimizer, bundle.optimizer()),
+        (&output.state, bundle.state()),
+    ] {
+        if let Err(error) = write_bytes_atomic(mirror, bytes) {
+            if mirror_error.is_none() {
+                mirror_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = mirror_error {
+        println!(
+            "  Aviso: bundle {} confirmado, pero un espejo no se pudo escribir: {error}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer> {
@@ -494,8 +532,21 @@ fn run() -> Result<()> {
     cli::require_output_file(&output.model, overwrite)?;
     cli::require_output_file(&output.optimizer, overwrite)?;
     cli::require_output_file(&output.state, overwrite)?;
+    cli::require_output_file(&bundle_path(&output.model), overwrite)?;
 
-    let previous = if is_resume && PathBuf::from(format!("{resume}.data")).exists() {
+    let resume_bundle = if is_resume {
+        let path = bundle_path(Path::new(&resume));
+        if path.exists() {
+            Some(CheckpointBundle::load(&path)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let previous = if let Some(bundle) = &resume_bundle {
+        Some(TrainingState::from_bytes(bundle.state())?)
+    } else if is_resume && PathBuf::from(format!("{resume}.data")).exists() {
         Some(load_training_state(Path::new(&format!("{resume}.data")))?)
     } else {
         if is_resume {
@@ -555,7 +606,10 @@ fn run() -> Result<()> {
 
     let tokenizer = mini_gpt::BpeTokenizer::load(Path::new(&tokenizer_path))?;
     let model = if is_resume {
-        GPT::load(Path::new(&resume))?
+        match &resume_bundle {
+            Some(bundle) => GPT::from_bytes(bundle.model())?,
+            None => GPT::load(Path::new(&resume))?,
+        }
     } else {
         GPT::new(
             tokenizer.vocab_size(),
@@ -578,15 +632,19 @@ fn run() -> Result<()> {
     }
 
     let optimizer = if is_resume {
-        let optimizer_path = cli::value(
-            &args,
-            "--optimizer",
-            &derived_paths(Path::new(&resume))
-                .optimizer
-                .to_string_lossy(),
-        )?;
-        cli::require_input_file(Path::new(&optimizer_path))?;
-        AdamW::load(Path::new(&optimizer_path), &model)?
+        if let Some(bundle) = &resume_bundle {
+            AdamW::from_bytes(bundle.optimizer(), &model)?
+        } else {
+            let optimizer_path = cli::value(
+                &args,
+                "--optimizer",
+                &derived_paths(Path::new(&resume))
+                    .optimizer
+                    .to_string_lossy(),
+            )?;
+            cli::require_input_file(Path::new(&optimizer_path))?;
+            AdamW::load(Path::new(&optimizer_path), &model)?
+        }
     } else {
         AdamW::new(&model, optimizer_config)?
     };
@@ -783,14 +841,27 @@ fn run() -> Result<()> {
                 } => {
                     println!("  ROLLBACK: {reason}. Nuevo learning rate: {learning_rate}");
                     training_config.learning_rate = learning_rate;
-                    if output.model.exists() && output.optimizer.exists() {
+                    let path = bundle_path(&output.model);
+                    let restored_set = if path.exists() {
+                        let bundle = CheckpointBundle::load(&path)?;
+                        let restored = GPT::from_bytes(bundle.model())?;
+                        let restored_optimizer = AdamW::from_bytes(bundle.optimizer(), &restored)?;
+                        let saved = TrainingState::from_bytes(bundle.state())?;
+                        Some((restored, restored_optimizer, Some(saved)))
+                    } else if output.model.exists() && output.optimizer.exists() {
                         let restored = GPT::load(&output.model)?;
-                        let mut restored_optimizer = AdamW::load(&output.optimizer, &restored)?;
+                        let restored_optimizer = AdamW::load(&output.optimizer, &restored)?;
+                        let saved = load_training_state(&output.state).ok();
+                        Some((restored, restored_optimizer, saved))
+                    } else {
+                        None
+                    };
+                    if let Some((restored, mut restored_optimizer, saved)) = restored_set {
                         restored_optimizer.set_learning_rate(learning_rate)?;
                         trainer = build_trainer(device, restored, restored_optimizer)?;
-                        println!("  Restaurado checkpoint seguro: {}", output.model.display());
-                        match load_training_state(&output.state) {
-                            Ok(saved) if same_dataset => {
+                        println!("  Restaurado checkpoint seguro: {}", path.display());
+                        match saved {
+                            Some(saved) if same_dataset => {
                                 loader.restore_state(&saved.loaders)?;
                                 processed_tokens = saved.processed_tokens;
                                 epoch = saved.epoch;
@@ -872,9 +943,9 @@ fn run() -> Result<()> {
             }
         }
         if save_every != 0 && completed % save_every == 0 {
-            trainer.save(&output.model, &output.optimizer)?;
-            save_training_state(
-                &output.state,
+            write_checkpoint(
+                &mut trainer,
+                &output,
                 &TrainingState {
                     corpus_path: normalized_path(&corpus_path),
                     validation_corpus_path: if validation_corpus_path.is_empty() { String::new() } else { normalized_path(&validation_corpus_path) },
@@ -884,16 +955,20 @@ fn run() -> Result<()> {
                     loaders: loader.state(),
                 },
             )?;
-            println!("  Checkpoint guardado en {}", output.model.display());
+            println!(
+                "  Checkpoint guardado en {} (bundle {})",
+                output.model.display(),
+                bundle_path(&output.model).display()
+            );
         }
     }
 
     if let Some(reason) = &stop_reason {
         println!("Parada anticipada: {reason}");
     }
-    trainer.save(&output.model, &output.optimizer)?;
-    save_training_state(
-        &output.state,
+    write_checkpoint(
+        &mut trainer,
+        &output,
         &TrainingState {
             corpus_path: normalized_path(&corpus_path),
             validation_corpus_path: if validation_corpus_path.is_empty() { String::new() } else { normalized_path(&validation_corpus_path) },
@@ -926,6 +1001,7 @@ fn run() -> Result<()> {
         session_tokens as f64 / elapsed.max(1.0e-9)
     );
     println!("Checkpoint final: {}", output.model.display());
+    println!("Bundle transaccional: {}", bundle_path(&output.model).display());
     println!("AdamW: {}", output.optimizer.display());
     println!("Datos: {}", output.state.display());
     Ok(())
