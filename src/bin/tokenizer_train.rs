@@ -89,6 +89,12 @@ fn run() -> mini_gpt::Result<()> {
         let split = split_corpus_utf8(&corpus, f64::from(validation_ratio))?;
         (split.training, split.validation)
     };
+    if training_text.is_empty() {
+        return Err(mini_gpt::Error::new("El split train está vacío"));
+    }
+    if explicit_splits && validation_text.is_empty() {
+        return Err(mini_gpt::Error::new("El split validation está vacío"));
+    }
     let total_bytes = training_text.len() + validation_text.len();
     println!("Corpus de entrenamiento: {train_path}");
     if explicit_splits {
