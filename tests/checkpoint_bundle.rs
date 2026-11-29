@@ -1,7 +1,7 @@
 use mini_gpt::adamw::{AdamW, AdamWConfig};
 use mini_gpt::checkpoint::CheckpointBundle;
 use mini_gpt::data::DataLoaderState;
-use mini_gpt::training_state::{LoaderState, TrainingState};
+use mini_gpt::training_state::{LoaderState, MemoryFingerprint, TrainingState};
 use mini_gpt::GPT;
 
 fn sample_state() -> TrainingState {
@@ -11,6 +11,11 @@ fn sample_state() -> TrainingState {
         tokenizer_path: "tokenizer.bpe".to_string(),
         epoch: 2,
         processed_tokens: 4096,
+        memory_fingerprint: Some(MemoryFingerprint {
+            training_sha256: [1u8; 32],
+            validation_sha256: [2u8; 32],
+            tokenizer_sha256: [3u8; 32],
+        }),
         loaders: LoaderState::Memory(DataLoaderState {
             training_order: vec![3, 1, 0, 2],
             validation_order: vec![1, 0],
