@@ -1,6 +1,8 @@
 use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
 use mini_gpt::cli;
-use mini_gpt::data::{ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader};
+use mini_gpt::data::{
+    ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader,
+};
 use mini_gpt::streaming::{SequenceLoader, StreamingDataLoader, DEFAULT_BLOCK_SIZE};
 use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
@@ -8,7 +10,9 @@ use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig}
 use mini_gpt::rng::Rng;
 use mini_gpt::checkpoint::CheckpointBundle;
 use mini_gpt::serialize::write_bytes_atomic;
-use mini_gpt::training_state::{load_training_state, LoaderState, MemoryFingerprint, TrainingState};
+use mini_gpt::training_state::{
+    load_training_state, LoaderState, MemoryFingerprint, TrainingState,
+};
 use mini_gpt::{Error, Result, Tensor, TestTimeConfig, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -739,14 +743,15 @@ fn run() -> Result<()> {
                     && normalized_path(&previous.validation_corpus_path)
                         == normalized_path(&validation_corpus_path))
             && normalized_path(&previous.tokenizer_path) == normalized_path(&tokenizer_path);
-        same_paths && match (&previous.loaders, &loader) {
-            (LoaderState::Memory(_), SequenceLoader::Memory(_)) => {
-                previous.memory_fingerprint.is_some()
-                    && previous.memory_fingerprint == current_memory_fingerprint
+        same_paths
+            && match (&previous.loaders, &loader) {
+                (LoaderState::Memory(_), SequenceLoader::Memory(_)) => {
+                    previous.memory_fingerprint.is_some()
+                        && previous.memory_fingerprint == current_memory_fingerprint
+                }
+                (LoaderState::Streaming { .. }, SequenceLoader::Streaming(_)) => true,
+                _ => false,
             }
-            (LoaderState::Streaming { .. }, SequenceLoader::Streaming(_)) => true,
-            _ => false,
-        }
     });
     // En memoria se exige identidad SHA-256 de train, validation y tokenizer.
     // Los estados v1-v3 no tienen fingerprint: se leen, pero no restauran cursores.
@@ -910,10 +915,13 @@ fn run() -> Result<()> {
                         trainer = build_trainer(device, restored, restored_optimizer)?;
                         println!("  Restaurado checkpoint seguro: {}", path.display());
                         match saved {
-                            Some(saved) if same_dataset
-                                && (matches!(&loader, SequenceLoader::Streaming(_))
-                                    || saved.memory_fingerprint.is_some()
-                                        && saved.memory_fingerprint == current_memory_fingerprint) => {
+                            Some(saved)
+                                if same_dataset
+                                    && (matches!(&loader, SequenceLoader::Streaming(_))
+                                        || (saved.memory_fingerprint.is_some()
+                                            && saved.memory_fingerprint
+                                                == current_memory_fingerprint)) =>
+                            {
                                 match loader.restore_state(&saved.loaders) {
                                     Ok(()) => {
                                         processed_tokens = saved.processed_tokens;
