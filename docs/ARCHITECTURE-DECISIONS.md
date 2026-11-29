@@ -1,5 +1,7 @@
 # Decisiones de arquitectura e interoperabilidad
 
+**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md) (HEAD `e8868f5`, 29-11-2026). Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
+
 **Estado:** propuesta arquitectónica aprobada para guiar el trabajo; los contratos y adaptadores descritos aquí no implican que ya estén implementados.
 **Ámbito:** rama `feature/cuda-training-state`, seguimiento en PR #19 e issues #20–#22.
 **Principio rector:** conservar y evolucionar el motor propio Rust/CUDA. Los formatos, datasets y modelos externos se conectan mediante adaptadores aislados; nunca se convierten en dependencias del motor de entrenamiento.
