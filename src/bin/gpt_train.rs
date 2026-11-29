@@ -113,7 +113,7 @@ Arquitectura, solo desde cero:
   --max-seq-len <N>             Defecto: 128; máximo: 256
 
 Optimización:
-  --lr <x>                     Defecto: 0.0003
+  --lr <x>                     Defecto: 0.0003; al reanudar solo se aplica si se indica
   --beta1 <x>                   Defecto: 0.9
   --beta2 <x>                   Defecto: 0.999
   --epsilon <x>                 Defecto: 1e-8
@@ -648,7 +648,7 @@ fn run() -> Result<()> {
         ));
     }
 
-    let optimizer = if is_resume {
+    let mut optimizer = if is_resume {
         if let Some(bundle) = &resume_bundle {
             AdamW::from_bytes(bundle.optimizer(), &model)?
         } else {
@@ -665,6 +665,11 @@ fn run() -> Result<()> {
     } else {
         AdamW::new(&model, optimizer_config)?
     };
+    // Al reanudar, el checkpoint aporta el learning rate guardado. Un --lr
+    // explícito debe poder cambiarlo para reproducir schedules por tramos.
+    if is_resume && cli::has(&args, "--lr") {
+        optimizer.set_learning_rate(optimizer_config.learning_rate)?;
+    }
 
     let cache_dir = cli::value(&args, "--cache-dir", "")?;
     let block_size = cli::size_value(&args, "--block-size", DEFAULT_BLOCK_SIZE, 1)?;
