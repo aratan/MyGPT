@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const CUDA_SUCCESS: c_int = 0;
@@ -37,6 +38,17 @@ pub struct CudaDeviceInfo {
     pub compute_minor: u32,
     pub total_memory_bytes: u64,
     pub driver_version: i32,
+}
+
+/// Snapshot de memoria CUDA. Los contadores active/pooled son locales al contexto;
+/// free/total son globales al dispositivo y pueden incluir otros procesos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaMemorySnapshot {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub active_bytes: usize,
+    pub pooled_bytes: usize,
+    pub peak_active_bytes: usize,
 }
 
 impl CudaDeviceInfo {
@@ -159,6 +171,8 @@ impl CudaRuntime {
                 raw: context,
                 pool: Mutex::new(HashMap::new()),
                 pooled_bytes: Mutex::new(0),
+                active_bytes: AtomicUsize::new(0),
+                peak_active_bytes: AtomicUsize::new(0),
             }),
             ordinal,
         })
@@ -177,9 +191,35 @@ struct ContextInner {
     /// Buffers libres indexados por tamaño exacto en bytes.
     pool: Mutex<HashMap<usize, Vec<u64>>>,
     pooled_bytes: Mutex<usize>,
+    active_bytes: AtomicUsize,
+    peak_active_bytes: AtomicUsize,
 }
 
 impl ContextInner {
+    fn record_allocation(&self, bytes: usize) {
+        let active = self.active_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let mut peak = self.peak_active_bytes.load(Ordering::Relaxed);
+        while active > peak {
+            match self.peak_active_bytes.compare_exchange_weak(
+                peak,
+                active,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => peak = observed,
+            }
+        }
+    }
+
+    fn record_release(&self, bytes: usize) {
+        let _ = self.active_bytes.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |active| Some(active.saturating_sub(bytes)),
+        );
+    }
+
     fn take_pooled(&self, bytes: usize) -> Option<u64> {
         let mut pool = self.pool.lock().ok()?;
         let pointer = pool.get_mut(&bytes)?.pop()?;
@@ -250,6 +290,7 @@ impl CudaContext {
             .ok_or_else(|| Error::new("Tamaño de buffer CUDA fuera de rango"))?;
         self.inner.make_current()?;
         if let Some(pointer) = self.inner.take_pooled(bytes) {
+            self.inner.record_allocation(bytes);
             return Ok(CudaBuffer {
                 pointer,
                 len,
@@ -264,6 +305,7 @@ impl CudaContext {
         if pointer == 0 {
             return Err(Error::new("CUDA devolvió un puntero de dispositivo nulo"));
         }
+        self.inner.record_allocation(bytes);
         Ok(CudaBuffer {
             pointer,
             len,
@@ -293,6 +335,7 @@ impl CudaContext {
             }
             pointer
         };
+        self.inner.record_allocation(bytes);
         Ok(CudaBf16Buffer {
             pointer,
             len,
@@ -319,6 +362,24 @@ impl CudaContext {
     /// Bytes retenidos actualmente por la caché de buffers del contexto.
     pub fn pooled_bytes(&self) -> usize {
         self.inner.pooled_bytes.lock().map_or(0, |pooled| *pooled)
+    }
+
+    /// Consulta memoria global del dispositivo y contabilidad local del contexto.
+    pub fn memory_snapshot(&self) -> Result<CudaMemorySnapshot> {
+        self.inner.make_current()?;
+        let mut free_bytes = 0usize;
+        let mut total_bytes = 0usize;
+        check_cuda(
+            unsafe { (self.inner.api.mem_get_info)(&mut free_bytes, &mut total_bytes) },
+            "cuMemGetInfo_v2",
+        )?;
+        Ok(CudaMemorySnapshot {
+            free_bytes: free_bytes as u64,
+            total_bytes: total_bytes as u64,
+            active_bytes: self.inner.active_bytes.load(Ordering::Relaxed),
+            pooled_bytes: self.pooled_bytes(),
+            peak_active_bytes: self.inner.peak_active_bytes.load(Ordering::Relaxed),
+        })
     }
 
     /// Espera a que termine todo el trabajo del contexto actual.
@@ -517,6 +578,7 @@ impl CudaBf16Buffer {
 impl Drop for CudaBf16Buffer {
     fn drop(&mut self) {
         let bytes = self.len * std::mem::size_of::<u16>();
+        self.context.record_release(bytes);
         if self.context.make_current().is_ok() && self.context.recycle(self.pointer, bytes) {
             return;
         }
@@ -534,6 +596,7 @@ impl Drop for CudaBuffer {
         // contexto para evitar cuMemAlloc/cuMemFree en cada operación; si el
         // pool está lleno, se libera de verdad.
         let bytes = self.len * std::mem::size_of::<f32>();
+        self.context.record_release(bytes);
         if self.context.make_current().is_ok() && self.context.recycle(self.pointer, bytes) {
             return;
         }
@@ -579,6 +642,7 @@ type CuContextSetCurrent = unsafe extern "C" fn(*mut c_void) -> c_int;
 type CuContextSynchronize = unsafe extern "C" fn() -> c_int;
 type CuMemAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
 type CuMemFree = unsafe extern "C" fn(u64) -> c_int;
+type CuMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> c_int;
 type CuMemcpyHtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
 type CuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
 type CuMemcpyDtoD = unsafe extern "C" fn(u64, u64, usize) -> c_int;
@@ -618,6 +682,7 @@ struct DriverApi {
     context_synchronize: CuContextSynchronize,
     mem_alloc: CuMemAlloc,
     mem_free: CuMemFree,
+    mem_get_info: CuMemGetInfo,
     memcpy_htod: CuMemcpyHtoD,
     memcpy_dtoh: CuMemcpyDtoH,
     memcpy_dtod: CuMemcpyDtoD,
@@ -647,6 +712,7 @@ impl DriverApi {
             context_synchronize: library.symbol("cuCtxSynchronize")?,
             mem_alloc: library.symbol("cuMemAlloc_v2")?,
             mem_free: library.symbol("cuMemFree_v2")?,
+            mem_get_info: library.symbol("cuMemGetInfo_v2")?,
             memcpy_htod: library.symbol("cuMemcpyHtoD_v2")?,
             memcpy_dtoh: library.symbol("cuMemcpyDtoH_v2")?,
             memcpy_dtod: library.symbol("cuMemcpyDtoD_v2")?,
@@ -685,6 +751,29 @@ mod tests {
         drop(reused);
         let different = context.allocate_f32(257).unwrap();
         assert_ne!(different.pointer, first_pointer);
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn memory_snapshot_tracks_live_and_pooled_context_bytes() {
+        let runtime = match super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let context = runtime.create_context(0).unwrap();
+        let before = context.memory_snapshot().unwrap();
+        let bytes = 123_457 * std::mem::size_of::<f32>();
+        let buffer = context.allocate_f32(123_457).unwrap();
+        let live = context.memory_snapshot().unwrap();
+        assert_eq!(live.active_bytes, before.active_bytes + bytes);
+        assert!(live.peak_active_bytes >= live.active_bytes);
+        assert!(live.total_bytes >= live.free_bytes);
+        drop(buffer);
+        let pooled = context.memory_snapshot().unwrap();
+        assert_eq!(pooled.active_bytes, before.active_bytes);
+        assert!(pooled.pooled_bytes >= before.pooled_bytes);
+        assert!(pooled.peak_active_bytes >= live.active_bytes);
     }
 
     #[test]
