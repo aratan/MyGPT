@@ -825,12 +825,31 @@ impl StreamingDataLoader {
         if cache_path.exists() {
             match open_cache(&cache_path, tokenizer_path, tokenizer, seq_len, true) {
                 Ok((_, header)) => {
+                    let source_bytes = std::fs::metadata(source)
+                        .map_err(|error| {
+                            Error::new(format!(
+                                "No se puede inspeccionar el corpus {}: {error}",
+                                source.display()
+                            ))
+                        })?
+                        .len();
+                    // El nombre de caché depende de la ruta, no del contenido.
+                    // Comparar también el fingerprint real evita reutilizar datos
+                    // obsoletos cuando el corpus cambia conservando ruta y tamaño.
+                    let source_matches = header.source_bytes == source_bytes
+                        && header.source_sha256 == sha256::file_digest(source)?;
+                    if source_matches {
+                        println!(
+                            "Caché reutilizada: {} ({} registros)",
+                            cache_path.display(),
+                            header.record_count
+                        );
+                        return Ok((cache_path, header));
+                    }
                     println!(
-                        "Caché reutilizada: {} ({} registros)",
-                        cache_path.display(),
-                        header.record_count
+                        "Caché obsoleta: el contenido de {} ha cambiado; se reconstruye",
+                        source.display()
                     );
-                    return Ok((cache_path, header));
                 }
                 Err(error) => {
                     println!(
