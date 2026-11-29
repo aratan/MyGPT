@@ -9,7 +9,7 @@ use mini_gpt::rng::Rng;
 use mini_gpt::checkpoint::CheckpointBundle;
 use mini_gpt::serialize::write_bytes_atomic;
 use mini_gpt::training_state::{load_training_state, LoaderState, MemoryFingerprint, TrainingState};
-use mini_gpt::{sha256, Error, Result, Tensor, TestTimeConfig, GPT};
+use mini_gpt::{Error, Result, Tensor, TestTimeConfig, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
