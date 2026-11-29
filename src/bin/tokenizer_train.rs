@@ -5,18 +5,26 @@ use std::path::Path;
 
 fn print_help() {
     println!(
-        "tokenizer_train - Entrena Byte-Level BPE\n\n\
-         Uso: tokenizer_train --train-corpus <train> --validation-corpus <validation> [opciones]\n\n\
-           --train-corpus <ruta> Split oficial train; --validation-corpus <ruta> Split oficial validation; --corpus <ruta>          Corpus único legacy con split interno\n\
-           --vocab-size <N>         Vocabulario máximo (defecto: 2048)\n\
-           --output <ruta>          Vocabulario de salida (defecto: tokenizer.bpe)\n\
-           --validation-ratio <x>   Fracción reservada, no usada para BPE (defecto: 0.1; 0 desactiva)\n\
-           --progress-every <N>     Mostrar progreso cada N merges (defecto: 25)\n\
-           --overwrite             Autoriza sobrescribir la salida\n\
-           --help                  Muestra esta ayuda"
+        r#"tokenizer_train - Entrena Byte-Level BPE
+
+Uso:
+  tokenizer_train --train-corpus <train> --validation-corpus <validation> [opciones]
+  Compatibilidad legacy: tokenizer_train --corpus <archivo> [opciones]
+
+Datos:
+  --train-corpus <ruta>        Split oficial train (junto a validation)
+  --validation-corpus <ruta>   Split oficial validation
+  --corpus <ruta>              Corpus único legacy con split interno
+  --validation-ratio <x>       Fracción interna legacy reservada (defecto: 0.1; 0 desactiva)
+  --vocab-size <N>             Vocabulario máximo (defecto: 2048)
+  --output <ruta>              Vocabulario de salida (defecto: tokenizer.bpe)
+  --progress-every <N>         Mostrar progreso cada N merges (defecto: 25)
+  --overwrite                  Autoriza sobrescribir la salida
+  --help                       Muestra esta ayuda
+
+Con splits explícitos, BPE aprende merges solo de train; validation se usa únicamente para comprobar encode/decode y métricas."#
     );
 }
-
 fn nonempty_lines(text: &str) -> usize {
     text.lines().filter(|line| !line.is_empty()).count()
 }
