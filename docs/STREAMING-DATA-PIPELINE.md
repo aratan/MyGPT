@@ -55,14 +55,17 @@ No se aceptará una caché solo por ruta/tamaño/mtime: se requiere identidad de
 
 ### 4.1 Fuentes JSONL
 
-Además de texto plano, el constructor de caché acepta JSONL. La detección es por extensión (`.jsonl` o `.json`) y no cambia el formato de caché ni el cargador: el adaptador solo extrae el texto antes de codificar.
+JSONL se procesa como adaptador de importación dentro de la caché y el loader streaming existentes. La detección de formato sigue siendo por extensión (`.jsonl` o `.json`); el selector de texto es explícito y no se infiere.
 
-- Cada línea no vacía debe ser un objeto JSON con un campo `text` de tipo cadena. Si falta, está duplicado o no es una cadena, la construcción falla indicando el número de línea.
-- Los demás campos se validan como JSON y se descartan, incluidos objetos y arrays anidados.
-- Los textos se concatenan en orden con un salto de línea, equivalente a un corpus de texto con un documento por línea.
-- Se admiten los escapes JSON estándar (`\"`, `\\`, `\n`, `\t`, `\uXXXX` y pares sustitutos). Un carácter de control sin escapar falla sin publicar caché.
-- El SHA-256 y `source_bytes` de la cabecera se calculan sobre el archivo JSONL crudo, de modo que la invalidación por contenido sigue funcionando aunque el texto extraído sea idéntico.
-- JSONL exige `--cache-dir`: el camino en memoria no interpreta JSON y `gpt_train` lo rechaza con un error explícito. `tokenizer_train` todavía no lee JSONL; gzip y Parquet no están soportados.
+- Dependencia de borde: `serde_json = 1.0.154`, fijada en `Cargo.toml` y `Cargo.lock`; licencia MIT o Apache-2.0. El parser artesanal anterior se sustituye por `serde_json`.
+- En `gpt_train`, una fuente JSONL requiere `--cache-dir` y `--jsonl-text-field` con un JSON Pointer RFC 6901, por ejemplo `/text` o `/message/content`.
+- Cada línea debe contener un valor JSON cuyo selector resuelva a una cadena. JSON inválido, UTF-8 inválido, campo ausente, tipo incorrecto y línea vacía fallan con ruta/split y número de línea.
+- El límite máximo por registro es 8 MiB. Se aplica mientras se acumula cada línea, no después de cargar el archivo completo.
+- Se conserva el orden de los registros y se añade un LF tras cada texto proyectado. No se descartan líneas vacías ni se normalizan campos.
+- El SHA-256 y `source_bytes` siguen cubriendo los bytes JSONL originales. El nombre/identidad de caché incorpora versión del lector y selector, por lo que cambiar el campo invalida la caché y el estado reanudable.
+- Train y validation conservan cachés independientes y usan el mismo tokenizer/pipeline existente. No se crea un segundo loader ni un formato de caché.
+- `tokenizer_train` todavía consume texto plano; entrenar BPE directamente desde JSONL queda fuera de esta integración y debe resolverse antes de anunciar soporte JSONL completo para el flujo de preparación del tokenizer.
+
 
 ## 5. Etapa C: cargador por bloques
 
