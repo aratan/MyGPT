@@ -284,16 +284,21 @@ fn parse_pointer(pointer: &str) -> io::Result<Vec<String>> {
 }
 
 fn select_pointer<'a>(value: &'a Value, segments: &[String]) -> Option<&'a Value> {
-    segments.iter().try_fold(value, |current, segment| match current {
-        Value::Object(object) => object.get(segment),
-        Value::Array(array) => {
-            if segment == "-" || (segment.len() > 1 && segment.starts_with('0')) {
-                return None;
+    segments
+        .iter()
+        .try_fold(value, |current, segment| match current {
+            Value::Object(object) => object.get(segment),
+            Value::Array(array) => {
+                if segment == "-" || (segment.len() > 1 && segment.starts_with('0')) {
+                    return None;
+                }
+                segment
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| array.get(index))
             }
-            segment.parse::<usize>().ok().and_then(|index| array.get(index))
-        }
-        _ => None,
-    })
+            _ => None,
+        })
 }
 
 fn json_type(value: &Value) -> &'static str {
@@ -314,10 +319,17 @@ mod tests {
     #[test]
     fn extracts_simple_and_nested_json_pointers() {
         let simple = JsonlTextSelector::new("/text").unwrap();
-        assert_eq!(simple.extract(br#"{"text":"hola"}"#, "train", 1, true).unwrap(), "hola");
+        assert_eq!(
+            simple
+                .extract(br#"{"text":"hola"}"#, "train", 1, true)
+                .unwrap(),
+            "hola"
+        );
         let nested = JsonlTextSelector::new("/message/content").unwrap();
         assert_eq!(
-            nested.extract(br#"{"message":{"content":"hola"}}"#, "validation", 4, false).unwrap(),
+            nested
+                .extract(br#"{"message":{"content":"hola"}}"#, "validation", 4, false)
+                .unwrap(),
             "hola"
         );
     }
@@ -326,7 +338,9 @@ mod tests {
     fn decodes_pointer_escapes_and_array_indices() {
         let selector = JsonlTextSelector::new("/items/0/a~1b~0c").unwrap();
         assert_eq!(
-            selector.extract(br#"{"items":[{"a/b~c":"ok"}]}"#, "train", 1, true).unwrap(),
+            selector
+                .extract(br#"{"items":[{"a/b~c":"ok"}]}"#, "train", 1, true)
+                .unwrap(),
             "ok"
         );
     }
@@ -334,13 +348,41 @@ mod tests {
     #[test]
     fn rejects_invalid_json_utf8_blank_lines_missing_fields_and_wrong_types() {
         let selector = JsonlTextSelector::new("/text").unwrap();
-        assert!(selector.extract(b"{invalid}", "train", 7, false).unwrap_err().to_string().contains("línea 7"));
-        assert!(selector.extract(&[0xff], "train", 8, false).unwrap_err().to_string().contains("UTF-8 inválido"));
-        assert!(selector.extract(b"  ", "train", 9, false).unwrap_err().to_string().contains("línea vacía"));
-        assert!(selector.extract(br#"{"other":"x"}"#, "train", 10, false).unwrap_err().to_string().contains("no existe"));
-        assert!(selector.extract(br#"{"text":42}"#, "train", 11, false).unwrap_err().to_string().contains("debe ser una cadena"));
-        assert!(selector.extract(br#"[{"text":"no es objeto"}]"#, "train", 12, false).unwrap_err().to_string().contains("debe ser un objeto JSON"));
-        assert!(selector.extract(br#"{ "text":"a","text":"b"}"#, "train", 13, false).unwrap_err().to_string().contains("clave duplicada"));
+        assert!(selector
+            .extract(b"{invalid}", "train", 7, false)
+            .unwrap_err()
+            .to_string()
+            .contains("línea 7"));
+        assert!(selector
+            .extract(&[0xff], "train", 8, false)
+            .unwrap_err()
+            .to_string()
+            .contains("UTF-8 inválido"));
+        assert!(selector
+            .extract(b"  ", "train", 9, false)
+            .unwrap_err()
+            .to_string()
+            .contains("línea vacía"));
+        assert!(selector
+            .extract(br#"{"other":"x"}"#, "train", 10, false)
+            .unwrap_err()
+            .to_string()
+            .contains("no existe"));
+        assert!(selector
+            .extract(br#"{"text":42}"#, "train", 11, false)
+            .unwrap_err()
+            .to_string()
+            .contains("debe ser una cadena"));
+        assert!(selector
+            .extract(br#"[{"text":"no es objeto"}]"#, "train", 12, false)
+            .unwrap_err()
+            .to_string()
+            .contains("debe ser un objeto JSON"));
+        assert!(selector
+            .extract(br#"{ "text":"a","text":"b"}"#, "train", 13, false)
+            .unwrap_err()
+            .to_string()
+            .contains("clave duplicada"));
     }
 
     #[test]
