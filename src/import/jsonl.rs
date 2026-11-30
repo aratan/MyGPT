@@ -530,12 +530,8 @@ mod reader_tests {
     fn reader_streams_nested_records_with_one_lf_separator() {
         let input = br#"{"message":{"content":"uno"}}
 {"message":{"content":"dos"}}"#;
-        let mut reader = JsonlTextReader::new(
-            Cursor::new(input),
-            "train",
-            "/message/content",
-        )
-        .unwrap();
+        let mut reader =
+            JsonlTextReader::new(Cursor::new(input), "train", "/message/content").unwrap();
         let mut output = String::new();
         reader.read_to_string(&mut output).unwrap();
         assert_eq!(output, "uno\ndos\n");
@@ -552,12 +548,12 @@ mod reader_tests {
         assert!(error.to_string().contains("línea 2"));
 
         let large = format!("{{\"text\":\"{}\"}}", "x".repeat(MAX_LINE_BYTES));
-        let mut reader = JsonlTextReader::new(
-            Cursor::new(large.into_bytes()),
-            "train",
-            "/text",
-        )
-        .unwrap();
-        assert!(reader.read_to_end(&mut output).unwrap_err().to_string().contains("supera"));
+        let mut reader =
+            JsonlTextReader::new(Cursor::new(large.into_bytes()), "train", "/text").unwrap();
+        assert!(reader
+            .read_to_end(&mut output)
+            .unwrap_err()
+            .to_string()
+            .contains("supera"));
     }
 }
