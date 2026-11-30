@@ -88,7 +88,7 @@ Un checkpoint lógico debe identificar una generación completa e incluir manifi
 
 - Sin dependencias de Python ni frameworks externos de ML como motor.
 - Preferir implementación Rust propia cuando el alcance sea razonable y la carga de mantenimiento esté justificada.
-- Se permiten crates Rust pequeños y específicos solo tras revisar licencia, mantenimiento, seguridad, coste de compilación y aislamiento. `serde_json 1.0.154` es la dependencia de borde para JSONL; no se filtra al núcleo.
+- Se permiten crates Rust pequeños y específicos solo tras revisar licencia, mantenimiento, seguridad, coste de compilación y aislamiento. `serde_json 1.0.154` es el parser JSONL y `serde 1.0.229` aporta el visitor que rechaza claves duplicadas; ambas dependencias quedan en el borde y no se filtran al núcleo.
 - No implementar simultáneamente texto, JSONL, CSV, Parquet, Arrow, streaming distribuido y multimodal. Priorizar por necesidad y pruebas.
 - No añadir abstracciones genéricas vacías ni traits que no tengan al menos una implementación real y un consumidor claro.
 
