@@ -598,7 +598,8 @@ El monitor está activo por defecto y se puede ajustar o desactivar:
 | `--embedding-dim`, `--num-heads`, `--num-layers`, `--mlp-hidden-dim` | `256/4/4/1024` | Arquitectura (solo desde cero) |
 | `--max-seq-len` | `128` | Longitud máxima (≤ 256) |
 | `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización; al reanudar, `--lr` solo se aplica si se indica |
-| `--device` | `cpu` | `auto`, `cpu` o `cuda` |\n| `--dtype` | `fp32` | `fp32` o `bf16` (BF16 solo CUDA; al reanudar, vuelve a indicarlo) |
+| `--device` | `cpu` | `auto`, `cpu` o `cuda` |
+| `--dtype` | `fp32` | `fp32` o `bf16` (BF16 solo CUDA; al reanudar, vuelve a indicarlo) |
 | `--train-ttc-cycles` | `1` | Profundidad recurrente máxima muestreada por batch |
 | `--loss-sigma`, `--grad-limit` | `4.0/10.0` | Umbrales del monitor |
 | `--min-entropy-ratio`, `--early-stop-patience`, `--max-rollbacks` | `0.05/3/3` | Parada de emergencia |
@@ -673,7 +674,8 @@ Cómputo extra en inferencia (profundidad recurrente, mismos pesos):
 | Opción | Defecto | Descripción |
 |---|---|---|
 | `--model`, `--tokenizer` | obligatorios | Checkpoint y vocabulario |
-| `--device` | `cpu` | `auto`, `cpu` o `cuda`; los análisis y la traza usan la referencia CPU |\n| `--dtype` | `fp32` | `fp32` o `bf16` para inferencia CUDA |
+| `--device` | `cpu` | `auto`, `cpu` o `cuda`; los análisis y la traza usan la referencia CPU |
+| `--dtype` | `fp32` | `fp32` o `bf16` para inferencia CUDA |
 | `--mode` | `chat` | `chat` o `completion` |
 | `--strategy` | `greedy` | `greedy` o `sampling` |
 | `--temperature` | `1.0` | Temperatura de muestreo |
