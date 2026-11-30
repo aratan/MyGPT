@@ -74,7 +74,7 @@ impl JsonlTextSelector {
                 split,
                 &self.pointer,
                 line_number,
-                "cada registro debe ser un objeto JSON",
+        assert!(selector.extract(br#"[{"text":"no es objeto"}]"#, "train", 12, false).unwrap_err().to_string().contains("debe ser un objeto JSON"));
             ));
         }
         let selected = select_pointer(&value, &self.segments).ok_or_else(|| {
