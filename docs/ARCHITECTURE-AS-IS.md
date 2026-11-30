@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-30  
 **Rama auditada:** `feat/cuda-bf16-training-final`  
-**HEAD de código auditado:** `7a6eb741e9567b4a851945b8684b49f8ceea6642`  
+**HEAD de código auditado:** `3cf30d10b68da141569ec6640210936bc34b9653`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría distingue las capacidades implementadas de los formatos y contratos todavía propuestos.
 
 ## 1. Resumen ejecutivo
