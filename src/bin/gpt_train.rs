@@ -110,8 +110,8 @@ Desde cero:
   gpt_train --train-corpus <train> --validation-corpus <validation> --tokenizer <bpe> [opciones]
   Compatibilidad legacy: --corpus <archivo> (split interno 90/10)
 
-Reanudar:
-  gpt_train --resume <checkpoint> --steps <N> [opciones]
+Reanudar (acepta el modelo o su bundle .ckpt):
+  gpt_train --resume <model.bin|model.bin.ckpt> --steps <N> [opciones]
 
 Datos:
              --corpus <ruta>              Corpus único legacy; split interno 90/10
@@ -1179,6 +1179,7 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{normalize_resume_path, progress_after_restore};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn resume_accepts_bundle_path_and_normalizes_to_model_path() {
