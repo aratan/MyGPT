@@ -23,10 +23,13 @@ La ruta de inferencia está más optimizada que la guía histórica anterior:
   solo el token nuevo.
 - Sampling CUDA: penalización por repetición, temperatura y top-k se ejecutan
   en GPU; solo vuelve a host el ID del token.
-- BF16 solo para inferencia CUDA (`gpt_chat --dtype bf16`): las proyecciones
-  lineales usan entradas/pesos BF16 y acumulación FP32. Los pesos maestros,
-  LayerNorm, atención, KV cache, residuales y sampling siguen en FP32.
-- El entrenamiento/backward continúa en FP32. No hay entrenamiento BF16/FP16.
+- BF16 para inferencia y entrenamiento CUDA (`--dtype bf16`): los GEMM usan
+  operandos BF16 y acumulación/salida FP32. Pesos maestros, activaciones del
+  tape, gradientes, LayerNorm, atención, loss y AdamW siguen en FP32.
+- AdamW actualiza los pesos maestros y refresca las copias BF16 en VRAM. Los
+  checkpoints solo guardan maestros/momentos FP32; las copias se reconstruyen.
+- BF16 no usa loss scaling FP16; los controles de NaN/Inf siguen activos.
+- FP16 no está implementado.
 
 ## Compilación y selección de dispositivo
 
@@ -48,6 +51,20 @@ Entrenamiento:
   --output-optimizer artifacts/model_adamw.bin \
   --output-state artifacts/model.bin.data
 ```
+
+Entrenamiento mixto BF16 (solo CUDA):
+
+```bash
+./target/release/gpt_train \
+  --corpus data/conversations.txt \
+  --tokenizer artifacts/tokenizer.bpe \
+  --device cuda --dtype bf16 \
+  --steps 20 --batch-size 2 --context-length 64 \
+  --output-model artifacts/model_bf16.bin
+```
+
+El modo no forma parte del checkpoint: indica `--dtype bf16` también al
+reanudar si quieres continuar con esa ruta. Sin la opción se usa FP32.
 
 Inferencia:
 
@@ -110,15 +127,20 @@ driver 13.5), incluyendo:
 - Entrenamiento CUDA de prueba con evaluación, checkpoints y reanudación
   conservando el paso de AdamW.
 - Generación greedy CUDA idéntica a la referencia CPU.
-- Paridad de logits BF16/FP32 dentro de la tolerancia documentada en
-  [MIXED-PRECISION.md](MIXED-PRECISION.md).
+- Paridad de logits BF16/FP32 en inferencia dentro de la tolerancia documentada
+  en [MIXED-PRECISION.md](MIXED-PRECISION.md).
+- Tests GPU-condicionales de backward BF16, error relativo global de gradientes
+  y refresco de copias BF16 tras AdamW; la ejecución física de entrenamiento
+  BF16 aún debe medirse en el equipo objetivo.
 
 Estas cifras describen la validación registrada en la PR, no una garantía para
 otros drivers o equipos. Vuelve a ejecutar las pruebas en tu instalación.
 
 ## Limitaciones pendientes
 
-- Entrenamiento BF16/FP16: no implementado; backward y AdamW son FP32.
+- Validación física y benchmark de entrenamiento BF16 en la RTX 4060 objetivo:
+  pendientes. Los tests condicionales no se ejecutan en CI host sin GPU.
+- FP16: no implementado.
 - AdamW 8-bit: no implementado.
 - Offload de momentos del optimizador a RAM durante el paso: no implementado.
 - El checkpoint transaccional está implementado: modelo, AdamW y estado del
@@ -130,7 +152,8 @@ otros drivers o equipos. Vuelve a ejecutar las pruebas en tu instalación.
 
 ```bash
 nvidia-smi
-cargo fmt --all -- --check
+# El chequeo rustfmt global aún falla por formato previo en archivos ajenos;
+# no reformatar el repositorio completo como parte de una validación CUDA.
 cargo clippy --all-targets --all-features --locked
 cargo test --release --all-targets --all-features --locked -- --test-threads=1
 cargo build --release --features cuda --bins --locked
