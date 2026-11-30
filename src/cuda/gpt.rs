@@ -36,8 +36,8 @@ impl CudaGPT {
         Self::from_cpu_with_precision(backend, model, false)
     }
 
-    /// `bf16` mantiene los pesos maestros FP32 y crea copias BF16 para las
-    /// proyecciones de inferencia. El backward no admite este modo.
+    /// `bf16` mantiene los maestros FP32 y crea copias BF16 para los GEMM.
+    /// Forward/backward usan operandos BF16 con acumulación y gradientes FP32.
     pub fn from_cpu_with_precision(backend: &CudaBackend, model: &GPT, bf16: bool) -> Result<Self> {
         let embedding = model.embedding();
         let blocks = model
