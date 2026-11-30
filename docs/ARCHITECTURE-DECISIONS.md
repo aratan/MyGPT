@@ -1,9 +1,9 @@
 # Decisiones de arquitectura e interoperabilidad
 
-**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `fix/jsonl-import-contract` (PR #28 contra la rama de integración). Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
+**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `feature/cuda-training-state` tras integrar PR #28. Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
 
 **Estado:** propuesta arquitectónica aprobada para guiar el trabajo; los contratos y adaptadores descritos aquí no implican que ya estén implementados.
-**Ámbito:** rama de integración `feature/cuda-training-state` (PR #19) y adaptador JSONL `fix/jsonl-import-contract` (PR #28), seguimiento en issues #20–#27.
+**Ámbito:** rama de integración `feature/cuda-training-state` (PR #19) y adaptador JSONL integrado por PR #28, seguimiento en issues #20–#27.
 **Principio rector:** conservar y evolucionar el motor propio Rust/CUDA. Los formatos, datasets y modelos externos se conectan mediante adaptadores aislados; nunca se convierten en dependencias del motor de entrenamiento.
 
 ## 1. Objetivos y límites
@@ -131,7 +131,7 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 2 | Issue #26 | **Completada** — fingerprints SHA-256 y TrainingState v4 |
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
 | 4 | Issue #21 | **Completada** — contrato mínimo de datasets aprobado |
-| 5 | Issue #27 / PR #28 | **Implementación en validación CI** — JSONL incremental con selector JSON Pointer y caché compartida |
+| 5 | Issue #27 / PR #28 | **Integrado** — JSONL incremental en `gpt_train`; queda `tokenizer_train` JSONL directo |
 | 6 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
 | 7 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
 
