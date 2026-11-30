@@ -1,6 +1,6 @@
 # Contrato de datasets y pipeline de importación
 
-**Estado:** contrato aprobado como base; texto plano implementado y JSONL integrado parcialmente en `gpt_train` streaming. El manifiesto persistente y JSONL directo en `tokenizer_train` siguen pendientes.  
+**Estado:** contrato aprobado como base; texto plano y JSONL implementados en `gpt_train` y `tokenizer_train`. El manifiesto persistente de dataset/split sigue pendiente.  
 **Fecha:** 2026-11-30  
 **Ámbito:** MyGPT Rust, independiente del modelo GPT y del backend CPU/CUDA.
 
@@ -84,7 +84,8 @@ El dataset no depende de GPT, de dimensiones del modelo ni de CUDA. El tokenizad
 - El parser es `serde_json 1.0.154`, aislado en `src/import/jsonl.rs`; no hay parser JSON propio.
 - El fingerprint SHA-256 cubre los bytes originales. La identidad de caché incorpora la versión del lector y el JSON Pointer, invalidándose al cambiar cualquiera de ellos.
 - JSONL usa el mismo `build_cache`, `RecordSink`, `AtomicFile` y `StreamingDataLoader`; no hay loader ni formato duplicado.
-- `tokenizer_train` aún no proyecta JSONL; el alcance implementado cubre el entrenamiento con tokenizer BPE ya existente.
+- `gpt_train` y `tokenizer_train` reutilizan `JsonlTextSelector`/`JsonlTextReader`; no hay parser paralelo.
+- `tokenizer_train` admite `--max-train-bytes` mediante dos pasadas sobre el flujo proyectado, con memoria acotada al presupuesto y a una línea. Con presupuesto `0`, materializa el texto extraído igual que el camino de texto plano.
 
 ## 5. Splits y prevención de fugas
 
@@ -185,4 +186,4 @@ Cada etapa debe aterrizar en PR independiente, sin implementar todos los formato
 
 Implementado: texto UTF-8, splits explícitos, guardas contra archivos duplicados, BPE propio, caché streaming por split, loader por bloques, fingerprints SHA-256 y lector JSONL para `gpt_train`. No implementado: manifiesto persistente común, JSONL directo en `tokenizer_train` y normalización genérica versionada.
 
-**Siguiente paso recomendado:** implementar el manifiesto persistente de dataset/split y extender `tokenizer_train` para proyectar JSONL directamente a BPE. El lector JSONL de `gpt_train` ya está integrado con la caché streaming; no reimplementar esa ruta ni tocar GPT/CUDA.
+**Siguiente paso recomendado:** diseñar el manifiesto persistente de dataset/split (procedencia, licencia, revisión, esquema y hashes). Los dos CLIs ya consumen el mismo adaptador JSONL; no reimplementar esa ruta ni tocar GPT/CUDA.
