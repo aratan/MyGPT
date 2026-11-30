@@ -1,7 +1,7 @@
 # Auditoría de arquitectura AS-IS de MyGPT
 
 **Fecha:** 2026-11-30  
-**Rama auditada:** `feature/cuda-training-state`  
+**Rama auditada:** `feat/cuda-bf16-training-current`  
 **HEAD de código auditado:** `83a34b566140512fc248ea25c415f678f5492918`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría distingue las capacidades implementadas de los formatos y contratos todavía propuestos.
 
