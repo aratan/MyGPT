@@ -614,7 +614,7 @@ fn jsonl_nested_selector_reuses_the_existing_streaming_loader() {
     for path in [&fixture.train_path, &fixture.validation_path] {
         let source = std::fs::read(path).unwrap();
         let mut projected = String::new();
-        for (index, line) in source.split(|byte| *byte == b'\\n').enumerate() {
+        for (index, line) in source.split(|byte| *byte == b'\n').enumerate() {
             if line.is_empty() {
                 continue;
             }
@@ -625,9 +625,9 @@ fn jsonl_nested_selector_reuses_the_existing_streaming_loader() {
             };
             let value: serde_json::Value = serde_json::from_slice(line).unwrap();
             let text = value["text"].as_str().unwrap();
-            projected.push_str("{\\"message\\":{\\"content\\":");
+            projected.push_str("{\"message\":{\"content\":);
             projected.push_str(&serde_json::to_string(text).unwrap());
-            projected.push_str("}}\\n");
+            projected.push_str("}}\n");
         }
         std::fs::write(path, projected).unwrap();
     }
