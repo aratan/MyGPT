@@ -554,6 +554,57 @@ mod tests {
     }
 
     #[test]
+    fn cuda_bf16_optimizer_refreshes_weight_copies_after_adamw_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let pristine = GPT::new(32, 8, 2, 1, 16, 8, 11, 1.0e-5).unwrap();
+        let mut gpu_model =
+            CudaGPT::from_cpu_with_precision(&backend, &pristine, true).unwrap();
+        let mut optimizer = CudaOptimizerState::new(&backend, &gpu_model).unwrap();
+        let config = AdamWConfig {
+            learning_rate: 0.001,
+            beta1: 0.9,
+            beta2: 0.999,
+            epsilon: 1.0e-8,
+            weight_decay: 0.01,
+        };
+        let tokens = [1u32, 4, 7, 2, 9];
+        gpu_model.zero_grad(&backend).unwrap();
+        gpu_model
+            .backward(&backend, &tokens, 1, tokens.len(), &tokens, None)
+            .unwrap();
+        optimizer.step(&backend, &mut gpu_model, config).unwrap();
+        assert_eq!(optimizer.step_count(), 1);
+
+        let mut updated_host = pristine;
+        gpu_model
+            .copy_parameters_to_cpu(&backend, &mut updated_host)
+            .unwrap();
+        let rebuilt = CudaGPT::from_cpu_with_precision(&backend, &updated_host, true).unwrap();
+        let actual = gpu_model
+            .forward(&backend, &tokens, 1, tokens.len())
+            .unwrap();
+        let expected = rebuilt
+            .forward(&backend, &tokens, 1, tokens.len())
+            .unwrap();
+        let actual = backend.to_host(&actual).unwrap();
+        let expected = backend.to_host(&expected).unwrap();
+        let maximum_difference = actual
+            .data()
+            .iter()
+            .zip(expected.data())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            maximum_difference < 1.0e-5,
+            "las copias BF16 quedaron obsoletas tras AdamW: {maximum_difference}"
+        );
+    }
+
+    #[test]
     fn cuda_training_reduces_loss_when_cuda_is_available() {
         let runtime = match CudaRuntime::discover() {
             Ok(runtime) => runtime,
