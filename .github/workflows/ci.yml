@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, fix/jsonl-import-contract]
+    branches: [main]
   pull_request:
 
 jobs:
@@ -13,8 +13,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Generate and inspect lockfile (temporary)
-        run: cargo generate-lockfile && cat Cargo.lock
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked
       - name: Tests
