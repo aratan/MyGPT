@@ -1,7 +1,7 @@
 # Contrato de datasets y pipeline de importación
 
-**Estado:** especificación mínima propuesta; no implica que todos los adaptadores estén implementados.  
-**Fecha:** 2026-11-29  
+**Estado:** contrato aprobado como base; texto plano implementado y JSONL integrado parcialmente en `gpt_train` streaming. El manifiesto persistente y JSONL directo en `tokenizer_train` siguen pendientes.  
+**Fecha:** 2026-11-30  
 **Ámbito:** MyGPT Rust, independiente del modelo GPT y del backend CPU/CUDA.
 
 ## 1. Decisión arquitectónica
@@ -17,7 +17,7 @@ Se conservan los componentes existentes:
 - `StreamingDataLoader` consume cachés tokenizadas por split y bloques.
 - `BpeTokenizer` sigue siendo el primer tokenizador.
 
-No se introduce todavía una jerarquía genérica de traits ni un tipo dinámico universal de `Sample`. La abstracción de lectura se implementará cuando exista un segundo formato real (JSONL) y fixtures que prueben ambos caminos.
+No se introduce todavía una jerarquía genérica de traits ni un tipo dinámico universal de `Sample`. El adaptador JSONL ya es el segundo formato real y comparte el pipeline de caché/tokenización. No se introduce una jerarquía genérica de traits: solo se generalizará si un tercer formato lo exige.
 
 ## 2. Contrato persistente
 
@@ -78,8 +78,8 @@ El dataset no depende de GPT, de dimensiones del modelo ni de CUDA. El tokenizad
 
 - Detección por extensión `.jsonl` o `.json`; el selector se configura explícitamente mediante `--jsonl-text-field`.
 - El selector usa JSON Pointer RFC 6901, por ejemplo `/text` o `/message/content`.
-- Cada línea no vacía debe ser JSON válido y el valor seleccionado debe ser una cadena UTF-8.
-- Las líneas vacías, campos ausentes, tipos incorrectos, UTF-8 inválido y registros de más de 8 MiB producen error con split/ruta y línea; no se omiten registros.
+- Cada línea debe contener un objeto JSON válido y el valor seleccionado debe ser una cadena UTF-8.
+- Las líneas vacías, objetos JSON inválidos, campos ausentes, tipos incorrectos, UTF-8 inválido y registros de más de 8 MiB producen error con split/ruta y línea; no se omiten registros. La CLI requiere `--cache-dir` para esta ruta.
 - Se conserva el orden y se añade un LF entre registros proyectados.
 - El parser es `serde_json 1.0.154`, aislado en `src/import/jsonl.rs`; no hay parser JSON propio.
 - El fingerprint SHA-256 cubre los bytes originales. La identidad de caché incorpora la versión del lector y el JSON Pointer, invalidándose al cambiar cualquiera de ellos.
