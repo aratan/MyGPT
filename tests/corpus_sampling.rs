@@ -108,6 +108,22 @@ fn tokenizer_train_accepts_nested_jsonl_and_bounded_sampling() {
     std::fs::write(&train, train_record).unwrap();
     std::fs::write(&validation, validation_record).unwrap();
 
+    let missing_selector = Command::new(env!("CARGO_BIN_EXE_tokenizer_train"))
+        .args([
+            "--train-corpus",
+            train.to_str().unwrap(),
+            "--validation-corpus",
+            validation.to_str().unwrap(),
+            "--vocab-size",
+            "260",
+            "--output",
+            output.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_selector.status.success());
+    assert!(String::from_utf8_lossy(&missing_selector.stderr).contains("--jsonl-text-field"));
+
     let result = Command::new(env!("CARGO_BIN_EXE_tokenizer_train"))
         .args([
             "--train-corpus",
