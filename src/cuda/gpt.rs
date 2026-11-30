@@ -220,7 +220,11 @@ impl CudaGPT {
             &self.final_norm_beta,
             self.epsilon,
         )?;
-        Ok((backend.linear(&features, &self.output_weights)?, cycles))
+        let logits = match &self.output_weights_bf16 {
+            Some(weights) => backend.linear_bf16(&features, weights)?,
+            None => backend.linear(&features, &self.output_weights)?,
+        };
+        Ok((logits, cycles))
     }
 
     /// Número de tensores de parámetros (y de gradientes residentes).
@@ -1022,6 +1026,30 @@ mod tests {
         assert!(
             full_maximum < 0.1,
             "diferencia BF16/FP32 en forward completo: {full_maximum}"
+        );
+
+        let test_time = TestTimeConfig {
+            extra_cycles: 2,
+            halt_tolerance: 0.0,
+        };
+        let (fp32_ttc, fp32_cycles) = fp32_model
+            .forward_with_test_time(&backend, &tokens, 1, tokens.len(), test_time)
+            .unwrap();
+        let (bf16_ttc, bf16_cycles) = bf16_model
+            .forward_with_test_time(&backend, &tokens, 1, tokens.len(), test_time)
+            .unwrap();
+        assert_eq!(bf16_cycles, fp32_cycles);
+        let fp32_ttc = backend.to_host(&fp32_ttc).unwrap();
+        let bf16_ttc = backend.to_host(&bf16_ttc).unwrap();
+        let ttc_maximum = fp32_ttc
+            .data()
+            .iter()
+            .zip(bf16_ttc.data())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            ttc_maximum < 0.1,
+            "diferencia BF16/FP32 en forward TTC: {ttc_maximum}"
         );
 
         let mut fp32_cache = fp32_model.new_kv_cache(&backend, 1).unwrap();
