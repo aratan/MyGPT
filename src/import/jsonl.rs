@@ -44,7 +44,7 @@ impl JsonlTextSelector {
         if line.last() == Some(&b'\\r') {
             line = &line[..line.len() - 1];
         }
-        if line.iter().all(u8::is_ascii_whitespace) {
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             return Err(record_error(
                 split,
                 &self.pointer,
