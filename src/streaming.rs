@@ -960,12 +960,10 @@ impl StreamingDataLoader {
         seed: u32,
         jsonl_text_pointer: &str,
     ) -> Result<Self> {
-        if (is_jsonl_source(training_source) || is_jsonl_source(validation_source))
-            && JsonlTextSelector::new(jsonl_text_pointer).is_err()
-        {
-            return Err(Error::new(
-                "Selector JSONL inválido: usa un JSON Pointer RFC 6901, por ejemplo /text o /message/content",
-            ));
+        if is_jsonl_source(training_source) || is_jsonl_source(validation_source) {
+            JsonlTextSelector::new(jsonl_text_pointer).map_err(|error| {
+                Error::new(format!("Selector JSONL inválido: {error}"))
+            })?;
         }
         if seq_len == 0 || batch_size == 0 || block_size == 0 {
             return Err(Error::new(
