@@ -48,7 +48,7 @@ Contrato conceptual mínimo:
 - `SampleReader`: lectura incremental y errores explícitos; el lector no carga obligatoriamente el dataset entero en RAM.
 - `DatasetAdapter`: convierte un formato de origen a los registros internos sin modificar los datos originales.
 
-Primera implementación: texto plano y JSONL. JSONL ya entra por `serde_json` desde un selector JSON Pointer configurable, con lectura incremental y caché streaming existente; `tokenizer_train` todavía no importa JSONL directamente. Parquet/Arrow se evalúan después de disponer de un caso real, medir coste y elegir una implementación Rust mantenible. La compatibilidad con Hugging Face Datasets se entiende inicialmente como lectura de exportaciones/formatos soportados, no como dependencia de su runtime Python.
+Primera implementación: texto plano y JSONL. JSONL entra por `serde_json` desde un selector JSON Pointer configurable, con lectura incremental y caché streaming compartida por `gpt_train` y `tokenizer_train`; este último puede muestrear el flujo proyectado sin materializar el corpus completo. Parquet/Arrow se evalúan después de disponer de un caso real, medir coste y elegir una implementación Rust mantenible. La compatibilidad con Hugging Face Datasets se entiende inicialmente como lectura de exportaciones/formatos soportados, no como dependencia de su runtime Python.
 
 ### 3.2 Tokenizadores
 
@@ -132,7 +132,7 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
 | 4 | Issue #21 | **Completada** — contrato mínimo de datasets aprobado |
 | 5 | Issue #27 / PR #28–#31 | **Completada y fusionada** — JSONL compartido por `gpt_train` y `tokenizer_train`, claves duplicadas rechazadas y muestreo BPE de flujo |
-| 6 | PR #19 / PR #34 | Snapshot de memoria implementado; BF16 GEMM/backward/AdamW refresh implementados en PR #34; faltan mediciones físicas RAM/VRAM y validación BF16 en GPU |
+| 6 | PR #19 | Snapshot de memoria implementado; falta correlacionar mediciones RAM/VRAM con `nvidia-smi` y desglosar picos por fase |
 | 7 | PR #32 | **Integrado** — cache de handles `CUfunction` por módulo; pendiente medir impacto en host y GPU |
 | 8 | PR #33 | Draft — atención shared-memory causal/KV; pendiente paridad física y benchmark |
 | 9 | PR #34 | Draft — GEMM/backward BF16 y refresco tras AdamW; pendiente validación física |
