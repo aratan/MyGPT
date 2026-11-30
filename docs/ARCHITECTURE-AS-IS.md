@@ -1,13 +1,13 @@
 # Auditoría de arquitectura AS-IS de MyGPT
 
 **Fecha:** 2026-11-30  
-**Rama auditada:** `feature/cuda-training-state`  
-**HEAD auditado:** `5852aa291cce20f35d269c1571c4852dba28ed83`  
-**Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría describe el código existente; no atribuye soporte a adaptadores que todavía no existen.
+**Rama auditada:** `fix/jsonl-import-contract`  
+**HEAD de código auditado:** `ff41a5e5cbdccdd2bd10ef7707bade8e1f85dced`  
+**Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría distingue las capacidades implementadas de los formatos y contratos todavía propuestos.
 
 ## 1. Resumen ejecutivo
 
-MyGPT es un motor GPT propio en Rust, sin dependencias externas en `Cargo.toml`, con backend CPU y backend CUDA opcional para Linux. Incluye entrenamiento GPT, BPE byte-level, generación, caché/loader streaming y checkpoints transaccionales.
+MyGPT es un motor GPT propio en Rust, con backend CPU y backend CUDA opcional para Linux. Mantiene una dependencia de formato aislada (`serde_json`) para importar JSONL; el núcleo ML no depende de frameworks externos. Incluye entrenamiento GPT, BPE byte-level, generación, importación JSONL mediante `serde_json` aislado, caché/loader streaming y checkpoints transaccionales.
 
 No es todavía un framework genérico de entrenamiento de modelos externos. El contrato de datos es principalmente texto convertido a IDs BPE y secuencias `u32`; el modelo es la arquitectura GPT propia. No hay un importador general de pesos Safetensors/GGUF ni un runtime de modelos de embeddings semánticos externos.
 
@@ -21,8 +21,9 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 | Operaciones/autograd manual | `src/ops.rs`, `src/backprop.rs` | Backward implementado en Rust |
 | Modelo | `src/gpt.rs`, `src/embedding.rs`, `src/attention.rs`, `src/transformer.rs` | GPT propio; vocabulario y parámetros ligados al modelo |
 | Tokenizador | `src/tokenizer.rs` | Byte-level BPE, formato binario propio `MINIGPTB` |
+| Importación | `src/import/jsonl.rs` | Selector JSON Pointer, parser `serde_json`, errores por split/línea y límite 8 MiB |
 | Loader en memoria | `src/data.rs` | Materializa texto, IDs y secuencias |
-| Loader streaming | `src/streaming.rs` | Caché tokenizada por split y bloques; RAM acotada al bloque activo |
+| Loader streaming | `src/streaming.rs` | Caché tokenizada por split y bloques; acepta texto plano y JSONL con selector explícito; RAM acotada por bloque y línea JSONL (8 MiB máx.) |
 | Estado de entrenamiento | `src/training_state.rs` | Versiones v1-v4; cursor/RNG, fingerprints SHA-256 en memoria y metadatos de loader |
 | Checkpoint | `src/checkpoint.rs`, `src/serialize.rs` | Bundle modelo + AdamW + loader, checksums SHA-256 y publicación atómica |
 | Optimizador CPU | `src/adamw.rs` | AdamW FP32, clipping y serialización propia |
@@ -33,7 +34,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 
 ## 3. Dependencias y límites de plataforma
 
-- `Cargo.toml` no declara crates externos en `[dependencies]`.
+- `Cargo.toml` declara `serde_json = 1.0.154` como dependencia de borde para JSONL; no se filtra al núcleo tensorial, GPT ni CUDA.
 - La feature `cuda` es opcional; `src/lib.rs` limita CUDA a Linux.
 - CUDA Driver API se carga dinámicamente; NVRTC compila los kernels y cuBLAS realiza operaciones matriciales.
 - El host, los loaders, la serialización, el modelo y los optimizadores están escritos en Rust. Los kernels del dispositivo son código CUDA compilado por NVRTC; por tanto, “todo Rust” no describe literalmente el código que ejecuta la GPU.
@@ -81,11 +82,11 @@ CI comprueba calidad, tests y compilación en host, pero no certifica ejecución
 
 **Pendiente:** ejecutar entrenamiento físico y contrastar el snapshot con `nvidia-smi`; todavía no existe un desglose por fase ni por categoría de buffer. No inferir rendimiento ni pico total de VRAM por un build verde.
 
-### P2 — Contrato de dataset limitado a texto
+### P2 — Descriptor persistente de dataset pendiente
 
-Texto/UTF-8 y caché tokenizada son el camino implementado. JSONL, Parquet, Arrow, audio, imagen y multimodal no son adaptadores existentes.
+Texto/UTF-8 y JSONL están implementados en el pipeline streaming. JSONL usa `serde_json`, selector JSON Pointer y fingerprint de bytes originales. `tokenizer_train` aún no consume JSONL directamente. Parquet, Arrow, audio, imagen y multimodal no están implementados.
 
-**Evolución mínima:** descriptor de dataset/split y lector incremental de registros; implementar primero texto y JSONL con fixtures, procedencia, licencia, hashes y transformaciones versionadas.
+**Evolución mínima:** descriptor persistente de dataset/split, procedencia/licencia y transformaciones versionadas; extender el adaptador JSONL a `tokenizer_train` sin cargar el corpus completo.
 
 ### P2 — Interoperabilidad de pesos/modelos no implementada
 
@@ -114,7 +115,7 @@ No introducir simultáneamente todos los formatos. Cada adaptador debe tener un 
 | Prioridad | Trabajo | Criterio de salida |
 |---|---|---|
 | 1 | Fingerprints para loader en memoria y TrainingState v4 | **Completado** — issue #26 cerrada; CI verde |
-| 2 | DatasetDescriptor y SampleReader mínimo | Texto/JSONL reproducibles, splits preservados |
+| 2 | DatasetDescriptor persistente | Procedencia/licencia, revisión, esquema y splits versionados; JSONL ya entra en `gpt_train` |
 | 3 | Contrato de tokenizer y metadata | Incompatibilidad de vocabulario/IDs rechazada |
 | 4 | Auditoría de memoria y BF16 de entrenamiento | Instrumentación inicial implementada; medición física y desglose por fase pendientes |
 | 5 | Importador de contenedor para una arquitectura | Tensores completos, nombres/formas/dtypes validados |
@@ -127,6 +128,7 @@ No introducir simultáneamente todos los formatos. Cada adaptador debe tener un 
 - `src/data.rs`: `SequenceBatch`, `TextDataLoader`, `DataLoaderState`.
 - `src/streaming.rs`: caché, `CacheIdentity`, `StreamingDataLoader`.
 - `src/tokenizer.rs`: BPE y formato tokenizer.
+- `src/import/jsonl.rs`: proyección de registros JSONL mediante JSON Pointer.
 - `src/gpt.rs`, `src/transformer.rs`: arquitectura del modelo.
 - `src/checkpoint.rs`, `src/training_state.rs`: persistencia y reanudación.
 - `src/cuda/*.rs`: backend GPU.

@@ -1,7 +1,7 @@
 # Contrato de datasets y pipeline de importación
 
-**Estado:** especificación mínima propuesta; no implica que todos los adaptadores estén implementados.  
-**Fecha:** 2026-11-29  
+**Estado:** contrato aprobado como base; texto plano implementado y JSONL integrado parcialmente en `gpt_train` streaming. El manifiesto persistente y JSONL directo en `tokenizer_train` siguen pendientes.  
+**Fecha:** 2026-11-30  
 **Ámbito:** MyGPT Rust, independiente del modelo GPT y del backend CPU/CUDA.
 
 ## 1. Decisión arquitectónica
@@ -17,7 +17,7 @@ Se conservan los componentes existentes:
 - `StreamingDataLoader` consume cachés tokenizadas por split y bloques.
 - `BpeTokenizer` sigue siendo el primer tokenizador.
 
-No se introduce todavía una jerarquía genérica de traits ni un tipo dinámico universal de `Sample`. La abstracción de lectura se implementará cuando exista un segundo formato real (JSONL) y fixtures que prueben ambos caminos.
+No se introduce todavía una jerarquía genérica de traits ni un tipo dinámico universal de `Sample`. El adaptador JSONL ya es el segundo formato real y comparte el pipeline de caché/tokenización. No se introduce una jerarquía genérica de traits: solo se generalizará si un tercer formato lo exige.
 
 ## 2. Contrato persistente
 
@@ -68,22 +68,23 @@ El dataset no depende de GPT, de dimensiones del modelo ni de CUDA. El tokenizad
 | Formato | Estado | Primera decisión |
 |---|---|---|
 | Texto UTF-8 plano | Implementado | Un archivo por split; BPE propio; memoria o caché streaming |
-| JSONL UTF-8 | Siguiente adaptador | Un objeto JSON por línea; ruta del campo de texto configurada explícitamente |
+| JSONL UTF-8 | Implementado en `gpt_train` streaming | `serde_json`, selector JSON Pointer explícito, límite 8 MiB y caché por split |
 | CSV | Diferido | Solo si hay un dataset real que lo requiera; definir dialecto/codificación antes |
 | Parquet / Arrow | Diferido | Evaluar tamaño, acceso columnar y coste de dependencias Rust antes de elegir |
 | Hugging Face Datasets | Parcial por exportación | Consumir archivos exportados soportados; no depender del runtime Python |
 | Imagen/audio/video | Fuera del primer alcance | Diseñar un descriptor multimodal cuando exista un consumidor concreto |
 
-### JSONL: reglas propuestas
+### JSONL: reglas implementadas
 
-- Una línea no vacía representa un registro JSON.
-- El usuario configura el campo o ruta que contiene texto; no inferir automáticamente campos por nombre.
-- Campo ausente, tipo distinto de string o JSON inválido produce error con número de línea.
-- No concatenar campos ni registros por defecto.
-- Metadatos de cada registro pueden conservarse en la capa de lectura, pero el primer adaptador solo proyecta el campo de texto al tokenizer.
-- El lector debe ser incremental y no cargar el archivo completo.
-
-No añadir un parser JSON hasta aprobar la dependencia o implementar un parser mínimo justificado. La decisión debe documentar licencia, mantenimiento, superficie de seguridad y coste.
+- Detección por extensión `.jsonl` o `.json`; el selector se configura explícitamente mediante `--jsonl-text-field`.
+- El selector usa JSON Pointer RFC 6901, por ejemplo `/text` o `/message/content`.
+- Cada línea debe contener un objeto JSON válido y el valor seleccionado debe ser una cadena UTF-8.
+- Las líneas vacías, objetos JSON inválidos, campos ausentes, tipos incorrectos, UTF-8 inválido y registros de más de 8 MiB producen error con split/ruta y línea; no se omiten registros. La CLI requiere `--cache-dir` para esta ruta.
+- Se conserva el orden y se añade un LF entre registros proyectados.
+- El parser es `serde_json 1.0.154`, aislado en `src/import/jsonl.rs`; no hay parser JSON propio.
+- El fingerprint SHA-256 cubre los bytes originales. La identidad de caché incorpora la versión del lector y el JSON Pointer, invalidándose al cambiar cualquiera de ellos.
+- JSONL usa el mismo `build_cache`, `RecordSink`, `AtomicFile` y `StreamingDataLoader`; no hay loader ni formato duplicado.
+- `tokenizer_train` aún no proyecta JSONL; el alcance implementado cubre el entrenamiento con tokenizer BPE ya existente.
 
 ## 5. Splits y prevención de fugas
 
@@ -146,9 +147,9 @@ No convertir errores de formato en registros vacíos ni continuar descartando mu
 ## 9. Plan de implementación por etapas
 
 1. **Manifiesto y validación:** parser/serialización versionada del descriptor, hashes y validación de rutas. Sin alterar el entrenamiento.
-2. **JSONL mínimo:** lector incremental con selector de campo, errores por línea y fixtures pequeños.
+2. **JSONL mínimo:** **implementado en `gpt_train` streaming**; selector configurable, límites por línea y fixtures negativos.
 3. **Normalización versionada:** solo operaciones explícitas y reproducibles; no añadir limpieza automática genérica.
-4. **Integración con tokenizer:** conectar texto/JSONL a BPE y a la caché streaming existente.
+4. **Integración con tokenizer:** JSONL conecta con BPE y caché streaming; `tokenizer_train` aún necesita el adaptador para preparar vocabularios directamente desde JSONL.
 5. **Pruebas de aislamiento:** asegurar que train alimenta el tokenizer/modelo y validation/test solo evaluación.
 6. **Matriz de rendimiento:** comparar memoria y streaming en el mismo fixture y medir RSS/throughput antes de ampliar formatos.
 
@@ -182,6 +183,6 @@ Cada etapa debe aterrizar en PR independiente, sin implementar todos los formato
 
 ## 12. Estado actual y siguiente decisión
 
-Implementado: texto UTF-8, splits explícitos, guardas contra archivos duplicados, BPE propio, caché streaming por split, loader por bloques y fingerprints SHA-256. No implementado: manifiesto persistente común, lector JSONL y normalización genérica versionada.
+Implementado: texto UTF-8, splits explícitos, guardas contra archivos duplicados, BPE propio, caché streaming por split, loader por bloques, fingerprints SHA-256 y lector JSONL para `gpt_train`. No implementado: manifiesto persistente común, JSONL directo en `tokenizer_train` y normalización genérica versionada.
 
-**Siguiente paso recomendado:** aprobar este contrato y crear el manifiesto mínimo más un lector JSONL como adaptador aislado. No tocar el modelo ni CUDA para esa implementación.
+**Siguiente paso recomendado:** implementar el manifiesto persistente de dataset/split y extender `tokenizer_train` para proyectar JSONL directamente a BPE. El lector JSONL de `gpt_train` ya está integrado con la caché streaming; no reimplementar esa ruta ni tocar GPT/CUDA.
