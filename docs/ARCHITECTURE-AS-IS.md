@@ -7,7 +7,7 @@
 
 ## 1. Resumen ejecutivo
 
-MyGPT es un motor GPT propio en Rust, sin dependencias externas en `Cargo.toml`, con backend CPU y backend CUDA opcional para Linux. Incluye entrenamiento GPT, BPE byte-level, generación, importación JSONL mediante `serde_json` aislado, caché/loader streaming y checkpoints transaccionales.
+MyGPT es un motor GPT propio en Rust, con backend CPU y backend CUDA opcional para Linux. Mantiene una dependencia de formato aislada (`serde_json`) para importar JSONL; el núcleo ML no depende de frameworks externos. Incluye entrenamiento GPT, BPE byte-level, generación, importación JSONL mediante `serde_json` aislado, caché/loader streaming y checkpoints transaccionales.
 
 No es todavía un framework genérico de entrenamiento de modelos externos. El contrato de datos es principalmente texto convertido a IDs BPE y secuencias `u32`; el modelo es la arquitectura GPT propia. No hay un importador general de pesos Safetensors/GGUF ni un runtime de modelos de embeddings semánticos externos.
 
