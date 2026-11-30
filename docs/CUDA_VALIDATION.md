@@ -3,6 +3,16 @@
 Este documento separa lo que demuestra GitHub Actions de lo que debe probarse
 en una GPU física.
 
+## Prueba de atención compartida (PR #33)
+
+La ruta nueva de atención causal/cacheada requiere validación física en GPU. En una máquina con driver NVIDIA y NVRTC:
+
+```bash
+cargo test --features cuda shared_attention_matches_reference_for_non_power_of_two_lengths -- --nocapture
+```
+
+La prueba compara ambos kernels con una referencia CPU, incluye longitudes no potencia de dos y debe ejecutarse antes de retirar los kernels de referencia. El fallback para secuencias mayores de 6144 permanece activo.
+
 ## 1. Qué valida cada entorno
 
 | Entorno | Qué demuestra | Qué no demuestra |
