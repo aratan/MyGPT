@@ -6,6 +6,7 @@ use mini_gpt::data::{
 use mini_gpt::streaming::{
     is_jsonl_source, SequenceLoader, StreamingDataLoader, DEFAULT_BLOCK_SIZE,
 };
+use mini_gpt::import::jsonl::DEFAULT_TEXT_POINTER;
 use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
 use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
@@ -474,6 +475,7 @@ fn run() -> Result<()> {
             "--validation-corpus",
             "--cache-dir",
             "--block-size",
+            "--jsonl-text-field",
             "--tokenizer",
             "--resume",
             "--steps",
@@ -687,13 +689,31 @@ fn run() -> Result<()> {
 
     let cache_dir = cli::value(&args, "--cache-dir", "")?;
     let block_size = cli::size_value(&args, "--block-size", DEFAULT_BLOCK_SIZE, 1)?;
+    let jsonl_text_pointer = cli::value(&args, "--jsonl-text-field", "")?;
+    let uses_jsonl = is_jsonl_source(Path::new(&corpus_path))
+        || is_jsonl_source(Path::new(&validation_corpus_path));
+    if uses_jsonl && jsonl_text_pointer.is_empty() {
+        return Err(Error::new(
+            "Las fuentes JSONL requieren --jsonl-text-field con un JSON Pointer, por ejemplo /text o /message/content",
+        ));
+    }
+    if !uses_jsonl && !jsonl_text_pointer.is_empty() {
+        return Err(Error::new(
+            "--jsonl-text-field solo se puede usar con fuentes .jsonl o .json",
+        ));
+    }
+    let jsonl_text_pointer = if jsonl_text_pointer.is_empty() {
+        DEFAULT_TEXT_POINTER
+    } else {
+        jsonl_text_pointer.as_str()
+    };
     let mut loader = if !cache_dir.is_empty() {
         if validation_corpus_path.is_empty() {
             return Err(Error::new(
                 "--cache-dir requiere --train-corpus y --validation-corpus; --corpus legacy se divide en memoria",
             ));
         }
-        SequenceLoader::Streaming(StreamingDataLoader::open_or_build(
+        SequenceLoader::Streaming(StreamingDataLoader::open_or_build_with_jsonl_selector(
             Path::new(&cache_dir),
             Path::new(&corpus_path),
             Path::new(&validation_corpus_path),
@@ -703,6 +723,7 @@ fn run() -> Result<()> {
             batch_size,
             block_size,
             seed,
+            jsonl_text_pointer,
         )?)
     } else {
         if is_jsonl_source(Path::new(&corpus_path))
