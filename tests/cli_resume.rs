@@ -164,4 +164,22 @@ fn cli_resumes_from_bundle_without_legacy_sidecars() {
         next_state.is_file(),
         "resume did not publish the next loader state"
     );
+
+    run(
+        Command::new(env!("CARGO_BIN_EXE_gpt_chat")).args([
+            "--model",
+            next_model.to_str().unwrap(),
+            "--tokenizer",
+            tokenizer.to_str().unwrap(),
+            "--device",
+            "cpu",
+            "--mode",
+            "completion",
+            "--prompt",
+            "hola",
+            "--max-tokens",
+            "2",
+        ]),
+        "CPU inference from resumed model",
+    );
 }
