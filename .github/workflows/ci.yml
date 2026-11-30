@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, perf/cuda-attention-shared-softmax]
   pull_request:
 
 jobs:
