@@ -8,9 +8,10 @@
 use super::{
     dynamic, ContextInner, CudaBf16Buffer, CudaBuffer, CudaContext, CudaStream, Error, Result,
 };
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const NVRTC_SUCCESS: c_int = 0;
 
@@ -135,9 +136,29 @@ impl NvrtcApi {
 }
 
 /// Módulo PTX cargado en un contexto CUDA.
+fn cached_function_handle(
+    cache: &Mutex<HashMap<String, usize>>,
+    name: &str,
+    lookup: impl FnOnce() -> Result<NonNull<c_void>>,
+) -> Result<NonNull<c_void>> {
+    let mut functions = cache
+        .lock()
+        .map_err(|_| Error::new("Cache de funciones CUDA envenenada"))?;
+    if let Some(&pointer) = functions.get(name) {
+        return NonNull::new(pointer as *mut c_void)
+            .ok_or_else(|| Error::new("Cache CUDA contiene una función nula"));
+    }
+    let function = lookup()?;
+    functions.insert(name.to_owned(), function.as_ptr() as usize);
+    Ok(function)
+}
+
 pub struct CudaKernelModule {
     context: Arc<ContextInner>,
     module: NonNull<c_void>,
+    // CUfunction permanece válido mientras viva el módulo; evita repetir
+    // cuModuleGetFunction en cada operación y cada capa del modelo.
+    functions: Mutex<HashMap<String, usize>>,
     _nvrtc: NvrtcApi,
 }
 
@@ -170,6 +191,7 @@ impl CudaKernelModule {
         Ok(Self {
             context: Arc::clone(&context.inner),
             module,
+            functions: Mutex::new(HashMap::new()),
             _nvrtc: nvrtc,
         })
     }
@@ -1713,21 +1735,24 @@ impl CudaKernelModule {
     }
 
     pub fn function<'module>(&'module self, name: &str) -> Result<CudaKernel<'module>> {
-        let name = CString::new(name).map_err(|_| Error::new("Nombre de kernel inválido"))?;
-        self.context.make_current()?;
-        let mut raw_function = std::ptr::null_mut();
-        check_cuda(
-            unsafe {
-                (self.context.api.module_get_function)(
-                    &mut raw_function,
-                    self.module.as_ptr(),
-                    name.as_ptr(),
-                )
-            },
-            "cuModuleGetFunction",
-        )?;
-        let function = NonNull::new(raw_function)
-            .ok_or_else(|| Error::new("CUDA devolvió una función de kernel nula"))?;
+        let function = cached_function_handle(&self.functions, name, || {
+            let c_name =
+                CString::new(name).map_err(|_| Error::new("Nombre de kernel inválido"))?;
+            self.context.make_current()?;
+            let mut raw_function = std::ptr::null_mut();
+            check_cuda(
+                unsafe {
+                    (self.context.api.module_get_function)(
+                        &mut raw_function,
+                        self.module.as_ptr(),
+                        c_name.as_ptr(),
+                    )
+                },
+                "cuModuleGetFunction",
+            )?;
+            NonNull::new(raw_function)
+                .ok_or_else(|| Error::new("CUDA devolvió una función de kernel nula"))
+        })?;
         Ok(CudaKernel {
             module: self,
             function,
@@ -2643,5 +2668,31 @@ mod tests {
         assert!(!valid_architecture("sm_89"));
         assert!(!valid_architecture("compute_"));
         assert!(!valid_architecture("compute_8x"));
+    }
+}
+
+
+#[cfg(test)]
+mod function_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn resolves_each_kernel_name_once_per_module() {
+        let cache = Mutex::new(HashMap::new());
+        let lookups = AtomicUsize::new(0);
+        let first = cached_function_handle(&cache, "example_kernel", || {
+            lookups.fetch_add(1, Ordering::SeqCst);
+            Ok(NonNull::new(1usize as *mut c_void).unwrap())
+        })
+        .unwrap();
+        let second = cached_function_handle(&cache, "example_kernel", || {
+            lookups.fetch_add(1, Ordering::SeqCst);
+            Ok(NonNull::new(2usize as *mut c_void).unwrap())
+        })
+        .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
     }
 }
