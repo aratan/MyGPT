@@ -66,6 +66,14 @@ JSONL se procesa como adaptador de importación dentro de la caché y el loader 
 - Train y validation conservan cachés independientes y usan el mismo tokenizer/pipeline existente. No se crea un segundo loader ni un formato de caché.
 - `tokenizer_train` usa `JsonlTextReader` y puede muestrear el texto proyectado en dos pasadas con `--max-train-bytes`, sin cargar el corpus completo. Con presupuesto `0`, materializa el texto proyectado igual que el camino de texto plano.
 
+Ejemplo de preparación BPE desde un campo anidado:
+
+```bash
+tokenizer_train --train-corpus train.jsonl --validation-corpus validation.jsonl \
+  --jsonl-text-field /message/content --max-train-bytes 1048576 \
+  --vocab-size 8000 --output tokenizer.bpe
+```
+
 
 ## 5. Etapa C: cargador por bloques
 
