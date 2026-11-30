@@ -65,6 +65,22 @@ fn bundle_path(model: &Path) -> PathBuf {
     PathBuf::from(format!("{}.ckpt", model.display()))
 }
 
+/// Accept both the model path (model.bin) and the bundle path (model.bin.ckpt).
+/// Internally all resume paths are normalized to the model path so that the
+/// bundle, legacy sidecars, and default output names are derived consistently.
+fn normalize_resume_path(resume: &Path) -> PathBuf {
+    let Some(file_name) = resume.file_name().and_then(|name| name.to_str()) else {
+        return resume.to_path_buf();
+    };
+    let Some(model_name) = file_name.strip_suffix(".ckpt") else {
+        return resume.to_path_buf();
+    };
+    if model_name.is_empty() {
+        return resume.to_path_buf();
+    }
+    resume.with_file_name(model_name)
+}
+
 /// Decides the epoch and token counters after trying to restore the loader.
 /// A rejected loader state must reset progress even when the corpus and
 /// tokenizer paths still match; otherwise the run reports tokens that were
@@ -94,8 +110,8 @@ Desde cero:
   gpt_train --train-corpus <train> --validation-corpus <validation> --tokenizer <bpe> [opciones]
   Compatibilidad legacy: --corpus <archivo> (split interno 90/10)
 
-Reanudar:
-  gpt_train --resume <checkpoint> --steps <N> [opciones]
+Reanudar (acepta el modelo o su bundle .ckpt):
+  gpt_train --resume <model.bin|model.bin.ckpt> --steps <N> [opciones]
 
 Datos:
              --corpus <ruta>              Corpus único legacy; split interno 90/10
@@ -507,6 +523,7 @@ fn run() -> Result<()> {
     )?;
 
     let resume = cli::value(&args, "--resume", "")?;
+    let resume_path = normalize_resume_path(Path::new(&resume));
     let is_resume = !resume.is_empty();
     let overwrite = cli::has(&args, "--overwrite");
     let additional_steps = cli::size_value(&args, "--steps", 20, 1)?;
@@ -544,7 +561,7 @@ fn run() -> Result<()> {
     };
 
     let mut output = if is_resume {
-        next_paths(Path::new(&resume))
+        next_paths(&resume_path)
     } else {
         derived_paths(Path::new("gpt_checkpoint.bin"))
     };
@@ -569,7 +586,7 @@ fn run() -> Result<()> {
     cli::require_output_file(&bundle_path(&output.model), overwrite)?;
 
     let resume_bundle = if is_resume {
-        let path = bundle_path(Path::new(&resume));
+        let path = bundle_path(&resume_path);
         if path.exists() {
             Some(CheckpointBundle::load(&path)?)
         } else {
@@ -580,13 +597,13 @@ fn run() -> Result<()> {
     };
     let previous = if let Some(bundle) = &resume_bundle {
         Some(TrainingState::from_bytes(bundle.state())?)
-    } else if is_resume && PathBuf::from(format!("{resume}.data")).exists() {
-        Some(load_training_state(Path::new(&format!("{resume}.data")))?)
+    } else if is_resume && PathBuf::from(format!("{}.data", resume_path.display())).exists() {
+        Some(load_training_state(&PathBuf::from(format!("{}.data", resume_path.display())))?)
     } else {
         if is_resume {
             println!(
                 "Aviso: no existe {}.data; se reanudan pesos y AdamW, pero el muestreo empieza de cero.",
-                resume
+                resume_path.display()
             );
         }
         None
@@ -642,7 +659,7 @@ fn run() -> Result<()> {
     let model = if is_resume {
         match &resume_bundle {
             Some(bundle) => GPT::from_bytes(bundle.model())?,
-            None => GPT::load(Path::new(&resume))?,
+            None => GPT::load(&resume_path)?,
         }
     } else {
         GPT::new(
@@ -672,7 +689,7 @@ fn run() -> Result<()> {
             let optimizer_path = cli::value(
                 &args,
                 "--optimizer",
-                &derived_paths(Path::new(&resume))
+                &derived_paths(&resume_path)
                     .optimizer
                     .to_string_lossy(),
             )?;
@@ -1161,7 +1178,24 @@ fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::progress_after_restore;
+    use super::{normalize_resume_path, progress_after_restore};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resume_accepts_bundle_path_and_normalizes_to_model_path() {
+        assert_eq!(
+            normalize_resume_path(Path::new("/tmp/model.bin.ckpt")),
+            PathBuf::from("/tmp/model.bin")
+        );
+    }
+
+    #[test]
+    fn resume_model_path_without_bundle_suffix_is_unchanged() {
+        assert_eq!(
+            normalize_resume_path(Path::new("/tmp/model.bin")),
+            PathBuf::from("/tmp/model.bin")
+        );
+    }
 
     #[test]
     fn accepted_restore_keeps_previous_progress() {
