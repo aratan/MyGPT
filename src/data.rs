@@ -217,6 +217,140 @@ pub fn sample_corpus_utf8(path: &Path, max_bytes: usize) -> Result<SampledCorpus
     })
 }
 
+
+/// Muestra determinista de un flujo UTF-8 reabrible, como texto proyectado
+/// desde JSONL. La primera pasada cuenta los bytes normalizados; la segunda
+/// extrae ventanas equiespaciadas sin materializar el corpus completo.
+pub fn sample_utf8_reader<F, R>(
+    mut open_reader: F,
+    source_bytes: u64,
+    max_bytes: usize,
+    source_label: &str,
+) -> Result<SampledCorpus>
+where
+    F: FnMut() -> std::io::Result<R>,
+    R: Read,
+{
+    if max_bytes == 0 {
+        return Err(Error::new("El presupuesto de muestra debe ser positivo"));
+    }
+
+    let mut counter = open_reader()
+        .map_err(|error| Error::new(format!("Cannot open {source_label}: {error}")))?;
+    let mut projected_bytes = 0u64;
+    let mut discard = [0u8; 64 * 1024];
+    loop {
+        let read = counter
+            .read(&mut discard)
+            .map_err(|error| Error::new(format!("Cannot read {source_label}: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        projected_bytes = projected_bytes.saturating_add(read as u64);
+    }
+
+    let mut hasher = sha256::Sha256::new();
+    let mut text = String::with_capacity(max_bytes.min(projected_bytes as usize));
+    if projected_bytes <= max_bytes as u64 {
+        let mut reader = open_reader()
+            .map_err(|error| Error::new(format!("Cannot reopen {source_label}: {error}")))?;
+        let mut bytes = Vec::with_capacity(projected_bytes as usize);
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|error| Error::new(format!("Cannot read {source_label}: {error}")))?;
+        let decoded = String::from_utf8(bytes)
+            .map_err(|_| Error::new(format!("El flujo no es UTF-8 válido: {source_label}")))?;
+        hasher.update(decoded.as_bytes());
+        let sample_bytes = decoded.len();
+        text.push_str(&decoded);
+        return Ok(SampledCorpus {
+            text,
+            source_bytes,
+            sample_bytes,
+            chunks: 1,
+            chunk_bytes: sample_bytes,
+            stride_bytes: 0,
+            sha256: hasher.finish(),
+        });
+    }
+
+    let target_chunks = 64usize;
+    let chunk_bytes = (max_bytes / target_chunks).max(1);
+    let projected_len = usize::try_from(projected_bytes).unwrap_or(usize::MAX);
+    let max_chunks = (projected_len / chunk_bytes.saturating_mul(2)).max(1);
+    let chunks = target_chunks.min(max_chunks).max(1);
+    let stride_bytes = if chunks > 1 {
+        (projected_bytes - chunk_bytes as u64) / (chunks as u64 - 1)
+    } else {
+        0
+    };
+
+    let mut reader = open_reader()
+        .map_err(|error| Error::new(format!("Cannot reopen {source_label}: {error}")))?;
+    let mut position = 0u64;
+    let mut buffer = vec![0u8; chunk_bytes];
+    for index in 0..chunks {
+        let offset = if chunks == 1 {
+            0
+        } else {
+            (projected_bytes - chunk_bytes as u64) * index as u64 / (chunks as u64 - 1)
+        };
+        while position < offset {
+            let remaining = (offset - position).min(discard.len() as u64) as usize;
+            let read = reader
+                .read(&mut discard[..remaining])
+                .map_err(|error| Error::new(format!("Cannot seek {source_label}: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            position += read as u64;
+        }
+
+        let mut filled = 0usize;
+        while filled < buffer.len() {
+            let read = reader
+                .read(&mut buffer[filled..])
+                .map_err(|error| Error::new(format!("Cannot read {source_label}: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+            position += read as u64;
+        }
+
+        let window = &buffer[..filled];
+        let start = window
+            .iter()
+            .position(|byte| byte & 0xC0 != 0x80)
+            .unwrap_or(window.len());
+        let fragment = match std::str::from_utf8(&window[start..]) {
+            Ok(fragment) => fragment,
+            Err(error) if start + error.valid_up_to() + 3 >= window.len() => {
+                std::str::from_utf8(&window[start..start + error.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => {
+                return Err(Error::new(format!(
+                    "El flujo no es UTF-8 válido: {source_label}"
+                )))
+            }
+        };
+        if !fragment.is_empty() {
+            hasher.update(fragment.as_bytes());
+            text.push_str(fragment);
+        }
+    }
+
+    Ok(SampledCorpus {
+        sample_bytes: text.len(),
+        text,
+        source_bytes,
+        chunks,
+        chunk_bytes,
+        stride_bytes,
+        sha256: hasher.finish(),
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Sequence {
     offset: usize,
