@@ -96,7 +96,7 @@ La serialización actual es propia. No hay importador general de Safetensors/GGU
 
 ### P2 — Escalado de entrenamiento
 
-El entrenamiento actual es FP32; BF16 está limitado a proyecciones de inferencia. AdamW 8-bit, offload, paralelismo distribuido y entrenamiento multimodal no están implementados. Una RTX 4060 de 8 GB permite validar modelos pequeños, no entrenar un modelo de frontera a escala.
+El entrenamiento CUDA admite un modo BF16 mixto: operandos GEMM BF16, acumulación FP32 y maestros/activaciones/gradientes/AdamW FP32. La validación física de entrenamiento BF16 en RTX 4060 sigue pendiente. AdamW 8-bit, offload, paralelismo distribuido y entrenamiento multimodal no están implementados. Una RTX 4060 de 8 GB permite validar modelos pequeños, no entrenar un modelo de frontera a escala.
 
 ## 6. Arquitectura objetivo incremental (TO-BE)
 
@@ -117,7 +117,7 @@ No introducir simultáneamente todos los formatos. Cada adaptador debe tener un 
 | 1 | Fingerprints para loader en memoria y TrainingState v4 | **Completado** — issue #26 cerrada; CI verde |
 | 2 | DatasetDescriptor persistente | Procedencia/licencia, revisión, esquema y splits versionados; JSONL ya entra en `gpt_train` |
 | 3 | Contrato de tokenizer y metadata | Incompatibilidad de vocabulario/IDs rechazada |
-| 4 | Auditoría de memoria y BF16 de entrenamiento | Instrumentación inicial implementada; medición física y desglose por fase pendientes |
+| 4 | Auditoría de memoria y BF16 de entrenamiento | Ruta BF16 implementada en `feat/cuda-bf16-training-rebased`; medir físicamente estabilidad, rendimiento, VRAM y desglose por fase |
 | 5 | Importador de contenedor para una arquitectura | Tensores completos, nombres/formas/dtypes validados |
 | 6 | EmbeddingModel semántico separado | Dimensión, pooling, tokenizer y versión declarados |
 
