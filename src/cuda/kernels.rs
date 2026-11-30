@@ -2871,3 +2871,144 @@ mod function_cache_tests {
         assert_eq!(lookups.load(Ordering::SeqCst), 1);
     }
 }
+
+
+#[cfg(test)]
+mod attention_shared_tests {
+    use super::*;
+    use crate::cuda::CudaRuntime;
+
+    fn reference_attention(
+        queries: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        query_len: usize,
+        key_offset: usize,
+        head_dim: usize,
+    ) -> Vec<f32> {
+        let scale = (head_dim as f32).sqrt().recip();
+        let mut output = vec![0.0; query_len * head_dim];
+        for query in 0..query_len {
+            let visible = key_offset + query;
+            let mut scores = Vec::with_capacity(visible + 1);
+            for key in 0..=visible {
+                let mut score = 0.0;
+                for dimension in 0..head_dim {
+                    score += queries[query * head_dim + dimension]
+                        * keys[key * head_dim + dimension];
+                }
+                scores.push(score * scale);
+            }
+            let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = scores
+                .iter()
+                .map(|score| (score - maximum).exp())
+                .collect();
+            let denominator: f32 = weights.iter().sum();
+            for dimension in 0..head_dim {
+                let mut value = 0.0;
+                for key in 0..=visible {
+                    value += weights[key] / denominator
+                        * values[key * head_dim + dimension];
+                }
+                output[query * head_dim + dimension] = value;
+            }
+        }
+        output
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 1e-4,
+                "attention mismatch at {index}: {actual} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_attention_matches_reference_for_non_power_of_two_lengths() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let Some(device) = runtime.devices().first() else {
+            return;
+        };
+        let architecture = format!("compute_{}{}", device.compute_major, device.compute_minor);
+        let context = runtime.create_context(device.ordinal).unwrap();
+        let module = CudaKernelModule::compile_builtin_ops(&context, &architecture).unwrap();
+
+        let head_dim = 2usize;
+        let seq = 3usize;
+        let queries = vec![0.1, 0.2, 0.3, -0.1, 0.4, 0.2];
+        let keys = vec![0.2, -0.3, 0.1, 0.5, -0.2, 0.4];
+        let values = vec![0.7, 0.1, -0.4, 0.8, 0.3, -0.2];
+
+        let mut q = context.allocate_f32(queries.len()).unwrap();
+        let mut k = context.allocate_f32(keys.len()).unwrap();
+        let mut v = context.allocate_f32(values.len()).unwrap();
+        let mut output = context.allocate_f32(queries.len()).unwrap();
+        q.copy_from_host(&queries).unwrap();
+        k.copy_from_host(&keys).unwrap();
+        v.copy_from_host(&values).unwrap();
+        module
+            .causal_attention(
+                &q,
+                &k,
+                &v,
+                &mut output,
+                1,
+                1,
+                seq,
+                head_dim,
+                None,
+            )
+            .unwrap();
+        assert_close(
+            &output.copy_to_host().unwrap(),
+            &reference_attention(&queries, &keys, &values, seq, 0, head_dim),
+        );
+
+        let query_len = 2usize;
+        let capacity = 4usize;
+        let offset = 1usize;
+        let cached_queries = vec![0.2, -0.1, 0.4, 0.3];
+        let cached_keys = vec![0.2, -0.3, 0.1, 0.5, -0.2, 0.4, 0.6, -0.5];
+        let cached_values = vec![0.7, 0.1, -0.4, 0.8, 0.3, -0.2, 0.5, 0.6];
+        let mut cq = context.allocate_f32(cached_queries.len()).unwrap();
+        let mut ck = context.allocate_f32(cached_keys.len()).unwrap();
+        let mut cv = context.allocate_f32(cached_values.len()).unwrap();
+        let mut cached_output = context.allocate_f32(cached_queries.len()).unwrap();
+        cq.copy_from_host(&cached_queries).unwrap();
+        ck.copy_from_host(&cached_keys).unwrap();
+        cv.copy_from_host(&cached_values).unwrap();
+        module
+            .cached_attention(
+                &cq,
+                &ck,
+                &cv,
+                &mut cached_output,
+                1,
+                1,
+                query_len,
+                capacity,
+                offset,
+                head_dim,
+                None,
+            )
+            .unwrap();
+        assert_close(
+            &cached_output.copy_to_host().unwrap(),
+            &reference_attention(
+                &cached_queries,
+                &cached_keys,
+                &cached_values,
+                query_len,
+                offset,
+                head_dim,
+            ),
+        );
+    }
+}
