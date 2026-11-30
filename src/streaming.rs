@@ -16,7 +16,7 @@ use crate::serialize::AtomicFile;
 use crate::sha256::{self, Sha256};
 use crate::tokenizer::BpeTokenizer;
 use crate::training_state::LoaderState;
-use std::borrow::Cow;
+use crate::import::jsonl::{JsonlTextSelector, DEFAULT_TEXT_POINTER, MAX_LINE_BYTES, READER_VERSION};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -94,6 +94,19 @@ pub fn cache_file_name(
     tokenizer: &BpeTokenizer,
     seq_len: usize,
 ) -> String {
+    cache_file_name_with_selector(label, source_path, tokenizer_path, tokenizer, seq_len, DEFAULT_TEXT_POINTER)
+}
+
+/// El selector y la versión del lector forman parte de la identidad de la caché
+/// JSONL. Los nombres de caché de texto plano permanecen compatibles.
+pub fn cache_file_name_with_selector(
+    label: &str,
+    source_path: &Path,
+    tokenizer_path: &Path,
+    tokenizer: &BpeTokenizer,
+    seq_len: usize,
+    jsonl_text_pointer: &str,
+) -> String {
     let canonical = std::fs::canonicalize(source_path)
         .unwrap_or_else(|_| source_path.to_path_buf())
         .to_string_lossy()
@@ -111,6 +124,12 @@ pub fn cache_file_name(
     hasher.update(b"\0");
     hasher.update(&(seq_len as u64).to_le_bytes());
     hasher.update(&(tokenizer.vocab_size() as u64).to_le_bytes());
+    if is_jsonl_source(source_path) {
+        hasher.update(b"\0");
+        hasher.update(READER_VERSION.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(jsonl_text_pointer.as_bytes());
+    }
     let digest = hasher.finish_hex();
     format!("{label}-{}.mgptc", &digest[..16])
 }
@@ -160,14 +179,27 @@ struct SourceReader<'a> {
     raw: Vec<u8>,
     line: Vec<u8>,
     line_number: usize,
+    jsonl_selector: Option<JsonlTextSelector>,
+    source_label: String,
     output: Vec<u8>,
     output_cursor: usize,
     finished: bool,
 }
 
 impl<'a> SourceReader<'a> {
-    fn new(file: File, progress: &'a mut dyn FnMut(u64), format: SourceFormat) -> Self {
-        Self {
+    fn new(
+        file: File,
+        progress: &'a mut dyn FnMut(u64),
+        format: SourceFormat,
+        jsonl_text_pointer: &str,
+        source_label: String,
+    ) -> std::io::Result<Self> {
+        let jsonl_selector = if format == SourceFormat::Jsonl {
+            Some(JsonlTextSelector::new(jsonl_text_pointer)?)
+        } else {
+            None
+        };
+        Ok(Self {
             file,
             hasher: Sha256::new(),
             bytes: 0,
@@ -178,10 +210,12 @@ impl<'a> SourceReader<'a> {
             raw: vec![0u8; SOURCE_CHUNK_BYTES],
             line: Vec::new(),
             line_number: 0,
+            jsonl_selector,
+            source_label,
             output: Vec::new(),
             output_cursor: 0,
             finished: false,
-        }
+        })
     }
 
     fn digest(&self) -> [u8; 32] {
@@ -217,7 +251,7 @@ impl<'a> SourceReader<'a> {
         };
         if count == 0 {
             self.finished = true;
-            if !self.utf8_carry.is_empty() {
+            if self.format == SourceFormat::Text && !self.utf8_carry.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "la fuente termina con una secuencia UTF-8 incompleta",
@@ -229,7 +263,9 @@ impl<'a> SourceReader<'a> {
             }
             return Ok(false);
         }
-        self.validate_pending(count)?;
+        if self.format == SourceFormat::Text {
+            self.validate_pending(count)?;
+        }
         self.hasher.update(&self.raw[..count]);
         self.bytes += count as u64;
         if self.bytes >= self.next_progress {
@@ -244,26 +280,51 @@ impl<'a> SourceReader<'a> {
     }
 
     fn decode_jsonl_chunk(&mut self, count: usize) -> std::io::Result<()> {
-        self.line.extend_from_slice(&self.raw[..count]);
-        while let Some(offset) = self.line.iter().position(|&byte| byte == b'\n') {
-            let text = decode_jsonl_record(&self.line[..offset], self.line_number + 1)?;
-            self.line_number += 1;
-            if let Some(text) = text {
-                self.output.extend_from_slice(text.as_bytes());
-                self.output.push(b'\n');
-            }
-            self.line.drain(..=offset);
+        let mut start = 0usize;
+        while let Some(relative) = self.raw[start..count]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
+            let end = start + relative;
+            let segment = self.raw[start..end].to_vec();
+            self.append_jsonl_segment(&segment)?;
+            self.push_jsonl_line()?;
+            start = end + 1;
         }
+        let segment = self.raw[start..count].to_vec();
+        self.append_jsonl_segment(&segment)
+    }
+
+    fn append_jsonl_segment(&mut self, segment: &[u8]) -> std::io::Result<()> {
+        if self.line.len().saturating_add(segment.len()) > MAX_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "split '{}', selector '{}', línea {}: el registro JSONL supera {} bytes",
+                    self.source_label,
+                    self.jsonl_selector.as_ref().map_or(DEFAULT_TEXT_POINTER, JsonlTextSelector::pointer),
+                    self.line_number + 1,
+                    MAX_LINE_BYTES
+                ),
+            ));
+        }
+        self.line.extend_from_slice(segment);
         Ok(())
     }
 
-    fn push_jsonl_line(&mut self, line: &[u8]) -> std::io::Result<()> {
-        let text = decode_jsonl_record(line, self.line_number + 1)?;
-        self.line_number += 1;
-        if let Some(text) = text {
-            self.output.extend_from_slice(text.as_bytes());
-            self.output.push(b'\n');
-        }
+    fn push_jsonl_line(&mut self) -> std::io::Result<()> {
+        let line_number = self.line_number + 1;
+        let selector = self.jsonl_selector.as_ref().expect("selector JSONL inicializado");
+        let text = selector.extract(
+            &self.line,
+            &self.source_label,
+            line_number,
+            self.line_number == 0,
+        )?;
+        self.line_number = line_number;
+        self.output.extend_from_slice(text.as_bytes());
+        self.output.push(b'\n');
+        self.line.clear();
         Ok(())
     }
 }
@@ -291,323 +352,6 @@ impl Read for SourceReader<'_> {
             }
             self.fill()?;
         }
-    }
-}
-
-const JSON_MAX_DEPTH: usize = 64;
-
-/// Extrae el campo `text` de un registro JSONL. Las claves y valores
-/// desconocidos se validan y se descartan; el registro debe ser un objeto JSON
-/// con un único campo `text` de tipo cadena.
-fn decode_jsonl_record(line: &[u8], line_number: usize) -> std::io::Result<Option<Cow<'_, str>>> {
-    let line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
-    let line = std::str::from_utf8(line).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("JSONL línea {line_number}: no es UTF-8 válido ({error})"),
-        )
-    })?;
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    jsonl_text_field(line).map(Some).map_err(|reason| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("JSONL línea {line_number}: {reason}"),
-        )
-    })
-}
-
-fn jsonl_text_field(line: &str) -> std::result::Result<Cow<'_, str>, String> {
-    let mut parser = JsonParser {
-        bytes: line.as_bytes(),
-        pos: 0,
-    };
-    parser.skip_whitespace();
-    if parser.peek() != Some(b'{') {
-        return parser.error("se esperaba un objeto JSON");
-    }
-    parser.pos += 1;
-    let mut text: Option<Cow<'_, str>> = None;
-    parser.skip_whitespace();
-    if parser.peek() == Some(b'}') {
-        parser.pos += 1;
-    } else {
-        loop {
-            let key = parser.parse_string()?;
-            parser.skip_whitespace();
-            if parser.peek() != Some(b':') {
-                return parser.error("se esperaba ':' después de una clave");
-            }
-            parser.pos += 1;
-            parser.skip_whitespace();
-            if key == "text" {
-                if text.is_some() {
-                    return parser.error("el campo 'text' está duplicado");
-                }
-                if parser.peek() != Some(b'"') {
-                    return parser.error("el campo 'text' debe ser una cadena");
-                }
-                text = Some(parser.parse_string()?);
-            } else {
-                parser.skip_value(0)?;
-            }
-            parser.skip_whitespace();
-            match parser.peek() {
-                Some(b',') => {
-                    parser.pos += 1;
-                    parser.skip_whitespace();
-                }
-                Some(b'}') => {
-                    parser.pos += 1;
-                    break;
-                }
-                _ => return parser.error("se esperaba ',' o '}' en el objeto"),
-            }
-        }
-    }
-    parser.skip_whitespace();
-    if parser.pos != parser.bytes.len() {
-        return parser.error("hay contenido después del objeto JSON");
-    }
-    text.ok_or_else(|| "falta el campo 'text'".to_string())
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn error<T>(&self, message: &str) -> std::result::Result<T, String> {
-        Err(format!("{message} (columna {})", self.pos + 1))
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn bump(&mut self) -> Option<u8> {
-        let byte = self.peek()?;
-        self.pos += 1;
-        Some(byte)
-    }
-
-    fn skip_whitespace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.pos += 1;
-        }
-    }
-
-    fn parse_string(&mut self) -> std::result::Result<Cow<'a, str>, String> {
-        let bytes: &'a [u8] = self.bytes;
-        self.skip_whitespace();
-        if self.peek() != Some(b'"') {
-            return self.error("se esperaba una cadena");
-        }
-        self.pos += 1;
-        let start = self.pos;
-        let mut segment = self.pos;
-        let mut decoded: Option<Vec<u8>> = None;
-        loop {
-            let Some(byte) = self.peek() else {
-                return self.error("cadena sin cerrar");
-            };
-            match byte {
-                b'"' => {
-                    let end = self.pos;
-                    self.pos += 1;
-                    if let Some(mut buffer) = decoded {
-                        buffer.extend_from_slice(&bytes[segment..end]);
-                        let value = String::from_utf8(buffer)
-                            .map_err(|_| "la cadena no es UTF-8 válido".to_string())?;
-                        return Ok(Cow::Owned(value));
-                    }
-                    let value = std::str::from_utf8(&bytes[start..end])
-                        .map_err(|_| "la cadena no es UTF-8 válido".to_string())?;
-                    return Ok(Cow::Borrowed(value));
-                }
-                b'\\' => {
-                    let buffer = decoded.get_or_insert_with(Vec::new);
-                    buffer.extend_from_slice(&bytes[segment..self.pos]);
-                    self.pos += 1;
-                    let escape = self.bump().ok_or_else(|| "escape incompleto".to_string())?;
-                    let character = match escape {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => self.parse_unicode_escape()?,
-                        _ => return self.error("escape desconocido"),
-                    };
-                    let mut utf8 = [0u8; 4];
-                    buffer.extend_from_slice(character.encode_utf8(&mut utf8).as_bytes());
-                    segment = self.pos;
-                }
-                byte if byte < 0x20 => {
-                    return self.error("carácter de control sin escapar en la cadena")
-                }
-                _ => self.pos += 1,
-            }
-        }
-    }
-
-    fn parse_hex4(&mut self) -> std::result::Result<u32, String> {
-        if self.pos + 4 > self.bytes.len() {
-            return self.error("escape unicode incompleto");
-        }
-        let mut value = 0u32;
-        for _ in 0..4 {
-            let digit = (self.bytes[self.pos] as char)
-                .to_digit(16)
-                .ok_or_else(|| "escape unicode inválido".to_string())?;
-            value = value * 16 + digit;
-            self.pos += 1;
-        }
-        Ok(value)
-    }
-
-    fn parse_unicode_escape(&mut self) -> std::result::Result<char, String> {
-        let first = self.parse_hex4()?;
-        let code = if (0xD800..0xDC00).contains(&first) {
-            if self.bytes.get(self.pos) != Some(&b'\\')
-                || self.bytes.get(self.pos + 1) != Some(&b'u')
-            {
-                return self.error("sustituto alto sin pareja");
-            }
-            self.pos += 2;
-            let second = self.parse_hex4()?;
-            if !(0xDC00..0xE000).contains(&second) {
-                return self.error("pareja de sustitutos inválida");
-            }
-            0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
-        } else if (0xDC00..0xE000).contains(&first) {
-            return self.error("sustituto bajo sin pareja");
-        } else {
-            first
-        };
-        char::from_u32(code).ok_or_else(|| "código unicode inválido".to_string())
-    }
-
-    fn skip_value(&mut self, depth: usize) -> std::result::Result<(), String> {
-        if depth > JSON_MAX_DEPTH {
-            return self.error("anidamiento JSON demasiado profundo");
-        }
-        self.skip_whitespace();
-        match self.peek() {
-            Some(b'"') => {
-                self.parse_string()?;
-                Ok(())
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                self.skip_whitespace();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.parse_string()?;
-                    self.skip_whitespace();
-                    if self.peek() != Some(b':') {
-                        return self.error("se esperaba ':' en el objeto");
-                    }
-                    self.pos += 1;
-                    self.skip_whitespace();
-                    self.skip_value(depth + 1)?;
-                    self.skip_whitespace();
-                    match self.peek() {
-                        Some(b',') => {
-                            self.pos += 1;
-                            self.skip_whitespace();
-                        }
-                        Some(b'}') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return self.error("se esperaba ',' o '}' en el objeto"),
-                    }
-                }
-            }
-            Some(b'[') => {
-                self.pos += 1;
-                self.skip_whitespace();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value(depth + 1)?;
-                    self.skip_whitespace();
-                    match self.peek() {
-                        Some(b',') => {
-                            self.pos += 1;
-                            self.skip_whitespace();
-                        }
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return self.error("se esperaba ',' o ']' en el array"),
-                    }
-                }
-            }
-            Some(b't') => self.literal(b"true"),
-            Some(b'f') => self.literal(b"false"),
-            Some(b'n') => self.literal(b"null"),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => self.error("valor JSON inválido"),
-        }
-    }
-
-    fn literal(&mut self, expected: &[u8]) -> std::result::Result<(), String> {
-        if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
-            self.pos += expected.len();
-            Ok(())
-        } else {
-            self.error("literal JSON inválido")
-        }
-    }
-
-    fn number(&mut self) -> std::result::Result<(), String> {
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        let digits_start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        if self.pos == digits_start {
-            return self.error("número JSON inválido");
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let fraction_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == fraction_start {
-                return self.error("número JSON inválido");
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exponent_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == exponent_start {
-                return self.error("número JSON inválido");
-            }
-        }
-        Ok(())
     }
 }
 
@@ -713,6 +457,27 @@ pub fn build_cache(
     cache_path: &Path,
     progress: &mut dyn FnMut(u64),
 ) -> Result<CacheHeader> {
+    build_cache_with_selector(
+        source_path,
+        tokenizer_path,
+        tokenizer,
+        seq_len,
+        cache_path,
+        DEFAULT_TEXT_POINTER,
+        progress,
+    )
+}
+
+/// Construye una caché usando el JSON Pointer configurado para fuentes JSONL.
+pub fn build_cache_with_selector(
+    source_path: &Path,
+    tokenizer_path: &Path,
+    tokenizer: &BpeTokenizer,
+    seq_len: usize,
+    cache_path: &Path,
+    jsonl_text_pointer: &str,
+    progress: &mut dyn FnMut(u64),
+) -> Result<CacheHeader> {
     if seq_len == 0 {
         return Err(Error::new("seq_len debe ser mayor que cero"));
     }
@@ -722,7 +487,14 @@ pub fn build_cache(
             source_path.display()
         ))
     })?;
-    let mut reader = SourceReader::new(file, progress, source_format(source_path));
+    let mut reader = SourceReader::new(
+        file,
+        progress,
+        source_format(source_path),
+        jsonl_text_pointer,
+        source_path.display().to_string(),
+    )
+    .map_err(|error| Error::new(format!("Selector JSONL inválido: {error}")))?;
     let mut atomic = AtomicFile::new(cache_path)?;
     let start = Instant::now();
     {
@@ -1163,6 +935,39 @@ impl StreamingDataLoader {
         block_size: usize,
         seed: u32,
     ) -> Result<Self> {
+        Self::open_or_build_with_jsonl_selector(
+            cache_dir,
+            training_source,
+            validation_source,
+            tokenizer_path,
+            tokenizer,
+            seq_len,
+            batch_size,
+            block_size,
+            seed,
+            DEFAULT_TEXT_POINTER,
+        )
+    }
+
+    pub fn open_or_build_with_jsonl_selector(
+        cache_dir: &Path,
+        training_source: &Path,
+        validation_source: &Path,
+        tokenizer_path: &Path,
+        tokenizer: &BpeTokenizer,
+        seq_len: usize,
+        batch_size: usize,
+        block_size: usize,
+        seed: u32,
+        jsonl_text_pointer: &str,
+    ) -> Result<Self> {
+        if (is_jsonl_source(training_source) || is_jsonl_source(validation_source))
+            && JsonlTextSelector::new(jsonl_text_pointer).is_err()
+        {
+            return Err(Error::new(
+                "Selector JSONL inválido: usa un JSON Pointer RFC 6901, por ejemplo /text o /message/content",
+            ));
+        }
         if seq_len == 0 || batch_size == 0 || block_size == 0 {
             return Err(Error::new(
                 "seq_len, batch_size y block_size deben ser mayores que cero",
@@ -1182,6 +987,7 @@ impl StreamingDataLoader {
             tokenizer_path,
             tokenizer,
             seq_len,
+            jsonl_text_pointer,
         )?;
         let (validation_path, validation_header) = Self::prepare(
             cache_dir,
@@ -1190,6 +996,7 @@ impl StreamingDataLoader {
             tokenizer_path,
             tokenizer,
             seq_len,
+            jsonl_text_pointer,
         )?;
         let training_file = File::open(&training_path)
             .map_err(|error| Error::new(format!("No se puede abrir la caché: {error}")))?;
@@ -1245,8 +1052,16 @@ impl StreamingDataLoader {
         tokenizer_path: &Path,
         tokenizer: &BpeTokenizer,
         seq_len: usize,
+        jsonl_text_pointer: &str,
     ) -> Result<(PathBuf, CacheHeader)> {
-        let name = cache_file_name(label, source, tokenizer_path, tokenizer, seq_len);
+        let name = cache_file_name_with_selector(
+            label,
+            source,
+            tokenizer_path,
+            tokenizer,
+            seq_len,
+            jsonl_text_pointer,
+        );
         let cache_path = cache_dir.join(name);
         if cache_path.exists() {
             match open_cache(&cache_path, tokenizer_path, tokenizer, seq_len, true) {
@@ -1293,12 +1108,13 @@ impl StreamingDataLoader {
                 println!("  codificados {:.1} MiB", bytes as f64 / (1024.0 * 1024.0));
             }
         };
-        let header = build_cache(
+        let header = build_cache_with_selector(
             source,
             tokenizer_path,
             tokenizer,
             seq_len,
             &cache_path,
+            jsonl_text_pointer,
             &mut progress,
         )?;
         Ok((cache_path, header))
