@@ -148,9 +148,9 @@ El tiempo también es plano respecto al batch (b1–b8 rinden ~0,17 s/paso en
 4 capas) y crece de forma lineal con el número de capas (0,043 s por capa y
 paso), ambos síntomas de coste por lanzamiento más que por datos. Además,
 `CudaKernelModule::function` llamaba a `cuModuleGetFunction` en cada
-lanzamiento. PR #32 introduce una cache de `CUfunction` por módulo para
-eliminar esas búsquedas repetidas; su impacto en tiempo de host aún no se ha
-medido en la RTX 4060.
+lanzamiento. La rama de integración ya cachea `CUfunction` por módulo para eliminar esas
+búsquedas repetidas; su impacto en tiempo de host aún no se ha medido en la
+RTX 4060.
 
 No se ha modificado el kernel en esta auditoría: reescribirlo con softmax en
 una pasada reduce el trabajo por score de `O(head_dim²)` a `O(head_dim)` a
