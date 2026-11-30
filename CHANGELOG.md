@@ -46,7 +46,7 @@
 - Best-of-N por verosimilitud media (`GPT::generate_best_of_n`, `--best-of-n`) y scoring teacher-forced (`mean_log_probability`).
 - Sampling en GPU (`sample_token_f32`): penalización por repetición, temperatura y top-k en VRAM; solo se descarga el ID del token. Incluye `CudaSamplingWorkspace` reutilizable.
 - Benchmark reproducible CPU/CUDA en `examples/inference_bench.rs` y `docs/BENCHMARKS.md`.
-- BF16 de inferencia para proyecciones lineales CUDA (`--dtype bf16`) con pesos maestros FP32, `cublasGemmEx` y acumulación FP32; validación de logits contra FP32 en `docs/MIXED-PRECISION.md`.
+- BF16 mixto para inferencia y entrenamiento CUDA (`--dtype bf16`): operandos GEMM BF16, acumulación FP32, maestros/gradientes/momentos FP32 y refresco de copias tras AdamW; validación física de entrenamiento pendiente.
 - Caché de buffers por contexto (hasta 256 MiB) para reutilizar asignaciones exactas y evitar `cuMemAlloc`/`cuMemFree` por operación.
 - Kernel fusionado `add_layer_norm_rows_f32`: suma residual y LayerNorm por fila en un solo lanzamiento, usado en el decode cacheado FP32/BF16. Validado contra las operaciones separadas; bajo la GPU compartida no se midió mejora (ver `docs/BENCHMARKS.md`).
 - Experimento histórico de TinyStories con BPE 1024 y 5000 pasos CUDA. **Advertencia añadida posteriormente:** se entrenó usando `TinyStories-valid.txt` como corpus único y un split interno; la perplejidad 13,8 no es una evaluación estándar del split oficial. El protocolo corregido usa train/validation oficiales separados y requiere repetir el experimento.
@@ -77,8 +77,8 @@
 - `add_position_embeddings_f32` did not declare its output pointer, so the kernel wrote into the embedding buffer and left the output uninitialized. This broke full GPT forward on real hardware and is now covered by the CPU/CUDA parity tests.
 
 ### Notes
-- CUDA inference includes KV cache CPU/CUDA and GPU-resident sampling; only the selected token ID returns to host. BF16 is available for inference projections with FP32 accumulation; training remains FP32.
-- Transactional checkpoint bundle `<model>.ckpt` (model + AdamW + DataLoader state with SHA-256) is implemented alongside legacy file mirrors. BF16 training, AdamW 8-bit and optimizer offload remain unimplemented.
+- CUDA inference includes KV cache CPU/CUDA and GPU-resident sampling; only the selected token ID returns to host. BF16 is available for inference and training GEMMs with FP32 accumulation and FP32 master weights/gradients/AdamW.
+- Transactional checkpoint bundle `<model>.ckpt` (model + AdamW + DataLoader state with SHA-256) is implemented alongside legacy file mirrors. AdamW 8-bit and optimizer offload remain unimplemented.
 - Automatic release is already wired to pushes on `main` associated with a merged PR; `release:major`, `release:minor` and `release:skip` control SemVer behavior.
 - `gpt_train` and `gpt_chat` accept `--device auto|cpu|cuda`; CUDA is used only when built with `--features cuda` and a device is available.
 - The training monitor checks loss and gradients every step, and validation/entropy every `--eval-every`; rollbacks restore the last on-disk checkpoint.
