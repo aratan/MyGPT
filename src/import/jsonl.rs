@@ -44,6 +44,14 @@ impl JsonlTextSelector {
         if line.last() == Some(&b'\r') {
             line = &line[..line.len() - 1];
         }
+        std::str::from_utf8(line).map_err(|error| {
+            record_error(
+                split,
+                &self.pointer,
+                line_number,
+                format!("UTF-8 inválido: {error}"),
+            )
+        })?;
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             return Err(record_error(
                 split,
@@ -187,7 +195,7 @@ mod tests {
     fn rejects_invalid_json_utf8_blank_lines_missing_fields_and_wrong_types() {
         let selector = JsonlTextSelector::new("/text").unwrap();
         assert!(selector.extract(b"{invalid}", "train", 7, false).unwrap_err().to_string().contains("línea 7"));
-        assert!(selector.extract(&[0xff], "train", 8, false).is_err());
+        assert!(selector.extract(&[0xff], "train", 8, false).unwrap_err().to_string().contains("UTF-8 inválido"));
         assert!(selector.extract(b"  ", "train", 9, false).unwrap_err().to_string().contains("línea vacía"));
         assert!(selector.extract(br#"{"other":"x"}"#, "train", 10, false).unwrap_err().to_string().contains("no existe"));
         assert!(selector.extract(br#"{"text":42}"#, "train", 11, false).unwrap_err().to_string().contains("debe ser una cadena"));
