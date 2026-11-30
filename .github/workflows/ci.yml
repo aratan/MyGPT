@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/jsonl-import-contract]
   pull_request:
 
 jobs:
