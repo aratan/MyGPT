@@ -574,6 +574,9 @@ fn jsonl_rejects_records_without_a_text_string() {
     assert!(jsonl_error("jsonl-trailing", "{\"text\": \"a\"} extra\n").contains("JSON inválido"));
     assert!(jsonl_error("jsonl-unclosed", "{\"text\": \"a\n").contains("JSON inválido"));
     assert!(jsonl_error("jsonl-blank", "{\"text\": \"a\"}\n\n").contains("línea vacía"));
+    let contextual = jsonl_error("jsonl-context", "{\"text\": \"a\"}\n\n");
+    assert!(contextual.contains("split 'train"));
+    assert!(contextual.contains("invalid.jsonl"));
 }
 
 
