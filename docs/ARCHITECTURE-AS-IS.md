@@ -81,7 +81,7 @@ CI comprueba calidad, tests y compilación en host, pero no certifica ejecución
 
 **Pendiente:** ejecutar entrenamiento físico y contrastar el snapshot con `nvidia-smi`; todavía no existe un desglose por fase ni por categoría de buffer. No inferir rendimiento ni pico total de VRAM por un build verde.
 
-### P2 — Contrato de dataset limitado a texto
+### P2 — Descriptor persistente de dataset pendiente
 
 Texto/UTF-8 y JSONL están implementados en el pipeline streaming. JSONL usa `serde_json`, selector JSON Pointer y fingerprint de bytes originales. `tokenizer_train` aún no consume JSONL directamente. Parquet, Arrow, audio, imagen y multimodal no están implementados.
 
@@ -114,7 +114,7 @@ No introducir simultáneamente todos los formatos. Cada adaptador debe tener un 
 | Prioridad | Trabajo | Criterio de salida |
 |---|---|---|
 | 1 | Fingerprints para loader en memoria y TrainingState v4 | **Completado** — issue #26 cerrada; CI verde |
-| 2 | DatasetDescriptor y SampleReader mínimo | Texto/JSONL reproducibles, splits preservados |
+| 2 | DatasetDescriptor persistente | Procedencia/licencia, revisión, esquema y splits versionados; JSONL ya entra en `gpt_train` |
 | 3 | Contrato de tokenizer y metadata | Incompatibilidad de vocabulario/IDs rechazada |
 | 4 | Auditoría de memoria y BF16 de entrenamiento | Instrumentación inicial implementada; medición física y desglose por fase pendientes |
 | 5 | Importador de contenedor para una arquitectura | Tensores completos, nombres/formas/dtypes validados |
