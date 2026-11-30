@@ -16,6 +16,14 @@ use std::sync::{Arc, Mutex};
 const NVRTC_SUCCESS: c_int = 0;
 const MAX_SHARED_ATTENTION_LEN: usize = 6_144;
 
+fn attention_block_threads(sequence_len: usize, head_dim: usize) -> u32 {
+    sequence_len
+        .max(head_dim)
+        .max(32)
+        .next_power_of_two()
+        .min(256) as u32
+}
+
 type NvrtcProgram = *mut c_void;
 type NvrtcCreateProgram = unsafe extern "C" fn(
     *mut NvrtcProgram,
@@ -607,7 +615,8 @@ impl CudaKernelModule {
                 .and_then(|bytes| u32::try_from(bytes).ok())
                 .ok_or_else(|| Error::new("Memoria compartida de atención cacheada fuera de rango"))?;
             let kernel = self.function("cached_attention_f32_shared")?;
-            unsafe { kernel.launch([grid, 1, 1], [256, 1, 1], shared_bytes, stream, &mut args) }
+            let threads = attention_block_threads(shared_len, head_dim);
+            unsafe { kernel.launch([grid, 1, 1], [threads, 1, 1], shared_bytes, stream, &mut args) }
         } else {
             let kernel = self.function("cached_attention_f32_reference")?;
             unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
@@ -832,7 +841,8 @@ impl CudaKernelModule {
                 .and_then(|bytes| u32::try_from(bytes).ok())
                 .ok_or_else(|| Error::new("Memoria compartida de atención causal fuera de rango"))?;
             let kernel = self.function("causal_attention_f32_shared")?;
-            unsafe { kernel.launch([grid, 1, 1], [256, 1, 1], shared_bytes, stream, &mut args) }
+            let threads = attention_block_threads(seq, head_dim);
+            unsafe { kernel.launch([grid, 1, 1], [threads, 1, 1], shared_bytes, stream, &mut args) }
         } else {
             let kernel = self.function("causal_attention_f32_reference")?;
             unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
