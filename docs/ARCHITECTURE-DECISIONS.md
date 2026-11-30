@@ -88,7 +88,7 @@ Un checkpoint lógico debe identificar una generación completa e incluir manifi
 
 - Sin dependencias de Python ni frameworks externos de ML como motor.
 - Preferir implementación Rust propia cuando el alcance sea razonable y la carga de mantenimiento esté justificada.
-- Se permiten crates Rust pequeños y específicos solo tras revisar licencia, mantenimiento, seguridad, coste de compilación y aislamiento. `serde_json 1.0.154` es la dependencia de borde para JSONL; no se filtra al núcleo.
+- Se permiten crates Rust pequeños y específicos solo tras revisar licencia, mantenimiento, seguridad, coste de compilación y aislamiento. `serde_json 1.0.154` es el parser JSONL y `serde 1.0.229` aporta el visitor que rechaza claves duplicadas; ambas dependencias quedan en el borde y no se filtran al núcleo.
 - No implementar simultáneamente texto, JSONL, CSV, Parquet, Arrow, streaming distribuido y multimodal. Priorizar por necesidad y pruebas.
 - No añadir abstracciones genéricas vacías ni traits que no tengan al menos una implementación real y un consumidor claro.
 
@@ -131,9 +131,10 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 2 | Issue #26 | **Completada** — fingerprints SHA-256 y TrainingState v4 |
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
 | 4 | Issue #21 | **Completada** — contrato mínimo de datasets aprobado |
-| 5 | Issue #27 / PR #28 | **Integrado** — JSONL incremental en `gpt_train`; queda `tokenizer_train` JSONL directo |
-| 6 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
-| 7 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
+| 5 | Issue #27 / PR #28 | **Completada y fusionada** — JSONL incremental en `gpt_train`; JSONL directo en `tokenizer_train` queda como trabajo posterior |
+| 6 | PR #29 | En validación — rechazo de claves JSON duplicadas mediante visitor `serde` |
+| 7 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
+| 8 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
 
 Esta secuencia no autoriza a fusionar la PR #19 ni a marcar issues como completadas antes de que sus criterios se verifiquen. Los cambios de código se harán en la rama de trabajo, tras revisar el HEAD y los diffs actuales, y con pruebas registradas.
 

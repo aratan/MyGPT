@@ -79,9 +79,9 @@ El dataset no depende de GPT, de dimensiones del modelo ni de CUDA. El tokenizad
 - Detección por extensión `.jsonl` o `.json`; el selector se configura explícitamente mediante `--jsonl-text-field`.
 - El selector usa JSON Pointer RFC 6901, por ejemplo `/text` o `/message/content`.
 - Cada línea debe contener un objeto JSON válido y el valor seleccionado debe ser una cadena UTF-8.
-- Las líneas vacías, objetos JSON inválidos, campos ausentes, tipos incorrectos, UTF-8 inválido y registros de más de 8 MiB producen error con split/ruta y línea; no se omiten registros. La CLI requiere `--cache-dir` para esta ruta.
+- Las líneas vacías, objetos JSON inválidos, claves duplicadas, campos ausentes, tipos incorrectos, UTF-8 inválido y registros de más de 8 MiB producen error con split/ruta y línea; no se omiten registros. La CLI requiere `--cache-dir` para esta ruta.
 - Se conserva el orden y se añade un LF entre registros proyectados.
-- El parser es `serde_json 1.0.154`, aislado en `src/import/jsonl.rs`; no hay parser JSON propio.
+- El parser es `serde_json 1.0.154`, aislado en `src/import/jsonl.rs`; un visitor de `serde 1.0.229` rechaza claves duplicadas. No hay parser JSON propio.
 - El fingerprint SHA-256 cubre los bytes originales. La identidad de caché incorpora la versión del lector y el JSON Pointer, invalidándose al cambiar cualquiera de ellos.
 - JSONL usa el mismo `build_cache`, `RecordSink`, `AtomicFile` y `StreamingDataLoader`; no hay loader ni formato duplicado.
 - `tokenizer_train` aún no proyecta JSONL; el alcance implementado cubre el entrenamiento con tokenizer BPE ya existente.

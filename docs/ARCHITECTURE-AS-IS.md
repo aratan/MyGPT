@@ -7,7 +7,7 @@
 
 ## 1. Resumen ejecutivo
 
-MyGPT es un motor GPT propio en Rust, con backend CPU y backend CUDA opcional para Linux. Mantiene una dependencia de formato aislada (`serde_json`) para importar JSONL; el núcleo ML no depende de frameworks externos. Incluye entrenamiento GPT, BPE byte-level, generación, importación JSONL mediante `serde_json` aislado, caché/loader streaming y checkpoints transaccionales.
+MyGPT es un motor GPT propio en Rust, con backend CPU y backend CUDA opcional para Linux. Mantiene dependencias de formato aisladas (`serde`/`serde_json`) para importar JSONL; el núcleo ML no depende de frameworks externos. Incluye entrenamiento GPT, BPE byte-level, generación, importación JSONL mediante `serde_json` aislado, caché/loader streaming y checkpoints transaccionales.
 
 No es todavía un framework genérico de entrenamiento de modelos externos. El contrato de datos es principalmente texto convertido a IDs BPE y secuencias `u32`; el modelo es la arquitectura GPT propia. No hay un importador general de pesos Safetensors/GGUF ni un runtime de modelos de embeddings semánticos externos.
 
@@ -21,7 +21,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 | Operaciones/autograd manual | `src/ops.rs`, `src/backprop.rs` | Backward implementado en Rust |
 | Modelo | `src/gpt.rs`, `src/embedding.rs`, `src/attention.rs`, `src/transformer.rs` | GPT propio; vocabulario y parámetros ligados al modelo |
 | Tokenizador | `src/tokenizer.rs` | Byte-level BPE, formato binario propio `MINIGPTB` |
-| Importación | `src/import/jsonl.rs` | Selector JSON Pointer, parser `serde_json`, errores por split/línea y límite 8 MiB |
+| Importación | `src/import/jsonl.rs` | Selector JSON Pointer, parser `serde_json`, rechazo de claves duplicadas, errores por split/línea y límite 8 MiB |
 | Loader en memoria | `src/data.rs` | Materializa texto, IDs y secuencias |
 | Loader streaming | `src/streaming.rs` | Caché tokenizada por split y bloques; acepta texto plano y JSONL con selector explícito; RAM acotada por bloque y línea JSONL (8 MiB máx.) |
 | Estado de entrenamiento | `src/training_state.rs` | Versiones v1-v4; cursor/RNG, fingerprints SHA-256 en memoria y metadatos de loader |
@@ -34,7 +34,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 
 ## 3. Dependencias y límites de plataforma
 
-- `Cargo.toml` declara `serde_json = 1.0.154` como dependencia de borde para JSONL; no se filtra al núcleo tensorial, GPT ni CUDA.
+- `Cargo.toml` declara `serde = 1.0.229` (visitor) y `serde_json = 1.0.154` (parser) como dependencias de borde para JSONL; no se filtran al núcleo tensorial, GPT ni CUDA.
 - La feature `cuda` es opcional; `src/lib.rs` limita CUDA a Linux.
 - CUDA Driver API se carga dinámicamente; NVRTC compila los kernels y cuBLAS realiza operaciones matriciales.
 - El host, los loaders, la serialización, el modelo y los optimizadores están escritos en Rust. Los kernels del dispositivo son código CUDA compilado por NVRTC; por tanto, “todo Rust” no describe literalmente el código que ejecuta la GPU.
