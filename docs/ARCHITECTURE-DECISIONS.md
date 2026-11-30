@@ -1,9 +1,9 @@
 # Decisiones de arquitectura e interoperabilidad
 
-**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `feat/tokenizer-jsonl-rebased`, tras integrar PR #28 y PR #29. Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
+**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `feature/cuda-training-state`, tras integrar PR #28, PR #29 y PR #31. Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
 
 **Estado:** propuesta arquitectónica aprobada para guiar el trabajo; los contratos y adaptadores descritos aquí no implican que ya estén implementados.
-**Ámbito:** rama de integración `feature/cuda-training-state` (PR #19) y adaptador JSONL integrado por PR #28, seguimiento en issues #20–#27.
+**Ámbito:** rama de integración `feature/cuda-training-state` (PR #19) y adaptador JSONL integrado por PR #28–#31; seguimiento de arquitectura en issues #20–#27.
 **Principio rector:** conservar y evolucionar el motor propio Rust/CUDA. Los formatos, datasets y modelos externos se conectan mediante adaptadores aislados; nunca se convierten en dependencias del motor de entrenamiento.
 
 ## 1. Objetivos y límites
@@ -131,16 +131,16 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 2 | Issue #26 | **Completada** — fingerprints SHA-256 y TrainingState v4 |
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
 | 4 | Issue #21 | **Completada** — contrato mínimo de datasets aprobado |
-| 5 | Issue #27 / PR #28 | **Completada y fusionada** — JSONL incremental en `gpt_train`; JSONL directo en `tokenizer_train` queda como trabajo posterior |
-| 6 | PR #29 | En validación — rechazo de claves JSON duplicadas mediante visitor `serde` |
-| 7 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
-| 8 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
+| 5 | Issue #27 / PR #28–#31 | **Completada y fusionada** — JSONL compartido por `gpt_train` y `tokenizer_train`, claves duplicadas rechazadas y muestreo BPE de flujo |
+| 6 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
+| 7 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
+
 
 Esta secuencia no autoriza a fusionar la PR #19 ni a marcar issues como completadas antes de que sus criterios se verifiquen. Los cambios de código se harán en la rama de trabajo, tras revisar el HEAD y los diffs actuales, y con pruebas registradas.
 
 ## 8. Estado verificado y asuntos pendientes
 
-En la revisión del 29-11-2026, la PR #19 sigue abierta y en borrador. BF16 de inferencia está implementado; BF16 de entrenamiento, AdamW 8-bit y offload siguen pendientes. El checkpoint es transaccional: modelo, AdamW y estado del DataLoader se publican juntos en `<modelo>.ckpt`, y los ficheros separados son espejos de compatibilidad. `TrainingState` v4 incorpora fingerprints SHA-256 para el loader en memoria; los estados legacy v1-v3 se leen pero reinician el muestreo. Issue #26 cerrada tras CI verde. La rama declara divergencia respecto a `main`; no debe sincronizarse a ciegas.
+En la revisión del 30-11-2026, PR #19 sigue abierta y en borrador. PR #28, #29 y #31 están integradas en `feature/cuda-training-state`; issue #27 está cerrada. BF16 de inferencia está implementado; BF16 de entrenamiento, AdamW 8-bit y offload siguen pendientes. El checkpoint es transaccional: modelo, AdamW y estado del DataLoader se publican juntos en `<modelo>.ckpt`, y los ficheros separados son espejos de compatibilidad. `TrainingState` v4 incorpora fingerprints SHA-256 para el loader en memoria; los estados legacy v1-v3 se leen pero reinician el muestreo. Issue #26 cerrada tras CI verde. La rama declara divergencia respecto a `main`; no debe sincronizarse a ciegas.
 
 La auditoría de la issue #20 identificó que el loader en memoria materializa corpus/tokens, el BPE propio no es un motor de embeddings semánticos y no se encontró un importador general de pesos externos. La ruta streaming reduce la memoria del corpus mediante cachés por bloques. En CUDA se añadió un snapshot de memoria global/contextual, pero falta contrastarlo con una ejecución física y perfilar picos por fase.
 
