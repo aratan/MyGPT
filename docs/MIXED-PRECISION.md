@@ -1,50 +1,63 @@
-# BF16 en inferencia con pesos maestros FP32
+# Mixed precision CUDA: BF16 inference and training
 
-## Qué se ha implementado
+## Semantics
 
-La inferencia CUDA puede ejecutar las proyecciones lineales del Transformer en
-BF16 usando `cublasGemmEx` con acumulación FP32:
+`--dtype fp32` remains the default. `--dtype bf16` is available only with
+`gpt_train --device cuda` and `gpt_chat --device cuda`.
+
+The BF16 path uses BF16 operands for cuBLAS GEMMs and FP32 accumulation/output:
+
+- FP32 master weights remain authoritative.
+- Q/K/V, attention output, MLP projections and vocabulary projection use BF16
+  weight copies and BF16-quantized GEMM inputs.
+- GEMM accumulation and outputs remain FP32.
+- Activations retained for the backward tape, gradients, embedding tables,
+  LayerNorm, GELU, attention softmax, residuals, cross-entropy, gradient clipping,
+  AdamW moments and parameter updates remain FP32.
+- AdamW updates the FP32 masters, then refreshes the existing BF16 weight copies
+  in place. Checkpoints serialize only FP32 masters and FP32 optimizer state;
+  BF16 copies are regenerated when the model is loaded.
+- BF16 has the FP32 exponent width, so this path does not use FP16-style loss
+  scaling. Non-finite loss/gradient checks remain active.
+
+The full forward, recurrent TTC forward and cached decode use BF16 projections
+when the model is constructed in BF16 mode. LayerNorm, attention and the rest of
+the non-GEMM operations remain FP32.
+
+## Usage
 
 ```bash
-./target/release/gpt_chat --model ... --tokenizer ... --device cuda --dtype bf16
+./target/release/gpt_train \
+  --corpus data/train.txt \
+  --tokenizer artifacts/tokenizer.bpe \
+  --device cuda --dtype bf16 \
+  --steps 200 --batch-size 4 --context-length 64
 ```
 
-- Los **pesos maestros siguen en FP32** en VRAM; se crean copias BF16 solo para
-  las matrices de `q`, `k`, `v`, salida de atención, `fc1`, `fc2` y la proyección
-  final de vocabulario.
-- Las activaciones se convierten a BF16 justo antes de cada GEMM; la salida de
-  `cublasGemmEx` es FP32 (`CUDA_R_32F`) con `CUBLAS_COMPUTE_32F`.
-- LayerNorm, GELU, softmax, atención cacheada, residuales, KV cache y sampling
-  permanecen en FP32.
-- La conversión FP32→BF16 usa redondeo al par más cercano.
-- `--dtype fp32` sigue siendo el valor por defecto.
+To resume in BF16, pass `--dtype bf16` again. The checkpoint stores FP32
+parameters and optimizer state, not the execution precision; omitting the
+option resumes in the default FP32 mode.
 
-## Validación
+## Validation
 
-Tests en GPU real (`#[cfg(feature = "cuda")]`, se omiten sin dispositivo):
+GPU-conditional tests cover:
 
-- `bf16_linear_accumulates_in_fp32_and_matches_fp32_within_tolerance`: una
-  proyección BF16 se compara con la misma proyección FP32; error absoluto máximo
-  < `0.02` en la configuración del test.
-- `cuda_bf16_inference_matches_fp32_logits_within_tolerance_when_cuda_is_available`:
-  un GPT pequeño completo (prefill cacheado) se ejecuta en FP32 y BF16; la
-  diferencia máxima de logits es < `0.1`.
+- BF16 linear projection against FP32, with FP32 accumulation.
+- Full GPT forward/logit tolerance.
+- BF16 backward loss and global gradient error against FP32.
+- AdamW refresh of BF16 weight copies after updating FP32 masters.
 
-La tolerancia es mayor que la paridad FP32 porque BF16 tiene 8 bits de
-mantisa. No se afirma igualdad bit a bit ni que la secuencia greedy sea siempre
-idéntica; en la prueba de humo coincide, pero no es una garantía.
+These tests return early when no CUDA device is present. CI can validate
+compilation and CPU-hosted test discovery, but cannot prove the GPU kernels run
+correctly or measure performance. Physical validation on the target GPU remains
+required before removing the draft status from the CUDA integration PR.
 
-## Límites
+## Memory and performance limits
 
-- **Entrenamiento sigue en FP32.** `CudaGPT::backward*` rechaza un modelo
-  construido en BF16: no hay backward BF16 ni actualización de maestros con
-  gradientes de baja precisión.
-- TTC (`--ttc-cycles`) usa la ruta `forward` del bloque, que permanece FP32; el
-  modo BF16 acelera el decode cacheado, no los ciclos recurrentes.
-- Las copias BF16 **añaden** memoria (1.5× el tamaño de los pesos con maestros
-  FP32), no la reducen. El ahorro sería para un modo de almacenamiento sin
-  maestros, que no es lo que se implementa aquí.
-- No se ha implementado FP16 (`half`); solo BF16.
-- La caché de buffers del contexto retiene hasta 256 MiB de bloques libres por
-  tamaño exacto para evitar `cuMemAlloc/cuMemFree` repetidos. Se libera al
-  destruir el contexto.
+- BF16 copies add approximately 50% of the size of the projected FP32 weights;
+  they do not reduce memory for master weights.
+- Activations and backward tape remain FP32 in this first implementation, so
+  this is a Tensor Core compute path, not an activation-memory optimization.
+- No performance claim is made until FP32/BF16 training throughput, peak VRAM,
+  loss stability and validation quality are measured on the target GPU.
+- FP16 is not implemented.
