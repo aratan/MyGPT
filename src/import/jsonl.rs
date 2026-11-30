@@ -196,8 +196,11 @@ mod tests {
     #[test]
     fn accepts_utf8_bom_only_at_the_first_record_and_crlf() {
         let selector = JsonlTextSelector::new("/text").unwrap();
-        assert_eq!(selector.extract(b"\\xEF\\xBB\\xBF{\\\"text\\\":\\\"uno\\\"}\\r", "train", 1, true).unwrap(), "uno");
-        assert!(selector.extract(b"\\xEF\\xBB\\xBF{\\\"text\\\":\\\"dos\\\"}", "train", 2, false).is_err());
+        let mut line = vec![0xEF, 0xBB, 0xBF];
+        line.extend_from_slice(br#"{ "text": "uno" }"#);
+        line.push(b'\\r');
+        assert_eq!(selector.extract(&line, "train", 1, true).unwrap(), "uno");
+        assert!(selector.extract(&line, "train", 2, false).is_err());
     }
 
     #[test]
