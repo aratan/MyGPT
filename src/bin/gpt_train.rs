@@ -112,6 +112,7 @@ Datos:
   --context-length <N>         Tokens por secuencia (defecto: 128)
   --seed <N>                   Semilla de datos (defecto: 42)
   --device <modo>              auto, cpu o cuda (defecto: cpu)
+  --dtype <tipo>               fp32 (defecto) o bf16 (solo CUDA)
 
 Arquitectura, solo desde cero:
   --embedding-dim <N>          Defecto: 256
@@ -383,15 +384,16 @@ fn write_checkpoint(
     Ok(())
 }
 
-fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer> {
+fn build_trainer(device: Device, model: GPT, optimizer: AdamW, bf16: bool) -> Result<Trainer> {
     match device {
+        Device::Cpu if bf16 => Err(Error::new("--dtype bf16 requiere --device cuda")),
         Device::Cpu => Ok(Trainer::Cpu { model, optimizer }),
         Device::Cuda => {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             {
                 let runtime = CudaRuntime::discover()?;
                 let backend = CudaBackend::new(&runtime, 0)?;
-                let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
+                let gpu_model = CudaGPT::from_cpu_with_precision(&backend, &model, bf16)?;
                 let gpu_optimizer =
                     CudaOptimizerState::from_adamw(&backend, &gpu_model, &optimizer)?;
                 Ok(Trainer::Cuda {
@@ -465,6 +467,7 @@ fn run() -> Result<()> {
         &["--help", "--overwrite", "--no-monitor"],
         &[
             "--device",
+            "--dtype",
             "--loss-sigma",
             "--grad-limit",
             "--min-entropy-ratio",
@@ -533,6 +536,13 @@ fn run() -> Result<()> {
     let device = device::resolve(DevicePreference::parse(&cli::value(
         &args, "--device", "cpu",
     )?)?)?;
+    let dtype = cli::value(&args, "--dtype", "fp32")?;
+    let bf16 = match dtype.as_str() {
+        "fp32" => false,
+        "bf16" => true,
+        _ => return Err(Error::new("--dtype debe ser fp32 o bf16")),
+    };
+
     let monitor_enabled = !cli::has(&args, "--no-monitor");
     let monitor_config = TrainingMonitorConfig {
         loss_sigma_threshold: cli::float_value(&args, "--loss-sigma", 4.0)?,
@@ -839,7 +849,7 @@ fn run() -> Result<()> {
     } else {
         None
     };
-    let mut trainer = build_trainer(device, model, optimizer)?;
+    let mut trainer = build_trainer(device, model, optimizer, bf16)?;
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     if let Some(snapshot) = trainer.cuda_memory_snapshot()? {
         println!(
@@ -967,7 +977,7 @@ fn run() -> Result<()> {
                         // el nuevo y ambos conjuntos de pesos, gradientes y momentos AdamW
                         // coexisten en VRAM durante la restauración.
                         drop(trainer);
-                        trainer = build_trainer(device, restored, restored_optimizer)?;
+                        trainer = build_trainer(device, restored, restored_optimizer, bf16)?;
                         println!("  Restaurado checkpoint seguro: {}", path.display());
                         match saved {
                             Some(saved)

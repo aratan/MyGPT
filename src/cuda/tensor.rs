@@ -207,6 +207,26 @@ impl CudaBackend {
         })
     }
 
+    /// Actualiza una copia BF16 existente desde sus pesos maestros FP32.
+    /// No reserva otro buffer; se usa después de cada paso AdamW.
+    pub fn refresh_bf16(
+        &self,
+        source: &CudaTensor,
+        destination: &mut CudaBf16Tensor,
+    ) -> Result<()> {
+        if source.shape != destination.shape || source.len() != destination.len() {
+            return Err(Error::new(
+                "Los pesos maestros y la copia BF16 deben compartir shape",
+            ));
+        }
+        self.kernels.f32_to_bf16(
+            &source.buffer,
+            &mut destination.buffer,
+            source.len(),
+            None,
+        )
+    }
+
     /// Sube un tensor CPU como copia BF16 (pesos maestros siguen en FP32).
     pub fn upload_bf16(&self, tensor: &Tensor) -> Result<CudaBf16Tensor> {
         let shape = tensor.shape().to_vec();
@@ -696,6 +716,53 @@ impl CudaBackend {
         })
     }
 
+    /// Atención con proyecciones BF16 y acumulación FP32.
+    /// Las activaciones Q/K/V, el contexto y la salida permanecen FP32 para
+    /// el resto del bloque y para el backward.
+    pub fn multi_head_attention_activations_bf16(
+        &self,
+        input: &CudaTensor,
+        q_weights: &CudaBf16Tensor,
+        k_weights: &CudaBf16Tensor,
+        v_weights: &CudaBf16Tensor,
+        output_weights: &CudaBf16Tensor,
+        heads: usize,
+    ) -> Result<CudaAttentionActivations> {
+        if input.shape.len() != 3
+            || input.shape.iter().any(|dimension| *dimension == 0)
+            || heads == 0
+        {
+            return Err(Error::new(
+                "multi_head_attention BF16 requiere input [batch,seq,embedding] no vacío y heads > 0",
+            ));
+        }
+        let embedding = input.shape[2];
+        if embedding % heads != 0 {
+            return Err(Error::new("embedding debe ser divisible por heads"));
+        }
+        for weights in [q_weights, k_weights, v_weights, output_weights] {
+            if weights.shape != [embedding, embedding] {
+                return Err(Error::new(
+                    "Los pesos Q/K/V/O BF16 deben tener shape [embedding,embedding]",
+                ));
+            }
+        }
+        let quantized = self.to_bf16(input)?;
+        let queries = self.split_heads(&self.linear_bf16_input(&quantized, q_weights)?, heads)?;
+        let keys = self.split_heads(&self.linear_bf16_input(&quantized, k_weights)?, heads)?;
+        let values = self.split_heads(&self.linear_bf16_input(&quantized, v_weights)?, heads)?;
+        let attended = self.causal_attention(&queries, &keys, &values)?;
+        let context = self.merge_heads(&attended)?;
+        let output = self.linear_bf16(&context, output_weights)?;
+        Ok(CudaAttentionActivations {
+            queries,
+            keys,
+            values,
+            context,
+            output,
+        })
+    }
+
     /// Atención causal; Q/K/V tienen shape [batch, heads, seq_len, head_dim].
     pub fn causal_attention(
         &self,
@@ -1096,6 +1163,69 @@ impl CudaBackend {
         self.blas.matmul_row_major_stored(
             &input.buffer,
             &gradient.buffer,
+            &mut weight_gradient.buffer,
+            rows,
+            input_features,
+            rows,
+            output_features,
+            true,
+            false,
+        )?;
+        Ok((input_gradient, weight_gradient))
+    }
+
+    /// Backward lineal mixto: operandos BF16, acumulación y gradientes FP32.
+    pub fn linear_backward_bf16(
+        &self,
+        input: &CudaTensor,
+        weights: &CudaBf16Tensor,
+        gradient: &CudaTensor,
+    ) -> Result<(CudaTensor, CudaTensor)> {
+        if input.shape.len() != 3
+            || weights.shape.len() != 2
+            || input.shape.iter().any(|dimension| *dimension == 0)
+            || weights.shape.iter().any(|dimension| *dimension == 0)
+        {
+            return Err(Error::new(
+                "linear backward BF16 requiere input rank 3 y pesos rank 2 no vacíos",
+            ));
+        }
+        let (batch, seq, input_features) = (input.shape[0], input.shape[1], input.shape[2]);
+        let output_features = weights.shape[1];
+        if weights.shape[0] != input_features || gradient.shape != [batch, seq, output_features] {
+            return Err(Error::new("Shapes incompatibles en linear backward BF16"));
+        }
+        let rows = input.len() / input_features;
+        let input_count = rows
+            .checked_mul(input_features)
+            .ok_or_else(|| Error::new("Gradiente de entrada fuera de rango"))?;
+        let weight_count = input_features
+            .checked_mul(output_features)
+            .ok_or_else(|| Error::new("Gradiente de pesos fuera de rango"))?;
+        let quantized_input = self.to_bf16(input)?;
+        let quantized_gradient = self.to_bf16(gradient)?;
+        let mut input_gradient = CudaTensor {
+            shape: input.shape.clone(),
+            buffer: self.context.allocate_f32(input_count)?,
+        };
+        let mut weight_gradient = CudaTensor {
+            shape: weights.shape.clone(),
+            buffer: self.context.allocate_f32(weight_count)?,
+        };
+        self.blas.matmul_bf16_row_major_stored(
+            &quantized_gradient.buffer,
+            &weights.buffer,
+            &mut input_gradient.buffer,
+            rows,
+            output_features,
+            input_features,
+            output_features,
+            false,
+            true,
+        )?;
+        self.blas.matmul_bf16_row_major_stored(
+            &quantized_input.buffer,
+            &quantized_gradient.buffer,
             &mut weight_gradient.buffer,
             rows,
             input_features,

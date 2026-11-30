@@ -1,8 +1,8 @@
 # Auditoría de arquitectura AS-IS de MyGPT
 
 **Fecha:** 2026-11-30  
-**Rama auditada:** `feature/cuda-training-state`  
-**HEAD de código auditado:** `21bd76827bf1498e4d512a5a56edfd658447e7f2`  
+**Rama auditada:** `feat/cuda-bf16-training-final`  
+**HEAD de código auditado:** `c087c1e524da9fd901e7e093fd1e571c4ca34336`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría distingue las capacidades implementadas de los formatos y contratos todavía propuestos.
 
 ## 1. Resumen ejecutivo
@@ -82,7 +82,7 @@ CI comprueba calidad, tests y compilación en host, pero no certifica ejecución
 
 **Evidencia física existente:** `docs/CUDA_VALIDATION.md` registra forward/backward, AdamW, entrenamiento, reanudación, inferencia y paridad en RTX 4060. `docs/MEMORY-8GB.md` contiene mediciones de RAM/VRAM con `nvidia-smi`; por tanto, no es correcto afirmar que falta toda validación física.
 
-**Pendiente:** correlacionar el snapshot del contexto con `nvidia-smi` durante la misma ejecución, desglosar picos por fase/categoría de buffer y repetir benchmarks tras las optimizaciones. BF16 de entrenamiento con acumulación FP32 no está integrado en esta rama; PR #34 contiene una implementación en draft que requiere validación física. CI verde no sustituye esas mediciones.
+**Pendiente:** correlacionar el snapshot del contexto con `nvidia-smi` durante la misma ejecución, desglosar picos por fase/categoría de buffer y repetir benchmarks tras las optimizaciones. El código de entrenamiento BF16 con acumulación FP32 está en PR #34; falta validación física en RTX 4060. CI verde no sustituye esas mediciones.
 
 ### P2 — Descriptor persistente de dataset pendiente
 
@@ -98,7 +98,7 @@ La serialización actual es propia. No hay importador general de Safetensors/GGU
 
 ### P2 — Escalado de entrenamiento
 
-El entrenamiento actual es FP32; BF16 está limitado a proyecciones de inferencia. AdamW 8-bit, offload, paralelismo distribuido y entrenamiento multimodal no están implementados. Una RTX 4060 de 8 GB permite validar modelos pequeños, no entrenar un modelo de frontera a escala.
+El entrenamiento CUDA admite un modo BF16 mixto: operandos GEMM BF16, acumulación FP32 y maestros/activaciones/gradientes/AdamW FP32. La validación física de entrenamiento BF16 en RTX 4060 sigue pendiente. AdamW 8-bit, offload, paralelismo distribuido y entrenamiento multimodal no están implementados. Una RTX 4060 de 8 GB permite validar modelos pequeños, no entrenar un modelo de frontera a escala.
 
 ## 6. Arquitectura objetivo incremental (TO-BE)
 
@@ -117,9 +117,9 @@ No introducir simultáneamente todos los formatos. Cada adaptador debe tener un 
 | Prioridad | Trabajo | Criterio de salida |
 |---|---|---|
 | 1 | Fingerprints para loader en memoria y TrainingState v4 | **Completado** — issue #26 cerrada; CI verde |
-| 2 | DatasetDescriptor persistente | Procedencia/licencia, revisión, esquema y splits versionados; JSONL ya entra en `gpt_train` |
+| 2 | DatasetDescriptor persistente | Procedencia/licencia, revisión, esquema y splits versionados; JSONL ya entra en `gpt_train` y `tokenizer_train` |
 | 3 | Contrato de tokenizer y metadata | Incompatibilidad de vocabulario/IDs rechazada |
-| 4 | Auditoría de memoria y BF16 de entrenamiento | Instrumentación inicial implementada; medición física y desglose por fase pendientes |
+| 4 | Auditoría de memoria y BF16 de entrenamiento | Ruta BF16 implementada en PR #34; medir físicamente estabilidad, rendimiento, VRAM y desglose por fase |
 | 5 | Importador de contenedor para una arquitectura | Tensores completos, nombres/formas/dtypes validados |
 | 6 | EmbeddingModel semántico separado | Dimensión, pooling, tokenizer y versión declarados |
 

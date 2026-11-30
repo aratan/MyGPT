@@ -1,9 +1,9 @@
 # Decisiones de arquitectura e interoperabilidad
 
-**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `feature/cuda-training-state`, tras integrar PR #28, PR #29 y PR #31. Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
+**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `feat/cuda-bf16-training-final`, tras integrar PR #28, PR #29, PR #31 y PR #32; PR #33 y PR #34 siguen en draft. Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
 
 **Estado:** propuesta arquitectónica aprobada para guiar el trabajo; los contratos y adaptadores descritos aquí no implican que ya estén implementados.
-**Ámbito:** rama de integración `feature/cuda-training-state` (PR #19) y adaptador JSONL integrado por PR #28–#31; seguimiento de arquitectura en issues #20–#27.
+**Ámbito:** rama de integración `feature/cuda-training-state` (PR #19), JSONL integrado por PR #28–#31 y propuestas CUDA en PR #33/34.
 **Principio rector:** conservar y evolucionar el motor propio Rust/CUDA. Los formatos, datasets y modelos externos se conectan mediante adaptadores aislados; nunca se convierten en dependencias del motor de entrenamiento.
 
 ## 1. Objetivos y límites
@@ -100,7 +100,7 @@ La evolución prevista, no toda de implementación inmediata:
 
 1. Medición fiable de RAM/VRAM y eliminación de copias evitables.
 2. Kernels y benchmarks reproducibles con GPU en condiciones controladas.
-3. BF16 de entrenamiento con acumulación FP32, estabilidad y paridad numérica.
+3. BF16 de entrenamiento con acumulación FP32 — código en PR #34 (draft); falta validación física, estabilidad y paridad en RTX 4060.
 4. Checkpoint transaccional y recuperación ante fallos.
 5. Optimizador 8-bit/offload solo si las mediciones demuestran necesidad.
 6. Diseño compatible con paralelismo de datos/modelo y múltiples GPU, sin introducir ahora complejidad distribuida sin pruebas.
@@ -132,9 +132,11 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
 | 4 | Issue #21 | **Completada** — contrato mínimo de datasets aprobado |
 | 5 | Issue #27 / PR #28–#31 | **Completada y fusionada** — JSONL compartido por `gpt_train` y `tokenizer_train`, claves duplicadas rechazadas y muestreo BPE de flujo |
-| 6 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
+| 6 | PR #19 / PR #34 | Snapshot de memoria implementado; BF16 GEMM/backward/AdamW refresh implementados en PR #34; faltan mediciones físicas RAM/VRAM y validación BF16 en GPU |
 | 7 | PR #32 | **Integrado** — cache de handles `CUfunction` por módulo; pendiente medir impacto en host y GPU |
-| 8 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
+| 8 | PR #33 | Draft — atención shared-memory causal/KV; pendiente paridad física y benchmark |
+| 9 | PR #34 | Draft — GEMM/backward BF16 y refresco tras AdamW; pendiente validación física |
+| 10 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
 
 
 Esta secuencia no autoriza a fusionar la PR #19 ni a marcar issues como completadas antes de que sus criterios se verifiquen. Los cambios de código se harán en la rama de trabajo, tras revisar el HEAD y los diffs actuales, y con pruebas registradas.

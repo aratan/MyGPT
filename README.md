@@ -11,15 +11,15 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`; la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda` y `--dtype fp32|bf16` (BF16 solo CUDA); la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay validación física FP32 en una RTX 4060 Laptop (sm_89, driver 13.5); la ruta de entrenamiento BF16 requiere validación física adicional. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente CUDA Driver API, NVRTC y cuBLAS, y compila kernels en runtime:
 no requiere `nvcc`, `build.rs` ni CMake para compilar. El entrenamiento CUDA
 mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM. La inferencia
-CUDA usa KV cache por capa y sampling residente en GPU; `--dtype bf16` acelera las
-proyecciones lineales de inferencia con acumulación FP32, pero el entrenamiento
-sigue siendo FP32. La CI host no sustituye una prueba ejecutada en GPU NVIDIA física.
+CUDA usa KV cache por capa y sampling residente en GPU. `--dtype bf16` activa
+GEMM BF16 con acumulación FP32 en inferencia y entrenamiento; maestros,
+activaciones, gradientes y AdamW permanecen en FP32. La CI host no sustituye una prueba ejecutada en GPU NVIDIA física.
 
 ---
 
@@ -186,7 +186,7 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 - La inferencia CPU sigue disponible como referencia y fallback.
 - El entrenamiento GPU mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM; solo salen de la GPU el escalar de pérdida y, explícitamente, los checkpoints.
 - La generación usa KV cache residente en VRAM: el prompt se procesa una vez y cada paso evalúa solo el token nuevo. El sampling se ejecuta en GPU (penalización, temperatura y top-k) y solo devuelve el ID elegido; no se descargan los logits del vocabulario.
-- `gpt_chat --device cuda --dtype bf16` ejecuta las proyecciones lineales en BF16 con acumulación FP32, manteniendo los pesos maestros en FP32. El entrenamiento sigue siendo FP32 (ver [docs/MIXED-PRECISION.md](docs/MIXED-PRECISION.md)).
+- `gpt_train --device cuda --dtype bf16` y `gpt_chat --device cuda --dtype bf16` ejecutan GEMM BF16 con acumulación FP32 y pesos maestros FP32. El backward, gradientes y AdamW usan FP32; la validación física del entrenamiento BF16 sigue pendiente (ver [docs/MIXED-PRECISION.md](docs/MIXED-PRECISION.md)).
 - `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. `auto` usa CUDA si el binario se compiló con `--features cuda` y hay dispositivo; `cuda` falla de forma explícita si no está disponible (nunca hay fallback silencioso).
 - El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
 
@@ -553,6 +553,17 @@ Entrenamiento en GPU (requiere `cargo build --release --features cuda`):
   --output-state artifacts/model.bin.data
 ```
 
+Entrenamiento mixto BF16 en GPU (maestros, gradientes y AdamW FP32):
+
+```bash
+./target/release/gpt_train \
+  --corpus artifacts/synthetic.txt --tokenizer artifacts/tokenizer.bpe \
+  --device cuda --dtype bf16 --steps 200 --batch-size 4 --context-length 64 \
+  --output-model artifacts/model_bf16.bin
+```
+
+Al reanudar, añade de nuevo `--dtype bf16`; el checkpoint conserva los maestros FP32, no el modo de ejecución. Sin la opción se usa FP32.
+
 Entrenamiento desde JSONL (un objeto por línea, con el texto en un campo configurable):
 
 ```bash
@@ -565,7 +576,7 @@ Entrenamiento desde JSONL (un objeto por línea, con el texto en un campo config
   --steps 200 --batch-size 4 --context-length 64
 ```
 
-El selector es un JSON Pointer RFC 6901 (por ejemplo `/text` o `/message/content`). Los registros vacíos, inválidos o con un campo que no sea cadena detienen la importación. El límite por línea es 8 MiB. JSONL requiere splits explícitos, `--cache-dir` y `--jsonl-text-field`; `tokenizer_train` todavía recibe texto plano.
+El selector es un JSON Pointer RFC 6901 (por ejemplo `/text` o `/message/content`). Los registros vacíos, inválidos o con un campo que no sea cadena detienen la importación. El límite por línea es 8 MiB. JSONL requiere splits explícitos y `--jsonl-text-field`. `gpt_train` añade `--cache-dir`; `tokenizer_train` puede muestrear el flujo proyectado con `--max-train-bytes` sin materializar el corpus completo.
 
 El monitor está activo por defecto y se puede ajustar o desactivar:
 
@@ -588,6 +599,7 @@ El monitor está activo por defecto y se puede ajustar o desactivar:
 | `--max-seq-len` | `128` | Longitud máxima (≤ 256) |
 | `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización; al reanudar, `--lr` solo se aplica si se indica |
 | `--device` | `cpu` | `auto`, `cpu` o `cuda` |
+| `--dtype` | `fp32` | `fp32` o `bf16` (BF16 solo CUDA; vuelve a indicarlo al reanudar) |
 | `--train-ttc-cycles` | `1` | Profundidad recurrente máxima muestreada por batch |
 | `--loss-sigma`, `--grad-limit` | `4.0/10.0` | Umbrales del monitor |
 | `--min-entropy-ratio`, `--early-stop-patience`, `--max-rollbacks` | `0.05/3/3` | Parada de emergencia |
@@ -663,6 +675,7 @@ Cómputo extra en inferencia (profundidad recurrente, mismos pesos):
 |---|---|---|
 | `--model`, `--tokenizer` | obligatorios | Checkpoint y vocabulario |
 | `--device` | `cpu` | `auto`, `cpu` o `cuda`; los análisis y la traza usan la referencia CPU |
+| `--dtype` | `fp32` | `fp32` o `bf16` para inferencia CUDA |
 | `--mode` | `chat` | `chat` o `completion` |
 | `--strategy` | `greedy` | `greedy` o `sampling` |
 | `--temperature` | `1.0` | Temperatura de muestreo |
@@ -784,8 +797,7 @@ Se comprobó además:
   lo seleccionan con `--device cuda` cuando el binario se compila con
   `--features cuda`. La validación física en una RTX 4060 Laptop confirma
   los kernels y la paridad CPU/CUDA; la CI host no la sustituye.
-- BF16 está disponible solo para inferencia CUDA (`--dtype bf16`); el
-  entrenamiento permanece FP32 y el backward rechaza modelos BF16. No hay FP16.
+- BF16 está disponible para inferencia y entrenamiento CUDA (`--dtype bf16`): operandos GEMM BF16, acumulación FP32, pesos maestros/gradientes/AdamW FP32. Las copias BF16 se refrescan tras cada paso AdamW. La validación física de entrenamiento BF16 sigue pendiente. No hay FP16.
   La acumulación de gradientes sí está disponible (`--grad-accum`) para
   aumentar el batch efectivo sin multiplicar la memoria de activaciones.
 - Los checkpoints se publican como bundle transaccional `<modelo>.ckpt`
