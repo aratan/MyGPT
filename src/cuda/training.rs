@@ -557,9 +557,13 @@ mod tests {
     fn cuda_bf16_optimizer_refreshes_weight_copies_after_adamw_when_cuda_is_available() {
         let runtime = match CudaRuntime::discover() {
             Ok(runtime) => runtime,
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("SKIP CUDA BF16 AdamW refresh test: no usable CUDA runtime/device: {error}");
+                return;
+            }
         };
         let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        eprintln!("RUN CUDA BF16 AdamW refresh test on device 0");
         let pristine = GPT::new(32, 8, 2, 1, 16, 8, 11, 1.0e-5).unwrap();
         let mut gpu_model =
             CudaGPT::from_cpu_with_precision(&backend, &pristine, true).unwrap();
