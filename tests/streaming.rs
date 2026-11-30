@@ -450,9 +450,6 @@ fn jsonl_fixture(label: &str) -> Fixture {
             } else {
                 records.push_str(&format!("{{\"text\": \"{}\"}}\n", json_escape(&document)));
             }
-            if index % 7 == 0 {
-                records.push('\n');
-            }
         }
         // Un registro con escapes unicode, comillas, barra y controles.
         let escaped_document = "café ☕ emoji 😀 \"quoted\" \\ path\nsecond line\ttab";
@@ -572,11 +569,40 @@ fn jsonl_error(label: &str, content: &str) -> String {
 
 #[test]
 fn jsonl_rejects_records_without_a_text_string() {
-    assert!(jsonl_error("jsonl-missing", "{\"id\": 1}\n").contains("falta el campo 'text'"));
+    assert!(jsonl_error("jsonl-missing", "{\"id\": 1}\n").contains("no existe el campo seleccionado"));
     assert!(jsonl_error("jsonl-number", "{\"text\": 3}\n").contains("debe ser una cadena"));
-    assert!(jsonl_error("jsonl-duplicate", "{\"text\": \"a\", \"text\": \"b\"}\n")
-        .contains("duplicado"));
-    assert!(jsonl_error("jsonl-trailing", "{\"text\": \"a\"} extra\n")
-        .contains("contenido después"));
-    assert!(jsonl_error("jsonl-unclosed", "{\"text\": \"a\n").contains("cadena sin cerrar"));
+    assert!(jsonl_error("jsonl-trailing", "{\"text\": \"a\"} extra\n").contains("JSON inválido"));
+    assert!(jsonl_error("jsonl-unclosed", "{\"text\": \"a\n").contains("JSON inválido"));
+    assert!(jsonl_error("jsonl-blank", "{\"text\": \"a\"}\n\n").contains("línea vacía"));
+}
+
+
+#[test]
+fn jsonl_selector_changes_cache_identity() {
+    let fixture = jsonl_fixture("jsonl-selector-identity");
+    let text_pointer = mini_gpt::streaming::cache_file_name_with_selector(
+        "train",
+        &fixture.train_path,
+        &fixture.tokenizer_path,
+        &fixture.tokenizer,
+        8,
+        "/text",
+    );
+    let nested_pointer = mini_gpt::streaming::cache_file_name_with_selector(
+        "train",
+        &fixture.train_path,
+        &fixture.tokenizer_path,
+        &fixture.tokenizer,
+        8,
+        "/message/content",
+    );
+    assert_ne!(text_pointer, nested_pointer);
+}
+
+#[test]
+fn jsonl_rejects_records_larger_than_the_configured_limit() {
+    let oversized = format!("{{\"text\":\"{}\"}}\n", "x".repeat(8 * 1024 * 1024));
+    let error = jsonl_error("jsonl-oversized", &oversized);
+    assert!(error.contains("supera 8388608 bytes"));
+    assert!(error.contains("línea 1"));
 }
