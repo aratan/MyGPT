@@ -477,6 +477,28 @@ pub fn build_cache_with_selector(
     jsonl_text_pointer: &str,
     progress: &mut dyn FnMut(u64),
 ) -> Result<CacheHeader> {
+    build_cache_for_split(
+        source_path,
+        tokenizer_path,
+        tokenizer,
+        seq_len,
+        cache_path,
+        jsonl_text_pointer,
+        &source_path.display().to_string(),
+        progress,
+    )
+}
+
+fn build_cache_for_split(
+    source_path: &Path,
+    tokenizer_path: &Path,
+    tokenizer: &BpeTokenizer,
+    seq_len: usize,
+    cache_path: &Path,
+    jsonl_text_pointer: &str,
+    split_label: &str,
+    progress: &mut dyn FnMut(u64),
+) -> Result<CacheHeader> {
     if seq_len == 0 {
         return Err(Error::new("seq_len debe ser mayor que cero"));
     }
@@ -491,7 +513,7 @@ pub fn build_cache_with_selector(
         progress,
         source_format(source_path),
         jsonl_text_pointer,
-        source_path.display().to_string(),
+        format!("{split_label} ({})", source_path.display()),
     )
     .map_err(|error| Error::new(format!("Selector JSONL inválido: {error}")))?;
     let mut atomic = AtomicFile::new(cache_path)?;
@@ -1105,13 +1127,14 @@ impl StreamingDataLoader {
                 println!("  codificados {:.1} MiB", bytes as f64 / (1024.0 * 1024.0));
             }
         };
-        let header = build_cache_with_selector(
+        let header = build_cache_for_split(
             source,
             tokenizer_path,
             tokenizer,
             seq_len,
             &cache_path,
             jsonl_text_pointer,
+            label,
             &mut progress,
         )?;
         Ok((cache_path, header))
