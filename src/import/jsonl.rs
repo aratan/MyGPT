@@ -69,6 +69,14 @@ impl JsonlTextSelector {
                 format!("JSON inválido: {error}"),
             )
         })?;
+        if !value.is_object() {
+            return Err(record_error(
+                split,
+                &self.pointer,
+                line_number,
+                "cada registro debe ser un objeto JSON",
+            ));
+        }
         let selected = select_pointer(&value, &self.segments).ok_or_else(|| {
             record_error(
                 split,
