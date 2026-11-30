@@ -1,10 +1,14 @@
 use mini_gpt::cli;
 use mini_gpt::data::{
-    ensure_distinct_corpora, read_utf8_file, sample_corpus_utf8, split_corpus_utf8,
-    utf8_codepoint_count,
+    ensure_distinct_corpora, read_utf8_file, sample_corpus_utf8, sample_utf8_reader,
+    split_corpus_utf8, utf8_codepoint_count,
 };
+use mini_gpt::import::jsonl::{JsonlTextReader, JsonlTextSelector, DEFAULT_TEXT_POINTER};
+use mini_gpt::streaming::is_jsonl_source;
 use mini_gpt::BpeTokenizer;
 use std::borrow::Cow;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 fn print_help() {
@@ -34,6 +38,29 @@ fn nonempty_lines(text: &str) -> usize {
     text.lines().filter(|line| !line.is_empty()).count()
 }
 
+fn open_jsonl_reader(
+    path: &Path,
+    split: &str,
+    pointer: &str,
+) -> std::io::Result<JsonlTextReader<BufReader<File>>> {
+    let file = File::open(path)?;
+    JsonlTextReader::new(BufReader::new(file), split, pointer)
+}
+
+fn read_source_text(path: &Path, split: &str, pointer: &str) -> mini_gpt::Result<String> {
+    if is_jsonl_source(path) {
+        let mut reader = open_jsonl_reader(path, split, pointer)
+            .map_err(|error| mini_gpt::Error::new(format!("{}: {error}", path.display())))?;
+        let mut text = String::new();
+        reader
+            .read_to_string(&mut text)
+            .map_err(|error| mini_gpt::Error::new(format!("{}: {error}", path.display())))?;
+        Ok(text)
+    } else {
+        read_utf8_file(path)
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("Error: {error}");
@@ -59,6 +86,7 @@ fn run() -> mini_gpt::Result<()> {
             "--output",
             "--validation-ratio",
             "--progress-every",
+            "--jsonl-text-field",
         ],
     )?;
 
@@ -81,6 +109,28 @@ fn run() -> mini_gpt::Result<()> {
     let output_path = cli::value(&args, "--output", "tokenizer.bpe")?;
     let vocab_size = cli::size_value(&args, "--vocab-size", 2048, 260)?;
     let max_train_bytes = cli::size_value(&args, "--max-train-bytes", 0, 0)?;
+    let jsonl_text_pointer = cli::value(&args, "--jsonl-text-field", "")?;
+    let uses_jsonl = is_jsonl_source(Path::new(&train_path))
+        || (explicit_splits && is_jsonl_source(Path::new(&validation_path)));
+    if uses_jsonl && jsonl_text_pointer.is_empty() {
+        return Err(mini_gpt::Error::new(
+            "Las fuentes JSONL requieren --jsonl-text-field con un JSON Pointer, por ejemplo /text o /message/content",
+        ));
+    }
+    if !uses_jsonl && !jsonl_text_pointer.is_empty() {
+        return Err(mini_gpt::Error::new(
+            "--jsonl-text-field solo se puede usar con fuentes .jsonl o .json",
+        ));
+    }
+    let jsonl_text_pointer = if jsonl_text_pointer.is_empty() {
+        DEFAULT_TEXT_POINTER
+    } else {
+        jsonl_text_pointer.as_str()
+    };
+    if uses_jsonl {
+        JsonlTextSelector::new(jsonl_text_pointer)
+            .map_err(|error| mini_gpt::Error::new(format!("Selector JSONL inválido: {error}")))?;
+    }
     if max_train_bytes != 0 && max_train_bytes < 64 * 1024 {
         return Err(mini_gpt::Error::new(
             "--max-train-bytes debe ser 0 o al menos 65536 bytes",
@@ -109,20 +159,29 @@ fn run() -> mini_gpt::Result<()> {
     let train_file_bytes = std::fs::metadata(Path::new(&train_path))
         .map_err(|error| mini_gpt::Error::new(format!("Cannot inspect corpus: {error}")))?
         .len();
-    let sample = if max_train_bytes != 0 && train_file_bytes > max_train_bytes as u64 {
-        Some(sample_corpus_utf8(
-            Path::new(&train_path),
+    let train_source = Path::new(&train_path);
+    let sample = if max_train_bytes != 0 && is_jsonl_source(train_source) {
+        Some(sample_utf8_reader(
+            || open_jsonl_reader(train_source, "train", jsonl_text_pointer),
+            train_file_bytes,
             max_train_bytes,
+            &train_path,
         )?)
+    } else if max_train_bytes != 0 && train_file_bytes > max_train_bytes as u64 {
+        Some(sample_corpus_utf8(train_source, max_train_bytes)?)
     } else {
         None
     };
     let mut training_text: Cow<'_, str> = match &sample {
         Some(sample) => Cow::Borrowed(&sample.text),
-        None => Cow::Owned(read_utf8_file(Path::new(&train_path))?),
+        None => Cow::Owned(read_source_text(train_source, "train", jsonl_text_pointer)?),
     };
     let validation_text = if explicit_splits {
-        read_utf8_file(Path::new(&validation_path))?
+        read_source_text(
+            Path::new(&validation_path),
+            "validation",
+            jsonl_text_pointer,
+        )?
     } else if validation_ratio == 0.0 {
         String::new()
     } else {
@@ -182,8 +241,12 @@ fn run() -> mini_gpt::Result<()> {
     }
     tokenizer.save(Path::new(&output_path))?;
 
-    let train_tokens = if sample.is_some() {
-        let mut file = std::fs::File::open(Path::new(&train_path))
+    let train_tokens = if sample.is_some() && is_jsonl_source(train_source) {
+        let mut reader = open_jsonl_reader(train_source, "train", jsonl_text_pointer)
+            .map_err(|error| mini_gpt::Error::new(format!("{}: {error}", train_path)))?;
+        tokenizer.encode_reader(&mut reader, &mut std::io::sink())? as usize
+    } else if sample.is_some() {
+        let mut file = File::open(train_source)
             .map_err(|error| mini_gpt::Error::new(format!("Cannot open corpus: {error}")))?;
         tokenizer.encode_reader(&mut file, &mut std::io::sink())? as usize
     } else {
