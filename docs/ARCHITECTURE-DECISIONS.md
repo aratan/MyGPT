@@ -134,7 +134,8 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 5 | Issue #27 / PR #28–#31 | **Completada y fusionada** — JSONL compartido por `gpt_train` y `tokenizer_train`, claves duplicadas rechazadas y muestreo BPE de flujo |
 | 6 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
 | 7 | PR #32 | **Integrado** — cache de handles `CUfunction` por módulo; pendiente medir impacto en host y GPU |
-| 8 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
+| 8 | PR #33 | Atención compartida QK/softmax para causal y KV cache; pendiente paridad física y benchmark RTX 4060 |
+| 9 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
 
 
 Esta secuencia no autoriza a fusionar la PR #19 ni a marcar issues como completadas antes de que sus criterios se verifiquen. Los cambios de código se harán en la rama de trabajo, tras revisar el HEAD y los diffs actuales, y con pruebas registradas.
