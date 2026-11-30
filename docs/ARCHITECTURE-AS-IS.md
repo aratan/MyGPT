@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-30  
 **Rama auditada:** `fix/jsonl-import-contract`  
-**HEAD de código auditado:** `57c872f25670a8af6358942d794bd48568681836`  
+**HEAD de código auditado:** `ff41a5e5cbdccdd2bd10ef7707bade8e1f85dced`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría distingue las capacidades implementadas de los formatos y contratos todavía propuestos.
 
 ## 1. Resumen ejecutivo
@@ -21,6 +21,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 | Operaciones/autograd manual | `src/ops.rs`, `src/backprop.rs` | Backward implementado en Rust |
 | Modelo | `src/gpt.rs`, `src/embedding.rs`, `src/attention.rs`, `src/transformer.rs` | GPT propio; vocabulario y parámetros ligados al modelo |
 | Tokenizador | `src/tokenizer.rs` | Byte-level BPE, formato binario propio `MINIGPTB` |
+| Importación | `src/import/jsonl.rs` | Selector JSON Pointer, parser `serde_json`, errores por split/línea y límite 8 MiB |
 | Loader en memoria | `src/data.rs` | Materializa texto, IDs y secuencias |
 | Loader streaming | `src/streaming.rs` | Caché tokenizada por split y bloques; acepta texto plano y JSONL con selector explícito; RAM acotada por bloque y línea JSONL (8 MiB máx.) |
 | Estado de entrenamiento | `src/training_state.rs` | Versiones v1-v4; cursor/RNG, fingerprints SHA-256 en memoria y metadatos de loader |
@@ -127,6 +128,7 @@ No introducir simultáneamente todos los formatos. Cada adaptador debe tener un 
 - `src/data.rs`: `SequenceBatch`, `TextDataLoader`, `DataLoaderState`.
 - `src/streaming.rs`: caché, `CacheIdentity`, `StreamingDataLoader`.
 - `src/tokenizer.rs`: BPE y formato tokenizer.
+- `src/import/jsonl.rs`: proyección de registros JSONL mediante JSON Pointer.
 - `src/gpt.rs`, `src/transformer.rs`: arquitectura del modelo.
 - `src/checkpoint.rs`, `src/training_state.rs`: persistencia y reanudación.
 - `src/cuda/*.rs`: backend GPU.
