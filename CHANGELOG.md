@@ -32,6 +32,7 @@
 
 
 ### Added
+- JSONL import hardened: `serde_json` parser isolated in `src/import`, explicit JSON Pointer selector for `gpt_train`, 8 MiB per-record bound, blank-line rejection, and selector/version-aware cache identity.
 - Fuentes JSONL sobre la misma caché tokenizada y el mismo cargador por bloques: se extrae el campo `text` de cada registro, se concatena con salto de línea y se conserva el fingerprint SHA-256 del archivo crudo. Las fuentes JSONL requieren `--cache-dir`.
 - Checkpoint transaccional: modelo, AdamW y estado del DataLoader se publican juntos en `<model>.ckpt` con un único `rename` atómico (checksums SHA-256 por sección). Los ficheros separados se mantienen como espejo y la reanudación y los rollbacks prefieren el bundle; los checkpoints antiguos siguen cargándose.
 - Entrenamiento BPE acotado en memoria con `--max-train-bytes`: muestra determinista de 64 bloques equiespaciados, hash de la muestra y conteo del train completo por streaming. Medido con 128 MiB de corpus y 32 MiB de muestra: 220 MiB de RSS.
