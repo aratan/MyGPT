@@ -3,7 +3,9 @@ use mini_gpt::cli;
 use mini_gpt::data::{
     ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader,
 };
-use mini_gpt::streaming::{SequenceLoader, StreamingDataLoader, DEFAULT_BLOCK_SIZE};
+use mini_gpt::streaming::{
+    is_jsonl_source, SequenceLoader, StreamingDataLoader, DEFAULT_BLOCK_SIZE,
+};
 use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
 use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
@@ -703,6 +705,13 @@ fn run() -> Result<()> {
             seed,
         )?)
     } else {
+        if is_jsonl_source(Path::new(&corpus_path))
+            || is_jsonl_source(Path::new(&validation_corpus_path))
+        {
+            return Err(Error::new(
+                "Las fuentes JSONL requieren --cache-dir: se codifican una vez a caché y se leen por bloques",
+            ));
+        }
         let training_corpus = read_utf8_file(Path::new(&corpus_path))?;
         let (training_text, validation_text) = if validation_corpus_path.is_empty() {
             let split = split_corpus_utf8(&training_corpus, 0.1)?;
@@ -931,6 +940,11 @@ fn run() -> Result<()> {
                     };
                     if let Some((restored, mut restored_optimizer, saved)) = restored_set {
                         restored_optimizer.set_learning_rate(learning_rate)?;
+                        // Suelta el estado CUDA anterior antes de construir el nuevo. Si se
+                        // asigna directamente, el trainer viejo se libera después de reservar
+                        // el nuevo y ambos conjuntos de pesos, gradientes y momentos AdamW
+                        // coexisten en VRAM durante la restauración.
+                        drop(trainer);
                         trainer = build_trainer(device, restored, restored_optimizer)?;
                         println!("  Restaurado checkpoint seguro: {}", path.display());
                         match saved {

@@ -16,6 +16,7 @@ use crate::serialize::AtomicFile;
 use crate::sha256::{self, Sha256};
 use crate::tokenizer::BpeTokenizer;
 use crate::training_state::LoaderState;
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -114,7 +115,40 @@ pub fn cache_file_name(
     format!("{label}-{}.mgptc", &digest[..16])
 }
 
+const SOURCE_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceFormat {
+    Text,
+    Jsonl,
+}
+
+/// JSONL se reconoce por extensión (`.jsonl` o `.json`). El formato no cambia
+/// la caché ni el cargador: solo cómo se extrae el texto de la fuente.
+pub fn is_jsonl_source(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.to_ascii_lowercase())
+            .as_deref(),
+        Some("jsonl") | Some("json")
+    )
+}
+
+fn source_format(path: &Path) -> SourceFormat {
+    if is_jsonl_source(path) {
+        SourceFormat::Jsonl
+    } else {
+        SourceFormat::Text
+    }
+}
+
 /// Stream de entrada que calcula SHA-256 y valida UTF-8 de forma incremental.
+///
+/// El hash y el contador de bytes se calculan siempre sobre los bytes crudos de
+/// la fuente, de modo que una caché JSONL se invalida igual que una de texto.
+/// Para JSONL, el flujo emitido al tokenizador son los valores `text` de cada
+/// registro, separados por un salto de línea.
 struct SourceReader<'a> {
     file: File,
     hasher: Sha256,
@@ -122,10 +156,17 @@ struct SourceReader<'a> {
     utf8_carry: Vec<u8>,
     progress: &'a mut dyn FnMut(u64),
     next_progress: u64,
+    format: SourceFormat,
+    raw: Vec<u8>,
+    line: Vec<u8>,
+    line_number: usize,
+    output: Vec<u8>,
+    output_cursor: usize,
+    finished: bool,
 }
 
 impl<'a> SourceReader<'a> {
-    fn new(file: File, progress: &'a mut dyn FnMut(u64)) -> Self {
+    fn new(file: File, progress: &'a mut dyn FnMut(u64), format: SourceFormat) -> Self {
         Self {
             file,
             hasher: Sha256::new(),
@@ -133,6 +174,13 @@ impl<'a> SourceReader<'a> {
             utf8_carry: Vec::with_capacity(4),
             progress,
             next_progress: 64 * 1024 * 1024,
+            format,
+            raw: vec![0u8; SOURCE_CHUNK_BYTES],
+            line: Vec::new(),
+            line_number: 0,
+            output: Vec::new(),
+            output_cursor: 0,
+            finished: false,
         }
     }
 
@@ -140,10 +188,10 @@ impl<'a> SourceReader<'a> {
         self.hasher.clone().finish()
     }
 
-    fn validate_utf8(&mut self, chunk: &[u8]) -> std::io::Result<()> {
-        let mut combined = Vec::with_capacity(self.utf8_carry.len() + chunk.len());
+    fn validate_pending(&mut self, count: usize) -> std::io::Result<()> {
+        let mut combined = Vec::with_capacity(self.utf8_carry.len() + count);
         combined.extend_from_slice(&self.utf8_carry);
-        combined.extend_from_slice(chunk);
+        combined.extend_from_slice(&self.raw[..count]);
         match std::str::from_utf8(&combined) {
             Ok(_) => self.utf8_carry.clear(),
             Err(error) if error.error_len().is_none() => {
@@ -160,28 +208,406 @@ impl<'a> SourceReader<'a> {
         }
         Ok(())
     }
-}
 
-impl Read for SourceReader<'_> {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.file.read(output)?;
+    /// Lee el siguiente fragmento de la fuente y lo traduce al flujo de texto.
+    fn fill(&mut self) -> std::io::Result<bool> {
+        let count = {
+            let Self { file, raw, .. } = self;
+            file.read(raw)?
+        };
         if count == 0 {
+            self.finished = true;
             if !self.utf8_carry.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "la fuente termina con una secuencia UTF-8 incompleta",
                 ));
             }
-            return Ok(0);
+            if self.format == SourceFormat::Jsonl && !self.line.is_empty() {
+                let line: Vec<u8> = std::mem::take(&mut self.line);
+                self.push_jsonl_line(&line)?;
+            }
+            return Ok(false);
         }
-        self.validate_utf8(&output[..count])?;
-        self.hasher.update(&output[..count]);
+        self.validate_pending(count)?;
+        self.hasher.update(&self.raw[..count]);
         self.bytes += count as u64;
         if self.bytes >= self.next_progress {
             (self.progress)(self.bytes);
             self.next_progress += 64 * 1024 * 1024;
         }
-        Ok(count)
+        match self.format {
+            SourceFormat::Text => self.output.extend_from_slice(&self.raw[..count]),
+            SourceFormat::Jsonl => self.decode_jsonl_chunk(count)?,
+        }
+        Ok(true)
+    }
+
+    fn decode_jsonl_chunk(&mut self, count: usize) -> std::io::Result<()> {
+        self.line.extend_from_slice(&self.raw[..count]);
+        while let Some(offset) = self.line.iter().position(|&byte| byte == b'\n') {
+            let text = decode_jsonl_record(&self.line[..offset], self.line_number + 1)?;
+            self.line_number += 1;
+            if let Some(text) = text {
+                self.output.extend_from_slice(text.as_bytes());
+                self.output.push(b'\n');
+            }
+            self.line.drain(..=offset);
+        }
+        Ok(())
+    }
+
+    fn push_jsonl_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        let text = decode_jsonl_record(line, self.line_number + 1)?;
+        self.line_number += 1;
+        if let Some(text) = text {
+            self.output.extend_from_slice(text.as_bytes());
+            self.output.push(b'\n');
+        }
+        Ok(())
+    }
+}
+
+impl Read for SourceReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.output_cursor < self.output.len() {
+                let available = self.output.len() - self.output_cursor;
+                let count = available.min(output.len());
+                output[..count]
+                    .copy_from_slice(&self.output[self.output_cursor..self.output_cursor + count]);
+                self.output_cursor += count;
+                if self.output_cursor == self.output.len() {
+                    self.output.clear();
+                    self.output_cursor = 0;
+                }
+                return Ok(count);
+            }
+            if self.finished {
+                return Ok(0);
+            }
+            self.fill()?;
+        }
+    }
+}
+
+const JSON_MAX_DEPTH: usize = 64;
+
+/// Extrae el campo `text` de un registro JSONL. Las claves y valores
+/// desconocidos se validan y se descartan; el registro debe ser un objeto JSON
+/// con un único campo `text` de tipo cadena.
+fn decode_jsonl_record(line: &[u8], line_number: usize) -> std::io::Result<Option<Cow<'_, str>>> {
+    let line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
+    let line = std::str::from_utf8(line).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSONL línea {line_number}: no es UTF-8 válido ({error})"),
+        )
+    })?;
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    jsonl_text_field(line).map(Some).map_err(|reason| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSONL línea {line_number}: {reason}"),
+        )
+    })
+}
+
+fn jsonl_text_field(line: &str) -> std::result::Result<Cow<'_, str>, String> {
+    let mut parser = JsonParser {
+        bytes: line.as_bytes(),
+        pos: 0,
+    };
+    parser.skip_whitespace();
+    if parser.peek() != Some(b'{') {
+        return parser.error("se esperaba un objeto JSON");
+    }
+    parser.pos += 1;
+    let mut text: Option<Cow<'_, str>> = None;
+    parser.skip_whitespace();
+    if parser.peek() == Some(b'}') {
+        parser.pos += 1;
+    } else {
+        loop {
+            let key = parser.parse_string()?;
+            parser.skip_whitespace();
+            if parser.peek() != Some(b':') {
+                return parser.error("se esperaba ':' después de una clave");
+            }
+            parser.pos += 1;
+            parser.skip_whitespace();
+            if key == "text" {
+                if text.is_some() {
+                    return parser.error("el campo 'text' está duplicado");
+                }
+                if parser.peek() != Some(b'"') {
+                    return parser.error("el campo 'text' debe ser una cadena");
+                }
+                text = Some(parser.parse_string()?);
+            } else {
+                parser.skip_value(0)?;
+            }
+            parser.skip_whitespace();
+            match parser.peek() {
+                Some(b',') => {
+                    parser.pos += 1;
+                    parser.skip_whitespace();
+                }
+                Some(b'}') => {
+                    parser.pos += 1;
+                    break;
+                }
+                _ => return parser.error("se esperaba ',' o '}' en el objeto"),
+            }
+        }
+    }
+    parser.skip_whitespace();
+    if parser.pos != parser.bytes.len() {
+        return parser.error("hay contenido después del objeto JSON");
+    }
+    text.ok_or_else(|| "falta el campo 'text'".to_string())
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn error<T>(&self, message: &str) -> std::result::Result<T, String> {
+        Err(format!("{message} (columna {})", self.pos + 1))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_string(&mut self) -> std::result::Result<Cow<'a, str>, String> {
+        let bytes: &'a [u8] = self.bytes;
+        self.skip_whitespace();
+        if self.peek() != Some(b'"') {
+            return self.error("se esperaba una cadena");
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut segment = self.pos;
+        let mut decoded: Option<Vec<u8>> = None;
+        loop {
+            let Some(byte) = self.peek() else {
+                return self.error("cadena sin cerrar");
+            };
+            match byte {
+                b'"' => {
+                    let end = self.pos;
+                    self.pos += 1;
+                    if let Some(mut buffer) = decoded {
+                        buffer.extend_from_slice(&bytes[segment..end]);
+                        let value = String::from_utf8(buffer)
+                            .map_err(|_| "la cadena no es UTF-8 válido".to_string())?;
+                        return Ok(Cow::Owned(value));
+                    }
+                    let value = std::str::from_utf8(&bytes[start..end])
+                        .map_err(|_| "la cadena no es UTF-8 válido".to_string())?;
+                    return Ok(Cow::Borrowed(value));
+                }
+                b'\\' => {
+                    let buffer = decoded.get_or_insert_with(Vec::new);
+                    buffer.extend_from_slice(&bytes[segment..self.pos]);
+                    self.pos += 1;
+                    let escape = self.bump().ok_or_else(|| "escape incompleto".to_string())?;
+                    let character = match escape {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => self.parse_unicode_escape()?,
+                        _ => return self.error("escape desconocido"),
+                    };
+                    let mut utf8 = [0u8; 4];
+                    buffer.extend_from_slice(character.encode_utf8(&mut utf8).as_bytes());
+                    segment = self.pos;
+                }
+                byte if byte < 0x20 => {
+                    return self.error("carácter de control sin escapar en la cadena")
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> std::result::Result<u32, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return self.error("escape unicode incompleto");
+        }
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let digit = (self.bytes[self.pos] as char)
+                .to_digit(16)
+                .ok_or_else(|| "escape unicode inválido".to_string())?;
+            value = value * 16 + digit;
+            self.pos += 1;
+        }
+        Ok(value)
+    }
+
+    fn parse_unicode_escape(&mut self) -> std::result::Result<char, String> {
+        let first = self.parse_hex4()?;
+        let code = if (0xD800..0xDC00).contains(&first) {
+            if self.bytes.get(self.pos) != Some(&b'\\')
+                || self.bytes.get(self.pos + 1) != Some(&b'u')
+            {
+                return self.error("sustituto alto sin pareja");
+            }
+            self.pos += 2;
+            let second = self.parse_hex4()?;
+            if !(0xDC00..0xE000).contains(&second) {
+                return self.error("pareja de sustitutos inválida");
+            }
+            0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+        } else if (0xDC00..0xE000).contains(&first) {
+            return self.error("sustituto bajo sin pareja");
+        } else {
+            first
+        };
+        char::from_u32(code).ok_or_else(|| "código unicode inválido".to_string())
+    }
+
+    fn skip_value(&mut self, depth: usize) -> std::result::Result<(), String> {
+        if depth > JSON_MAX_DEPTH {
+            return self.error("anidamiento JSON demasiado profundo");
+        }
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'"') => {
+                self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_whitespace();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.parse_string()?;
+                    self.skip_whitespace();
+                    if self.peek() != Some(b':') {
+                        return self.error("se esperaba ':' en el objeto");
+                    }
+                    self.pos += 1;
+                    self.skip_whitespace();
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            self.skip_whitespace();
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return self.error("se esperaba ',' o '}' en el objeto"),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_whitespace();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_whitespace();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            self.skip_whitespace();
+                        }
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return self.error("se esperaba ',' o ']' en el array"),
+                    }
+                }
+            }
+            Some(b't') => self.literal(b"true"),
+            Some(b'f') => self.literal(b"false"),
+            Some(b'n') => self.literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => self.error("valor JSON inválido"),
+        }
+    }
+
+    fn literal(&mut self, expected: &[u8]) -> std::result::Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
+            self.pos += expected.len();
+            Ok(())
+        } else {
+            self.error("literal JSON inválido")
+        }
+    }
+
+    fn number(&mut self) -> std::result::Result<(), String> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return self.error("número JSON inválido");
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let fraction_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == fraction_start {
+                return self.error("número JSON inválido");
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exponent_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exponent_start {
+                return self.error("número JSON inválido");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -296,7 +722,7 @@ pub fn build_cache(
             source_path.display()
         ))
     })?;
-    let mut reader = SourceReader::new(file, progress);
+    let mut reader = SourceReader::new(file, progress, source_format(source_path));
     let mut atomic = AtomicFile::new(cache_path)?;
     let start = Instant::now();
     {

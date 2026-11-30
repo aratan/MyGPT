@@ -404,3 +404,179 @@ fn streaming_state_roundtrip_preserves_vectors() {
     restored.restore_state(&state).unwrap();
     assert_eq!(state, restored.state());
 }
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::new();
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Escribe el mismo corpus dos veces: texto plano y JSONL con el campo `text`.
+/// El texto esperado es la concatenación de cada `text` más un salto de línea.
+fn jsonl_fixture(label: &str) -> Fixture {
+    let dir = std::env::temp_dir().join(format!(
+        "mini_gpt_streaming_{}_{}",
+        std::process::id(),
+        label
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (split, prefix, repeats) in [("train", "robot", 900usize), ("validation", "kitten", 140)] {
+        let mut text = String::new();
+        let mut records = String::new();
+        for index in 0..repeats {
+            let document = format!(
+                "the little {prefix} number {index} walks slowly through the garden. then it smiles."
+            );
+            text.push_str(&document);
+            text.push('\n');
+            if index == 0 {
+                records.push('\u{feff}');
+            }
+            if index % 4 == 0 {
+                records.push_str(&format!(
+                    "{{\"id\": {index}, \"meta\": {{\"tags\": [\"a\", null, true], \"score\": -1.5e2}}, \"text\": \"{}\"}}\n",
+                    json_escape(&document)
+                ));
+            } else {
+                records.push_str(&format!("{{\"text\": \"{}\"}}\n", json_escape(&document)));
+            }
+            if index % 7 == 0 {
+                records.push('\n');
+            }
+        }
+        // Un registro con escapes unicode, comillas, barra y controles.
+        let escaped_document = "café ☕ emoji 😀 \"quoted\" \\ path\nsecond line\ttab";
+        text.push_str(escaped_document);
+        text.push('\n');
+        records.push_str(
+            "{\"text\":\"caf\\u00e9 \\u2615 emoji \\ud83d\\ude00 \\\"quoted\\\" \\\\ path\\nsecond line\\ttab\"}\n",
+        );
+        std::fs::write(dir.join(format!("{split}.jsonl")), records).unwrap();
+        std::fs::write(dir.join(format!("{split}.txt")), &text).unwrap();
+    }
+
+    let train_text = std::fs::read_to_string(dir.join("train.txt")).unwrap();
+    let validation_text = std::fs::read_to_string(dir.join("validation.txt")).unwrap();
+    let mut tokenizer = BpeTokenizer::new(420).unwrap();
+    tokenizer.train(train_text.as_bytes(), |_, _| {});
+    let tokenizer_path = dir.join("tokenizer.bpe");
+    tokenizer.save(&tokenizer_path).unwrap();
+    let train_path = dir.join("train.jsonl");
+    let validation_path = dir.join("validation.jsonl");
+
+    Fixture {
+        dir,
+        tokenizer_path,
+        train_path,
+        validation_path,
+        train_text,
+        validation_text,
+        tokenizer,
+    }
+}
+
+#[test]
+fn jsonl_source_produces_the_same_batches_as_text() {
+    let fixture = jsonl_fixture("jsonl-equivalence");
+    let seq_len = 8;
+    let mut memory = SequenceLoader::Memory(
+        TextDataLoader::new(
+            &fixture.tokenizer,
+            &fixture.train_text,
+            &fixture.validation_text,
+            seq_len,
+            3,
+            7,
+            true,
+        )
+        .unwrap(),
+    );
+    let mut streamed = SequenceLoader::Streaming(streaming(&fixture, seq_len, 3, 4, 7));
+
+    let expected = all_batches(&mut memory, |loader| loader.next_batch().unwrap());
+    let actual = all_batches(&mut streamed, |loader| loader.next_batch().unwrap());
+    assert_eq!(key_histogram(&expected), key_histogram(&actual));
+
+    let mut memory = SequenceLoader::Memory(
+        TextDataLoader::new(
+            &fixture.tokenizer,
+            &fixture.train_text,
+            &fixture.validation_text,
+            seq_len,
+            3,
+            7,
+            true,
+        )
+        .unwrap(),
+    );
+    let mut streamed = SequenceLoader::Streaming(streaming(&fixture, seq_len, 3, 4, 7));
+    let expected = all_batches(&mut memory, |loader| loader.next_validation_batch().unwrap());
+    let actual = all_batches(&mut streamed, |loader| {
+        loader.next_validation_batch().unwrap()
+    });
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn jsonl_cache_fingerprint_covers_the_raw_file() {
+    let fixture = jsonl_fixture("jsonl-fingerprint");
+    let loader = streaming(&fixture, 8, 2, 4, 11);
+    let identity = loader.cache_identity().clone();
+    assert_eq!(
+        identity.training_source_sha256,
+        mini_gpt::sha256::file_digest(&fixture.train_path).unwrap()
+    );
+
+    let original = std::fs::read_to_string(&fixture.train_path).unwrap();
+    let replacement = original.replace("robot", "horse");
+    assert_eq!(replacement.len(), original.len());
+    std::fs::write(&fixture.train_path, replacement).unwrap();
+
+    let rebuilt = streaming(&fixture, 8, 2, 4, 11);
+    assert_ne!(
+        identity.training_source_sha256,
+        rebuilt.cache_identity().training_source_sha256
+    );
+}
+
+fn jsonl_error(label: &str, content: &str) -> String {
+    let fixture = jsonl_fixture(label);
+    let source = fixture.dir.join("invalid.jsonl");
+    std::fs::write(&source, content).unwrap();
+    let result = StreamingDataLoader::open_or_build(
+        &fixture.dir.join("cache-invalid"),
+        &source,
+        &fixture.validation_path,
+        &fixture.tokenizer_path,
+        &fixture.tokenizer,
+        8,
+        2,
+        4,
+        1,
+    );
+    match result {
+        Ok(_) => panic!("el JSONL inválido no debe aceptarse"),
+        Err(error) => format!("{error}"),
+    }
+}
+
+#[test]
+fn jsonl_rejects_records_without_a_text_string() {
+    assert!(jsonl_error("jsonl-missing", "{\"id\": 1}\n").contains("falta el campo 'text'"));
+    assert!(jsonl_error("jsonl-number", "{\"text\": 3}\n").contains("debe ser una cadena"));
+    assert!(jsonl_error("jsonl-duplicate", "{\"text\": \"a\", \"text\": \"b\"}\n")
+        .contains("duplicado"));
+    assert!(jsonl_error("jsonl-trailing", "{\"text\": \"a\"} extra\n")
+        .contains("contenido después"));
+    assert!(jsonl_error("jsonl-unclosed", "{\"text\": \"a\n").contains("cadena sin cerrar"));
+}

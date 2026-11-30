@@ -53,6 +53,17 @@ No se aceptará una caché solo por ruta/tamaño/mtime: se requiere identidad de
 
 **Implementación efectiva:** en lugar de un manifiesto separado, cada caché es un único fichero autodescriptivo con cabecera de 256 bytes (magic `MGPTTC01`, versión, `seq_len`, vocabulario, fingerprints SHA-256 de fuente y tokenizador, checksum del payload y `tail_tokens`). El nombre del fichero deriva de fuente, tokenizador y `seq_len`. La publicación usa temporal + `fsync` + rename, y el conjunto caché+loader se publica atómicamente respecto a la reanudación.
 
+### 4.1 Fuentes JSONL
+
+Además de texto plano, el constructor de caché acepta JSONL. La detección es por extensión (`.jsonl` o `.json`) y no cambia el formato de caché ni el cargador: el adaptador solo extrae el texto antes de codificar.
+
+- Cada línea no vacía debe ser un objeto JSON con un campo `text` de tipo cadena. Si falta, está duplicado o no es una cadena, la construcción falla indicando el número de línea.
+- Los demás campos se validan como JSON y se descartan, incluidos objetos y arrays anidados.
+- Los textos se concatenan en orden con un salto de línea, equivalente a un corpus de texto con un documento por línea.
+- Se admiten los escapes JSON estándar (`\"`, `\\`, `\n`, `\t`, `\uXXXX` y pares sustitutos). Un carácter de control sin escapar falla sin publicar caché.
+- El SHA-256 y `source_bytes` de la cabecera se calculan sobre el archivo JSONL crudo, de modo que la invalidación por contenido sigue funcionando aunque el texto extraído sea idéntico.
+- JSONL exige `--cache-dir`: el camino en memoria no interpreta JSON y `gpt_train` lo rechaza con un error explícito. `tokenizer_train` todavía no lee JSONL; gzip y Parquet no están soportados.
+
 ## 5. Etapa C: cargador por bloques
 
 Un cargador de disco lee registros de tamaño fijo y construye `SequenceBatch` directamente. El acceso a disco queda fuera de kernels y del modelo.
@@ -118,6 +129,7 @@ No se cambiará el comportamiento por defecto ni se afirmará equivalencia hasta
 - Error de disco lleno/escritura fallida sin publicar una caché válida.
 - Benchmarks de RSS y throughput, sin asumir que streaming será automáticamente más rápido.
 - Muestra BPE determinista, dentro del presupuesto, válida en UTF-8 y con hash estable.
+- JSONL: equivalencia de batches con el texto concatenado, escapes, registros inválidos sin publicar caché y fingerprint sobre el archivo crudo.
 - Presupuesto cero, presupuesto menor que 64 KiB y uso con `--corpus` legacy rechazados.
 
 ## 9. Lo que no se hará en esta etapa

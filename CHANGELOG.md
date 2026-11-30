@@ -23,6 +23,7 @@
 ## [Unreleased]
 
 ### Documentation
+- Auditoría de memoria y rendimiento CUDA medida en RTX 4060 Laptop, en `docs/MEMORY-8GB.md`: pico de VRAM por batch (medido por PID), inventario de copias host-device por paso y análisis del defecto `O(seq·head_dim²)` del kernel de atención.
 - Añadida la guía `docs/CUDA-TRAINING.md` con arquitectura del backend, compilación,
   selección `--device`, entrenamiento/reanudación, validación RTX 4060 y límites actuales.
 - Corregida la descripción arquitectónica del documento TTC: el modelo actual usa
@@ -31,6 +32,7 @@
 
 
 ### Added
+- Fuentes JSONL sobre la misma caché tokenizada y el mismo cargador por bloques: se extrae el campo `text` de cada registro, se concatena con salto de línea y se conserva el fingerprint SHA-256 del archivo crudo. Las fuentes JSONL requieren `--cache-dir`.
 - Checkpoint transaccional: modelo, AdamW y estado del DataLoader se publican juntos en `<model>.ckpt` con un único `rename` atómico (checksums SHA-256 por sección). Los ficheros separados se mantienen como espejo y la reanudación y los rollbacks prefieren el bundle; los checkpoints antiguos siguen cargándose.
 - Entrenamiento BPE acotado en memoria con `--max-train-bytes`: muestra determinista de 64 bloques equiespaciados, hash de la muestra y conteo del train completo por streaming. Medido con 128 MiB de corpus y 32 MiB de muestra: 220 MiB de RSS.
 - Caché tokenizada por split y cargador por bloques con RAM acotada (`src/streaming.rs`): cabecera autodescriptiva con fingerprints SHA-256 de fuente y tokenizador, checksum del payload, publicación atómica y lectura por bloques barajados. Se activa con `--cache-dir` y `--block-size`; el camino en memoria se conserva para corpus pequeños.
@@ -48,6 +50,7 @@
 - Experimento de TinyStories repetido con los splits oficiales completos: 5000 pasos CUDA (5 282 304 parámetros, dos tramos de LR), caché de 584,8 M tokens reutilizada y validación final 2,8417 (perplejidad 17,14) en el paso 5000, con 719,2 MiB de RSS pico. Ver `docs/DATASET-TINYSTORIES.md`.
 
 ### Fixed
+- El rollback del monitor en CUDA suelta el trainer anterior antes de reconstruirlo; antes ambos conjuntos de pesos, gradientes y momentos AdamW coexistían en VRAM durante la restauración (pico medido de 424 a 312 MiB con la misma trayectoria de entrenamiento).
 - `gpt_train --lr` al reanudar aplica ahora el learning rate indicado; antes se ignoraba en silencio y el tramo continuaba con el valor guardado en AdamW, lo que impedía reproducir schedules por tramos.
 - Rollback del monitor restaura también el estado del data loader cuando el checkpoint lo contiene, evitando saltar batches tras volver a pesos anteriores.
 - `write_atomic` sincroniza el directorio tras el `rename` en Unix, y el test de fallo comprueba que no quedan temporales ni se reemplaza el destino.
