@@ -17,11 +17,13 @@ GPU no es una validación física del backend.
 
 ## 2. Estado funcional que debe probarse
 
-- Entrenamiento: forward, backward, clipping y AdamW residentes en VRAM.
+- Entrenamiento FP32: forward, backward, clipping y AdamW residentes en VRAM.
+- Entrenamiento BF16 (PR #34, aún draft): GEMM BF16 en proyecciones lineales,
+  acumulación/salida FP32, maestros FP32, gradientes FP32 y momentos AdamW FP32.
+  Las activaciones y la cinta de backward siguen en FP32; las copias BF16
+  incrementan la VRAM y no constituyen una técnica de ahorro de memoria.
 - Inferencia incremental: KV cache CPU/CUDA por capa.
 - Sampling: penalización, temperatura y top-k en GPU; se descarga solo el ID.
-- BF16: solo proyecciones lineales de inferencia con acumulación FP32. El
-  entrenamiento y backward continúan FP32.
 - TTC: profundidad recurrente CPU/CUDA y gradient checkpointing CUDA para
   ciclos múltiples.
 - Persistencia: modelo + AdamW + estado del DataLoader se publican juntos en
@@ -76,7 +78,7 @@ sí usó la GPU: el log imprime `Dispositivo: CUDA` y el proceso reservó VRAM.
 - Pico de RSS del proceso: 523,8 MiB; pico de VRAM total: 469 MiB (incluye
   ~315 MiB de escritorio).
 - Reanudación de 10 pasos con estado de datos v3: AdamW 30 → 40 y validation
-desde exactamente 6,466586, sin reiniciar el muestreo.
+  desde exactamente 6,466586, sin reiniciar el muestreo.
 - Checkpoint transaccional probado en CPU y CUDA: se guardó el bundle, se
   borraron modelo/AdamW/estado separados y la reanudación funcionó solo con
   `<model>.ckpt` (AdamW 1 → 2 en la prueba CUDA de humo).
@@ -95,7 +97,31 @@ funcional con el archivo `TinyStories-valid.txt` usado como corpus completo y
 dividido de nuevo por el proyecto. No equivalen a un benchmark oficial con los
 splits train/validation originales independientes.
 
-## 5. Registro de una nueva medición
+## 5. Validación física pendiente de BF16 (PR #34)
+
+La prueba automatizada principal compara forward, backward, loss y gradientes
+BF16 contra FP32 y debe ejecutarse en la GPU objetivo. En CI sin dispositivo,
+el test imprime `SKIP CUDA BF16 regression test` y termina correctamente; eso
+no cuenta como ejecución válida.
+
+En la RTX 4060, desde la raíz del repositorio y con la rama de la PR #34
+actualizada, ejecutar:
+
+```bash
+cargo test --features cuda cuda_bf16_forward_and_backward_match_fp32_within_tolerance_when_cuda_is_available -- --nocapture
+```
+
+El resultado válido debe incluir
+`RUN CUDA BF16 regression test on device 0`, no `SKIP`.
+
+Después de esa prueba se debe ejecutar un entrenamiento BF16 controlado con
+salidas nuevas y no destructivas, y comparar con FP32 usando la misma
+configuración y semilla. Registrar como mínimo: commit, GPU/driver, loss de
+entrenamiento y validación, tokens/s, pico VRAM del proceso, estabilidad
+(numéricos finitos) y restauración desde checkpoint. No afirmar una mejora de
+rendimiento antes de tener esas mediciones.
+
+## 6. Registro de una nueva medición
 
 Anotar modelo y VRAM total, driver, sistema operativo, Rust, commit probado,
 resultado de tests CUDA ejecutados (no solo omitidos), longitud de prompt,
