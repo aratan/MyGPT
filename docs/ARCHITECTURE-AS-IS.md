@@ -82,7 +82,7 @@ CI comprueba calidad, tests y compilación en host, pero no certifica ejecución
 
 **Evidencia física existente:** `docs/CUDA_VALIDATION.md` registra forward/backward, AdamW, entrenamiento, reanudación, inferencia y paridad en RTX 4060. `docs/MEMORY-8GB.md` contiene mediciones de RAM/VRAM con `nvidia-smi`; por tanto, no es correcto afirmar que falta toda validación física.
 
-**Pendiente:** correlacionar el snapshot del contexto con `nvidia-smi` durante la misma ejecución, desglosar picos por fase/categoría de buffer y repetir benchmarks tras las optimizaciones. BF16 de entrenamiento con acumulación FP32 sigue sin estar implementado. CI verde no sustituye esas mediciones.
+**Pendiente:** correlacionar el snapshot del contexto con `nvidia-smi` durante la misma ejecución, desglosar picos por fase/categoría de buffer y repetir benchmarks tras las optimizaciones. BF16 de entrenamiento con acumulación FP32 no está integrado en esta rama; PR #34 contiene una implementación en draft que requiere validación física. CI verde no sustituye esas mediciones.
 
 ### P2 — Descriptor persistente de dataset pendiente
 
