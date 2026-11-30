@@ -36,8 +36,8 @@ impl CudaGPT {
         Self::from_cpu_with_precision(backend, model, false)
     }
 
-    /// `bf16` mantiene los pesos maestros FP32 y crea copias BF16 para las
-    /// proyecciones de inferencia. El backward no admite este modo.
+    /// `bf16` mantiene los maestros FP32 y crea copias BF16 para los GEMM.
+    /// Forward/backward usan operandos BF16 con acumulación y gradientes FP32.
     pub fn from_cpu_with_precision(backend: &CudaBackend, model: &GPT, bf16: bool) -> Result<Self> {
         let embedding = model.embedding();
         let blocks = model
@@ -350,6 +350,18 @@ impl CudaGPT {
         Ok(())
     }
 
+    /// Actualiza las copias BF16 derivadas de los pesos maestros FP32.
+    /// No-op en modo FP32.
+    pub(crate) fn refresh_bf16_weights(&mut self, backend: &CudaBackend) -> Result<()> {
+        if let Some(weights) = &mut self.output_weights_bf16 {
+            backend.refresh_bf16(&self.output_weights, weights)?;
+        }
+        for block in &mut self.blocks {
+            block.refresh_bf16_weights(backend)?;
+        }
+        Ok(())
+    }
+
     /// `(parámetro, gradiente)` del índice indicado, en el orden de `GPT`.
     pub fn parameter(&self, index: usize) -> Option<(&CudaTensor, &CudaTensor)> {
         let gradient = self.gradients.get(index)?;
@@ -488,6 +500,7 @@ impl CudaGPT {
             final_norm_beta,
             epsilon,
             output_weights,
+            output_weights_bf16,
             gradients,
             ..
         } = self;
@@ -511,11 +524,16 @@ impl CudaGPT {
 
         let features =
             backend.layer_norm_last_dim(&hidden, final_norm_gamma, final_norm_beta, *epsilon)?;
-        let logits = backend.linear(&features, output_weights)?;
+        let logits = match output_weights_bf16.as_ref() {
+            Some(weights) => backend.linear_bf16(&features, weights)?,
+            None => backend.linear(&features, output_weights)?,
+        };
         let (loss, logits_gradient) =
             backend.cross_entropy(&logits, targets, mask_tensor, valid_positions)?;
-        let (features_gradient, output_weights_gradient) =
-            backend.linear_backward(&features, output_weights, &logits_gradient)?;
+        let (features_gradient, output_weights_gradient) = match output_weights_bf16.as_ref() {
+            Some(weights) => backend.linear_backward_bf16(&features, weights, &logits_gradient)?,
+            None => backend.linear_backward(&features, output_weights, &logits_gradient)?,
+        };
         let (final_input_gradient, final_gamma_gradient, final_beta_gradient) = backend
             .layer_norm_backward_last_dim(
                 &hidden,
@@ -590,11 +608,6 @@ impl CudaGPT {
         mask: Option<&[u8]>,
         cycles: usize,
     ) -> Result<f32> {
-        if self.output_weights_bf16.is_some() {
-            return Err(Error::new(
-                "El modo BF16 es solo para inferencia; el entrenamiento requiere FP32",
-            ));
-        }
         if cycles == 0 || cycles > TestTimeConfig::MAX_EXTRA_CYCLES + 1 {
             return Err(Error::new(format!(
                 "Los ciclos de entrenamiento deben estar entre 1 y {}",
@@ -673,6 +686,7 @@ impl CudaGPT {
             final_norm_beta,
             epsilon,
             output_weights,
+            output_weights_bf16,
             gradients,
             ..
         } = self;
@@ -707,12 +721,25 @@ impl CudaGPT {
             *epsilon,
         )?;
         let features = final_tape.record("gpt.features", features);
-        let logits = backend.linear(final_tape.get(features)?, output_weights)?;
+        let logits = match output_weights_bf16.as_ref() {
+            Some(weights) => backend.linear_bf16(final_tape.get(features)?, weights)?,
+            None => backend.linear(final_tape.get(features)?, output_weights)?,
+        };
         let (loss, logits_gradient) =
             backend.cross_entropy(&logits, targets, mask_tensor.as_ref(), valid_positions)?;
 
-        let (features_gradient, output_weights_gradient) =
-            backend.linear_backward(final_tape.get(features)?, output_weights, &logits_gradient)?;
+        let (features_gradient, output_weights_gradient) = match output_weights_bf16.as_ref() {
+            Some(weights) => backend.linear_backward_bf16(
+                final_tape.get(features)?,
+                weights,
+                &logits_gradient,
+            )?,
+            None => backend.linear_backward(
+                final_tape.get(features)?,
+                output_weights,
+                &logits_gradient,
+            )?,
+        };
         let (final_input_gradient, final_gamma_gradient, final_beta_gradient) = backend
             .layer_norm_backward_last_dim(
                 final_tape.get(final_input)?,
@@ -968,14 +995,14 @@ mod tests {
     use crate::gpt::{SamplingStrategy, GPT};
 
     #[test]
-    fn cuda_bf16_inference_matches_fp32_logits_within_tolerance_when_cuda_is_available() {
+    fn cuda_bf16_forward_and_backward_match_fp32_within_tolerance_when_cuda_is_available() {
         let runtime = match super::super::CudaRuntime::discover() {
             Ok(runtime) => runtime,
             Err(_) => return,
         };
         let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
         let model = GPT::new(64, 32, 4, 2, 64, 32, 17, 1.0e-5).unwrap();
-        let fp32_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let mut fp32_model = CudaGPT::from_cpu(&backend, &model).unwrap();
         let mut bf16_model = CudaGPT::from_cpu_with_precision(&backend, &model, true).unwrap();
         let tokens = [1u32, 5, 9, 3, 7, 2];
         let mut fp32_cache = fp32_model.new_kv_cache(&backend, 1).unwrap();
@@ -996,9 +1023,42 @@ mod tests {
             maximum < 0.1,
             "diferencia BF16/FP32 demasiado alta: {maximum}"
         );
-        assert!(bf16_model
+
+        let fp32_loss = fp32_model
             .backward(&backend, &tokens, 1, tokens.len(), &tokens, None)
-            .is_err());
+            .unwrap();
+        let bf16_loss = bf16_model
+            .backward(&backend, &tokens, 1, tokens.len(), &tokens, None)
+            .unwrap();
+        assert!(fp32_loss.is_finite() && bf16_loss.is_finite());
+        assert!(
+            (fp32_loss - bf16_loss).abs() / fp32_loss.abs().max(1.0) < 0.05,
+            "loss FP32 {fp32_loss} != BF16 {bf16_loss}"
+        );
+
+        let mut squared_difference = 0.0f64;
+        let mut squared_reference = 0.0f64;
+        for index in 0..fp32_model.parameter_count_refs() {
+            let fp32_gradient = backend
+                .to_host(fp32_model.gradient(index).unwrap())
+                .unwrap();
+            let bf16_gradient = backend
+                .to_host(bf16_model.gradient(index).unwrap())
+                .unwrap();
+            for (&reference, &actual) in fp32_gradient.data().iter().zip(bf16_gradient.data()) {
+                assert!(actual.is_finite(), "gradiente BF16 no finito en parámetro {index}");
+                let difference = f64::from(actual - reference);
+                squared_difference += difference * difference;
+                let reference = f64::from(reference);
+                squared_reference += reference * reference;
+            }
+        }
+        let relative_gradient_error =
+            (squared_difference / squared_reference.max(1.0e-12)).sqrt();
+        assert!(
+            relative_gradient_error < 0.25,
+            "error relativo global de gradientes BF16: {relative_gradient_error}"
+        );
     }
 
     #[test]
