@@ -64,7 +64,8 @@ JSONL se procesa como adaptador de importación dentro de la caché y el loader 
 - Se conserva el orden de los registros y se añade un LF tras cada texto proyectado. No se descartan líneas vacías ni se normalizan campos.
 - El SHA-256 y `source_bytes` siguen cubriendo los bytes JSONL originales. El nombre/identidad de caché incorpora versión del lector y selector, por lo que cambiar el campo invalida la caché y el estado reanudable.
 - Train y validation conservan cachés independientes y usan el mismo tokenizer/pipeline existente. No se crea un segundo loader ni un formato de caché.
-- `tokenizer_train` todavía consume texto plano; entrenar BPE directamente desde JSONL queda fuera de esta integración y debe resolverse antes de anunciar soporte JSONL completo para el flujo de preparación del tokenizer.
+- `gpt_train` y `tokenizer_train` consumen el mismo selector JSONL y el mismo `JsonlTextReader`; no existe un parser paralelo.
+- `tokenizer_train --max-train-bytes` usa dos pasadas sobre el texto proyectado para contar y extraer ventanas equiespaciadas con RAM acotada. Con `--max-train-bytes 0`, materializa el texto proyectado, igual que hace actualmente con texto plano.
 
 
 ## 5. Etapa C: cargador por bloques
