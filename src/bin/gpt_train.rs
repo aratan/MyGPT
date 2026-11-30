@@ -112,6 +112,7 @@ Datos:
   --context-length <N>         Tokens por secuencia (defecto: 128)
   --seed <N>                   Semilla de datos (defecto: 42)
   --device <modo>              auto, cpu o cuda (defecto: cpu)
+  --dtype <tipo>               fp32 (defecto) o bf16 (solo CUDA)
 
 Arquitectura, solo desde cero:
   --embedding-dim <N>          Defecto: 256
@@ -385,7 +386,7 @@ fn write_checkpoint(
 
 fn build_trainer(device: Device, model: GPT, optimizer: AdamW, bf16: bool) -> Result<Trainer> {
     match device {
-        Device::Cpu if bf16 => Err(Error::new(\"--dtype bf16 requiere --device cuda\")),
+        Device::Cpu if bf16 => Err(Error::new("--dtype bf16 requiere --device cuda")),
         Device::Cpu => Ok(Trainer::Cpu { model, optimizer }),
         Device::Cuda => {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
