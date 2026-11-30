@@ -29,6 +29,7 @@ pub mod rng;
 pub mod serialize;
 pub mod sha256;
 pub mod streaming;
+pub mod import;
 pub mod synthetic;
 pub mod tensor;
 pub mod tokenizer;
