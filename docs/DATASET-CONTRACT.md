@@ -185,4 +185,4 @@ Cada etapa debe aterrizar en PR independiente, sin implementar todos los formato
 
 Implementado: texto UTF-8, splits explícitos, guardas contra archivos duplicados, BPE propio, caché streaming por split, loader por bloques, fingerprints SHA-256 y lector JSONL para `gpt_train`. No implementado: manifiesto persistente común, JSONL directo en `tokenizer_train` y normalización genérica versionada.
 
-**Siguiente paso recomendado:** aprobar este contrato y crear el manifiesto mínimo más un lector JSONL como adaptador aislado. No tocar el modelo ni CUDA para esa implementación.
+**Siguiente paso recomendado:** implementar el manifiesto persistente de dataset/split y extender `tokenizer_train` para proyectar JSONL directamente a BPE. El lector JSONL de `gpt_train` ya está integrado con la caché streaming; no reimplementar esa ruta ni tocar GPT/CUDA.
