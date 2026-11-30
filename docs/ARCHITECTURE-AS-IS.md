@@ -78,15 +78,17 @@ El estado conserva la ruta del tokenizer y el loader streaming guarda su fingerp
 
 ### P1 — Soporte CUDA y validación física
 
-CI comprueba calidad, tests y compilación en host, pero no certifica ejecución CUDA. La ruta CUDA solo está soportada en Linux y depende del driver NVIDIA y de NVRTC/cuBLAS disponibles en ejecución. `CudaContext::memory_snapshot()` ya consulta memoria libre/total del dispositivo y bytes activos, pool y pico de buffers del contexto; `gpt_train` imprime snapshots inicial/final.
+CI comprueba calidad, tests y compilación en host, pero no certifica ejecución CUDA. La ruta CUDA solo está soportada en Linux y depende del driver NVIDIA y de NVRTC/cuBLAS disponibles en ejecución. `CudaContext::memory_snapshot()` consulta memoria libre/total del dispositivo y bytes activos, pool y pico de buffers del contexto; `gpt_train` imprime snapshots inicial/final.
 
-**Pendiente:** ejecutar entrenamiento físico y contrastar el snapshot con `nvidia-smi`; todavía no existe un desglose por fase ni por categoría de buffer. No inferir rendimiento ni pico total de VRAM por un build verde.
+**Evidencia física existente:** `docs/CUDA_VALIDATION.md` registra forward/backward, AdamW, entrenamiento, reanudación, inferencia y paridad en RTX 4060. `docs/MEMORY-8GB.md` contiene mediciones de RAM/VRAM con `nvidia-smi`; por tanto, no es correcto afirmar que falta toda validación física.
+
+**Pendiente:** correlacionar el snapshot del contexto con `nvidia-smi` durante la misma ejecución, desglosar picos por fase/categoría de buffer y repetir benchmarks tras las optimizaciones. BF16 de entrenamiento con acumulación FP32 sigue sin estar implementado. CI verde no sustituye esas mediciones.
 
 ### P2 — Descriptor persistente de dataset pendiente
 
-Texto/UTF-8 y JSONL están implementados en el pipeline streaming. JSONL usa `serde_json`, selector JSON Pointer y fingerprint de bytes originales. `tokenizer_train` aún no consume JSONL directamente. Parquet, Arrow, audio, imagen y multimodal no están implementados.
+Texto/UTF-8 y JSONL están implementados en `gpt_train` y `tokenizer_train`. JSONL usa `serde_json`, visitor `serde` que rechaza claves duplicadas, selector JSON Pointer y fingerprint de bytes originales en la caché streaming. Parquet, Arrow, audio, imagen y multimodal no están implementados.
 
-**Evolución mínima:** descriptor persistente de dataset/split, procedencia/licencia y transformaciones versionadas; extender el adaptador JSONL a `tokenizer_train` sin cargar el corpus completo.
+**Evolución mínima:** descriptor persistente de dataset/split, procedencia/licencia y transformaciones versionadas.
 
 ### P2 — Interoperabilidad de pesos/modelos no implementada
 
