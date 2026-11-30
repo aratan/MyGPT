@@ -1,7 +1,7 @@
 //! Mini GPT en Rust: tensor, BPE, transformer, entrenamiento e inferencia.
 //!
 //! Port del proyecto C++ homónimo, con los mismos formatos binarios de
-//! checkpoint y una implementación sin dependencias externas.
+//! checkpoint y dependencias de formato aisladas en adaptadores de borde.
 
 pub mod attention;
 pub mod backprop;
