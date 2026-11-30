@@ -32,6 +32,7 @@
 
 
 ### Added
+- Draft CUDA attention kernels reuse per-query softmax weights in shared memory for causal and KV-cache paths, with the original kernel retained as a long-sequence fallback pending GPU parity.
 - CUDA caches resolved `CUfunction` handles per module instead of calling `cuModuleGetFunction` on every launch.
 - `tokenizer_train` admite JSONL mediante el selector compartido y muestreo determinista de texto proyectado en dos pasadas.
 - JSONL import hardened: `serde_json` parser isolated in `src/import`, explicit JSON Pointer selector for `gpt_train`, 8 MiB per-record bound, blank-line and duplicate-key rejection, and selector/version-aware cache identity.
