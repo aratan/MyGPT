@@ -12,7 +12,7 @@ el motor todavía no hace.
 | Gradient checkpointing CPU | La ruta recurrente guarda solo la entrada de cada bloque; `transformer_block_backward` recomputa el forward del bloque. |
 | Gradient checkpointing CUDA | Implementado para `cycles > 1`: se retiene la entrada de cada bloque/ciclo y se recomputa con una cinta por bloque durante el backward. |
 | KV cache | Implementado en CPU/CUDA para inferencia. |
-| BF16 | Implementado solo para proyecciones lineales de inferencia CUDA; entrenamiento BF16 no implementado. |
+| BF16 | Ruta mixta de entrenamiento/inferencia implementada: GEMM BF16, acumulación FP32 y maestros/gradientes/AdamW FP32; validación física de entrenamiento pendiente. |
 | FP16 | **No implementado**. |
 | AdamW 8-bit | **No implementado**. |
 | Offload del optimizador a RAM | **No implementado**. `CudaOptimizerState` mantiene los momentos en VRAM; existen export/import para checkpoints, no para cada paso. |
@@ -55,9 +55,12 @@ Por ejemplo, 6 capas, batch 1, contexto 256 y dimensión 256 consumen unos
 24 MiB. El tamaño crece linealmente con batch, contexto y dimensión; en
 generación con ventanas largas puede ser un componente relevante del presupuesto.
 
-El modo BF16 actual es de inferencia y mantiene pesos maestros FP32 además de
-las copias BF16 de las matrices proyectadas. No debe contarse como una técnica
-de ahorro de VRAM para entrenamiento.
+El modo BF16 mixto mantiene pesos maestros, gradientes y momentos AdamW FP32,
+además de copias BF16 de las matrices proyectadas. Las activaciones y la cinta
+siguen en FP32. Por tanto, las copias BF16 añaden aproximadamente un 50% del
+tamaño de las matrices proyectadas y no reducen el consumo de VRAM en esta
+implementación. El beneficio esperado es cómputo Tensor Core, aún sin benchmark
+físico de entrenamiento.
 
 ### Medición real (RTX 4060 Laptop, 8 GiB)
 
@@ -169,10 +172,12 @@ Para 1.15B parámetros:
   las multiplica por `T`.
 
 Solo pesos + gradientes + AdamW FP32 superan los 18 GB. Por eso el plan de
-BF16 + AdamW 8-bit + offload es correcto: BF16 baja pesos/gradientes a ~2.3 GB
-cada uno, AdamW 8-bit a ~2.3 GB, y el offload libera esos estados de la VRAM.
-Aun así, con 8 GB el margen para activaciones es pequeño y hace falta
-checkpointing, batch 1 y secuencias cortas.
+La ruta BF16 mixta actual no resuelve ese límite: conserva maestros y
+gradientes FP32 y añade copias BF16 de las matrices proyectadas. Para un modelo
+de 1B harían falta reducción real del almacenamiento de pesos/gradientes,
+AdamW 8-bit validado, offload de estados y checkpointing; incluso entonces,
+con 8 GB el margen para activaciones sería pequeño y exigiría batch 1 y
+secuencias cortas.
 
 ## Qué reduce el checkpointing implementado
 
@@ -187,24 +192,29 @@ más de un ciclo:
 
 Esto no reduce pesos, gradientes ni estados del optimizador; solo activaciones.
 
-## Por qué no se añade BF16 de entrenamiento ni AdamW 8-bit en este cambio
+## Qué falta para validar BF16 y entrenar en 8 GB
 
-- BF16 de entrenamiento exige ampliar la ruta actual de inferencia BF16 a
-  backward, gradientes y actualización de pesos maestros FP32, con acumulación
-  FP32 y validación numérica. No basta con activar `--dtype bf16`.
-- AdamW 8-bit requiere cuantización/descuantización de momentos y cuidado con la
-  estabilidad; no hay aún una ruta FP32 validada de referencia para compararlo.
-- El offload real necesita que el paso de AdamW ocurra en host sobre pesos
-  maestros, o transferir momentos en cada paso; lo primero cambia la propiedad
-  residente del entrenamiento y lo segundo es más lento que entrenar en CPU.
+- La ruta de entrenamiento BF16 ya está implementada: GEMM BF16, acumulación
+  FP32, maestros/gradientes/momentos FP32 y refresco de copias tras AdamW.
+- Faltan pruebas físicas en RTX 4060: estabilidad durante varios cientos/miles
+  de pasos, paridad de pérdida/gradientes, tokens/s, pico VRAM y comparación con
+  FP32. Los tests condicionales de CI no sustituyen esa ejecución.
+- Esta ruta no es una optimización de memoria: mantiene activaciones y estados
+  FP32 y añade copias BF16. No debe usarse como argumento para afirmar que un
+  modelo de 1B cabe en 8 GB.
+- AdamW 8-bit requiere cuantización/descuantización de momentos y comparación de
+  estabilidad contra la referencia FP32; no está implementado.
+- El offload real necesita que AdamW opere en host sobre pesos maestros o
+  transferir momentos por paso; no está implementado y debe medirse frente al
+  coste de transferencias.
 
-Añadir un `TrainingMemoryConfig` con `use_bf16 = true` sin kernels BF16 daría
-una falsa sensación de soporte. Prefiero dejar estas tres piezas como trabajo
-explícito y mantener la corrección FP32.
+No añadir un `TrainingMemoryConfig` que prometa ahorro de memoria sin medirlo.
+Mantener explícitos el dtype de los maestros, activaciones, gradientes y estados
+del optimizador.
 
 ## Orden recomendado para un 1B real
 
-1. BF16 de entrenamiento con pesos maestros FP32, acumulación FP32 y validación numérica contra FP32.
+1. Validación física de la ruta BF16 mixta: estabilidad, paridad, tokens/s y VRAM pico en RTX 4060.
 2. Gradient checkpointing por capas (ya hay base para el bucle).
 3. AdamW 8-bit validado contra FP32 en un modelo pequeño.
 4. Offload de momentos a RAM con *pinning* y solapamiento de transferencias.
