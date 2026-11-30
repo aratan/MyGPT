@@ -103,6 +103,7 @@ Datos:
            --validation-corpus <ruta>   Split oficial de validación (junto a train)
            --cache-dir <ruta>           Caché tokenizada en disco y loader por bloques
            --block-size <N>             Registros por bloque en streaming (defecto: 4096)
+           --jsonl-text-field <pointer> JSON Pointer del texto, obligatorio para JSONL
            --tokenizer <ruta>           Vocabulario BPE
   --resume <ruta>              Checkpoint a continuar
   --steps <N>                  Pasos adicionales (defecto: 20)
