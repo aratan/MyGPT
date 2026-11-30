@@ -606,3 +606,92 @@ fn jsonl_rejects_records_larger_than_the_configured_limit() {
     assert!(error.contains("supera 8388608 bytes"));
     assert!(error.contains("línea 1"));
 }
+
+
+#[test]
+fn jsonl_nested_selector_reuses_the_existing_streaming_loader() {
+    let fixture = jsonl_fixture("jsonl-nested-selector");
+    for path in [&fixture.train_path, &fixture.validation_path] {
+        let source = std::fs::read(path).unwrap();
+        let mut projected = String::new();
+        for (index, line) in source.split(|byte| *byte == b'\\n').enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let line = if index == 0 {
+                line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line)
+            } else {
+                line
+            };
+            let value: serde_json::Value = serde_json::from_slice(line).unwrap();
+            let text = value["text"].as_str().unwrap();
+            projected.push_str("{\\"message\\":{\\"content\\":");
+            projected.push_str(&serde_json::to_string(text).unwrap());
+            projected.push_str("}}\\n");
+        }
+        std::fs::write(path, projected).unwrap();
+    }
+
+    let mut memory = SequenceLoader::Memory(
+        TextDataLoader::new(
+            &fixture.tokenizer,
+            &fixture.train_text,
+            &fixture.validation_text,
+            8,
+            3,
+            19,
+            true,
+        )
+        .unwrap(),
+    );
+    let mut streamed = SequenceLoader::Streaming(
+        StreamingDataLoader::open_or_build_with_jsonl_selector(
+            &fixture.dir.join("cache-nested"),
+            &fixture.train_path,
+            &fixture.validation_path,
+            &fixture.tokenizer_path,
+            &fixture.tokenizer,
+            8,
+            3,
+            4,
+            19,
+            "/message/content",
+        )
+        .unwrap(),
+    );
+
+    let expected = all_batches(&mut memory, |loader| loader.next_batch().unwrap());
+    let actual = all_batches(&mut streamed, |loader| loader.next_batch().unwrap());
+    assert_eq!(key_histogram(&expected), key_histogram(&actual));
+
+    let mut memory = SequenceLoader::Memory(
+        TextDataLoader::new(
+            &fixture.tokenizer,
+            &fixture.train_text,
+            &fixture.validation_text,
+            8,
+            3,
+            19,
+            true,
+        )
+        .unwrap(),
+    );
+    let mut streamed = SequenceLoader::Streaming(
+        StreamingDataLoader::open_or_build_with_jsonl_selector(
+            &fixture.dir.join("cache-nested"),
+            &fixture.train_path,
+            &fixture.validation_path,
+            &fixture.tokenizer_path,
+            &fixture.tokenizer,
+            8,
+            3,
+            4,
+            19,
+            "/message/content",
+        )
+        .unwrap(),
+    );
+    let expected = all_batches(&mut memory, |loader| loader.next_validation_batch().unwrap());
+    let actual = all_batches(&mut streamed, |loader| loader.next_validation_batch().unwrap());
+    assert_eq!(expected, actual);
+}
