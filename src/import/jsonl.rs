@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io;
+use std::io::{self, BufRead, Read};
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -399,5 +399,161 @@ mod tests {
     fn rejects_invalid_pointer_syntax() {
         assert!(JsonlTextSelector::new("text").is_err());
         assert!(JsonlTextSelector::new("/bad~2escape").is_err());
+    }
+}
+
+/// Lector incremental reutilizable por CLIs que necesitan consumir texto JSONL
+/// como un flujo Read (por ejemplo, el entrenamiento BPE).
+pub struct JsonlTextReader<R> {
+    reader: R,
+    selector: JsonlTextSelector,
+    split: String,
+    line_number: usize,
+    line: Vec<u8>,
+    output: Vec<u8>,
+    output_offset: usize,
+    eof: bool,
+}
+
+impl<R: BufRead> JsonlTextReader<R> {
+    pub fn new(
+        reader: R,
+        split: impl Into<String>,
+        pointer: impl Into<String>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            reader,
+            selector: JsonlTextSelector::new(pointer)?,
+            split: split.into(),
+            line_number: 0,
+            line: Vec::with_capacity(8 * 1024),
+            output: Vec::new(),
+            output_offset: 0,
+            eof: false,
+        })
+    }
+
+    fn next_record(&mut self) -> io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        self.line.clear();
+        let mut terminated = false;
+        let next_line = self.line_number + 1;
+
+        loop {
+            let mut consumed = 0usize;
+            let mut has_newline = false;
+            let mut reached_eof = false;
+            let mut too_long = false;
+            let mut segment = Vec::new();
+            {
+                let available = self.reader.fill_buf()?;
+                if available.is_empty() {
+                    reached_eof = true;
+                } else {
+                    let newline = available.iter().position(|byte| *byte == b'\n');
+                    let take = newline.unwrap_or(available.len());
+                    too_long = self.line.len().saturating_add(take) > MAX_LINE_BYTES;
+                    if !too_long {
+                        segment.extend_from_slice(&available[..take]);
+                    }
+                    consumed = take + usize::from(newline.is_some());
+                    has_newline = newline.is_some();
+                }
+            }
+
+            if too_long {
+                return Err(record_error(
+                    &self.split,
+                    self.selector.pointer(),
+                    next_line,
+                    format!("el registro JSONL supera {MAX_LINE_BYTES} bytes"),
+                ));
+            }
+            if reached_eof {
+                self.eof = true;
+                break;
+            }
+            self.line.extend_from_slice(&segment);
+            self.reader.consume(consumed);
+            if has_newline {
+                terminated = true;
+                break;
+            }
+        }
+
+        if self.line.is_empty() && !terminated {
+            return Ok(false);
+        }
+        self.line_number = next_line;
+        let text = self.selector.extract(
+            &self.line,
+            &self.split,
+            self.line_number,
+            self.line_number == 1,
+        )?;
+        self.output.clear();
+        self.output.extend_from_slice(text.as_bytes());
+        self.output.push(b'\n');
+        self.output_offset = 0;
+        Ok(true)
+    }
+}
+
+impl<R: BufRead> Read for JsonlTextReader<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.output_offset < self.output.len() {
+                let available = &self.output[self.output_offset..];
+                let count = available.len().min(output.len());
+                output[..count].copy_from_slice(&available[..count]);
+                self.output_offset += count;
+                return Ok(count);
+            }
+            if !self.next_record()? {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn reader_streams_nested_records_with_one_lf_separator() {
+        let input = br#"{"message":{"content":"uno"}}
+{"message":{"content":"dos"}}"#;
+        let mut reader =
+            JsonlTextReader::new(Cursor::new(input), "train", "/message/content").unwrap();
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        assert_eq!(output, "uno\ndos\n");
+    }
+
+    #[test]
+    fn reader_rejects_blank_lines_and_oversized_records() {
+        let mut reader =
+            JsonlTextReader::new(Cursor::new(b"{\"text\":\"a\"}\n\n"), "validation", "/text")
+                .unwrap();
+        let mut output = Vec::new();
+        let error = reader.read_to_end(&mut output).unwrap_err();
+        assert!(error.to_string().contains("validation"));
+        assert!(error.to_string().contains("línea 2"));
+
+        let large = format!("{{\"text\":\"{}\"}}", "x".repeat(MAX_LINE_BYTES));
+        let mut reader =
+            JsonlTextReader::new(Cursor::new(large.into_bytes()), "train", "/text").unwrap();
+        assert!(reader
+            .read_to_end(&mut output)
+            .unwrap_err()
+            .to_string()
+            .contains("supera"));
     }
 }

@@ -32,6 +32,7 @@
 
 
 ### Added
+- `tokenizer_train` admite JSONL mediante el selector compartido y muestreo determinista de texto proyectado en dos pasadas.
 - JSONL import hardened: `serde_json` parser isolated in `src/import`, explicit JSON Pointer selector for `gpt_train`, 8 MiB per-record bound, blank-line and duplicate-key rejection, and selector/version-aware cache identity.
 - Fuentes JSONL sobre la misma caché tokenizada y el mismo cargador por bloques: se extrae el campo configurado mediante JSON Pointer, se concatena con salto de línea y se conserva el fingerprint SHA-256 del archivo crudo. `gpt_train` requiere `--cache-dir` y `--jsonl-text-field` para JSONL.
 - Checkpoint transaccional: modelo, AdamW y estado del DataLoader se publican juntos en `<model>.ckpt` con un único `rename` atómico (checksums SHA-256 por sección). Los ficheros separados se mantienen como espejo y la reanudación y los rollbacks prefieren el bundle; los checkpoints antiguos siguen cargándose.

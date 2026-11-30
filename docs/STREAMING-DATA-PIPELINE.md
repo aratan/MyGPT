@@ -57,14 +57,22 @@ No se aceptará una caché solo por ruta/tamaño/mtime: se requiere identidad de
 
 JSONL se procesa como adaptador de importación dentro de la caché y el loader streaming existentes. La detección de formato sigue siendo por extensión (`.jsonl` o `.json`); el selector de texto es explícito y no se infiere.
 
-- Dependencia de borde: `serde_json = 1.0.154`, fijada en `Cargo.toml` y `Cargo.lock`; licencia MIT o Apache-2.0. El parser artesanal anterior se sustituye por `serde_json`.
-- En `gpt_train`, una fuente JSONL requiere `--cache-dir` y `--jsonl-text-field` con un JSON Pointer RFC 6901, por ejemplo `/text` o `/message/content`.
-- Cada línea debe contener un valor JSON cuyo selector resuelva a una cadena. JSON inválido, UTF-8 inválido, campo ausente, tipo incorrecto y línea vacía fallan con ruta/split y número de línea.
+- Dependencias de borde: `serde_json = 1.0.154` como parser y `serde = 1.0.229` para un visitor que rechaza claves duplicadas; ambas están fijadas en `Cargo.toml`/`Cargo.lock` y aisladas del núcleo.
+- `gpt_train` requiere `--cache-dir` y `--jsonl-text-field`; `tokenizer_train` requiere `--jsonl-text-field`. El selector es un JSON Pointer RFC 6901, por ejemplo `/text` o `/message/content`.
+- Cada línea debe contener un objeto JSON cuyo selector resuelva a una cadena. JSON inválido, claves duplicadas, UTF-8 inválido, campo ausente, tipo incorrecto y línea vacía fallan con split/ruta y número de línea.
 - El límite máximo por registro es 8 MiB. Se aplica mientras se acumula cada línea, no después de cargar el archivo completo.
 - Se conserva el orden de los registros y se añade un LF tras cada texto proyectado. No se descartan líneas vacías ni se normalizan campos.
 - El SHA-256 y `source_bytes` siguen cubriendo los bytes JSONL originales. El nombre/identidad de caché incorpora versión del lector y selector, por lo que cambiar el campo invalida la caché y el estado reanudable.
 - Train y validation conservan cachés independientes y usan el mismo tokenizer/pipeline existente. No se crea un segundo loader ni un formato de caché.
-- `tokenizer_train` todavía consume texto plano; entrenar BPE directamente desde JSONL queda fuera de esta integración y debe resolverse antes de anunciar soporte JSONL completo para el flujo de preparación del tokenizer.
+- `tokenizer_train` usa `JsonlTextReader` y puede muestrear el texto proyectado en dos pasadas con `--max-train-bytes`, sin cargar el corpus completo. Con presupuesto `0`, materializa el texto proyectado igual que el camino de texto plano.
+
+Ejemplo de preparación BPE desde un campo anidado:
+
+```bash
+tokenizer_train --train-corpus train.jsonl --validation-corpus validation.jsonl \
+  --jsonl-text-field /message/content --max-train-bytes 1048576 \
+  --vocab-size 8000 --output tokenizer.bpe
+```
 
 
 ## 5. Etapa C: cargador por bloques

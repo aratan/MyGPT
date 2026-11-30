@@ -1,6 +1,6 @@
 # Decisiones de arquitectura e interoperabilidad
 
-**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `feature/cuda-training-state` tras integrar PR #28. Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
+**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `feat/tokenizer-jsonl-rebased`, tras integrar PR #28 y PR #29. Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
 
 **Estado:** propuesta arquitectónica aprobada para guiar el trabajo; los contratos y adaptadores descritos aquí no implican que ya estén implementados.
 **Ámbito:** rama de integración `feature/cuda-training-state` (PR #19) y adaptador JSONL integrado por PR #28, seguimiento en issues #20–#27.

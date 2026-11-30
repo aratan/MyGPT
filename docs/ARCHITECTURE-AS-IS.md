@@ -1,15 +1,15 @@
 # Auditoría de arquitectura AS-IS de MyGPT
 
 **Fecha:** 2026-11-30  
-**Rama auditada:** `feature/cuda-training-state`  
-**HEAD de código auditado:** `429474083791b4eb98a3cb0fc6245badc3b70959`  
+**Rama auditada:** `feat/tokenizer-jsonl-rebased`  
+**HEAD de código auditado:** `e078c478dac995f056732f0979ddc6a865a0ba83`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría distingue las capacidades implementadas de los formatos y contratos todavía propuestos.
 
 ## 1. Resumen ejecutivo
 
 MyGPT es un motor GPT propio en Rust, con backend CPU y backend CUDA opcional para Linux. Mantiene dependencias de formato aisladas (`serde`/`serde_json`) para importar JSONL; el núcleo ML no depende de frameworks externos. Incluye entrenamiento GPT, BPE byte-level, generación, importación JSONL mediante `serde_json` aislado, caché/loader streaming y checkpoints transaccionales.
 
-No es todavía un framework genérico de entrenamiento de modelos externos. El contrato de datos es principalmente texto convertido a IDs BPE y secuencias `u32`; el modelo es la arquitectura GPT propia. No hay un importador general de pesos Safetensors/GGUF ni un runtime de modelos de embeddings semánticos externos.
+No es todavía un framework genérico de entrenamiento de modelos externos. El contrato de datos admite texto plano y JSONL proyectado a texto antes de BPE; los datos se convierten a IDs y secuencias `u32`; el modelo es la arquitectura GPT propia. No hay un importador general de pesos Safetensors/GGUF ni un runtime de modelos de embeddings semánticos externos.
 
 **Conclusión:** conservar el núcleo actual. Generalizar primero los contratos de dataset y tokenizer, sin añadir formatos ni traits vacíos. Los adaptadores de pesos/modelos deben ser una capa posterior e independiente.
 
