@@ -79,18 +79,32 @@ impl<R: BufRead> JsonlTextReader<R> {
         }
         self.line.clear();
         let mut terminated = false;
+        let current_line = self.line_number + 1;
 
         loop {
-            let available = self.reader.fill_buf()?;
-            if available.is_empty() {
-                self.eof = true;
-                break;
+            let mut consumed = 0usize;
+            let mut has_newline = false;
+            let mut reached_eof = false;
+            let mut too_long = false;
+            {
+                let available = self.reader.fill_buf()?;
+                if available.is_empty() {
+                    reached_eof = true;
+                } else {
+                    let newline = available.iter().position(|byte| *byte == b'\\n');
+                    let take = newline.unwrap_or(available.len());
+                    too_long = self.line.len().saturating_add(take) > self.max_line_bytes;
+                    if !too_long {
+                        self.line.extend_from_slice(&available[..take]);
+                    }
+                    consumed = take + usize::from(newline.is_some());
+                    has_newline = newline.is_some();
+                }
             }
 
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let take = newline.unwrap_or(available.len());
-            if self.line.len().saturating_add(take) > self.max_line_bytes {
-                return Err(self.record_error(
+            if too_long {
+                return Err(self.record_error_at(
+                    current_line,
                     io::ErrorKind::InvalidData,
                     format!(
                         "el registro supera el límite de {} bytes",
@@ -98,11 +112,12 @@ impl<R: BufRead> JsonlTextReader<R> {
                     ),
                 ));
             }
-            self.line.extend_from_slice(&available[..take]);
-            let consumed = take + usize::from(newline.is_some());
+            if reached_eof {
+                self.eof = true;
+                break;
+            }
             self.reader.consume(consumed);
-
-            if newline.is_some() {
+            if has_newline {
                 terminated = true;
                 break;
             }
@@ -163,13 +178,22 @@ impl<R: BufRead> JsonlTextReader<R> {
     }
 
     fn record_error(&self, kind: io::ErrorKind, message: impl AsRef<str>) -> io::Error {
+        self.record_error_at(self.line_number.max(1), kind, message)
+    }
+
+    fn record_error_at(
+        &self,
+        line_number: u64,
+        kind: io::ErrorKind,
+        message: impl AsRef<str>,
+    ) -> io::Error {
         io::Error::new(
             kind,
             format!(
                 "split '{}', selector '{}', línea {}: {}",
                 self.split,
                 self.selector_display,
-                self.line_number.max(1),
+                line_number,
                 message.as_ref()
             ),
         )
