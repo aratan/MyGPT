@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-30  
 **Rama auditada:** `feature/cuda-training-state`  
-**HEAD auditado:** `5852aa291cce20f35d269c1571c4852dba28ed83`  
+**HEAD de integración auditado:** `f59fc027faf038267b5d1e43039d03dd97795411`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría describe el código existente; no atribuye soporte a adaptadores que todavía no existen.
 
 ## 1. Resumen ejecutivo
