@@ -625,7 +625,7 @@ fn jsonl_nested_selector_reuses_the_existing_streaming_loader() {
             };
             let value: serde_json::Value = serde_json::from_slice(line).unwrap();
             let text = value["text"].as_str().unwrap();
-            projected.push_str("{\"message\":{\"content\":");
+            projected.push_str(r#"{"message":{"content":"#);
             projected.push_str(&serde_json::to_string(text).unwrap());
             projected.push_str("}}\n");
         }
