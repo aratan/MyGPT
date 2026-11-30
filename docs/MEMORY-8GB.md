@@ -152,10 +152,16 @@ lanzamiento. La rama de integración ya cachea `CUfunction` por módulo para eli
 búsquedas repetidas; su impacto en tiempo de host aún no se ha medido en la
 RTX 4060.
 
-No se ha modificado el kernel en esta auditoría: reescribirlo con softmax en
-una pasada reduce el trabajo por score de `O(head_dim²)` a `O(head_dim)` a
-igualdad numérica pendiente de validar, y exige ejecutar la paridad CPU/CUDA en
-GPU antes de darlo por bueno. Como mitigación inmediata, con el mismo número de
+PR #33 propone una ruta alternativa de atención causal y cacheada con pesos
+softmax en memoria compartida. Cada fila de consulta se procesa en un bloque:
+Q·K se calcula una sola vez por clave y los pesos se reutilizan para todas las
+dimensiones de salida, reduciendo el trabajo por score de `O(head_dim²)` a
+`O(head_dim)`. Para secuencias superiores a 6144 se conserva el kernel de
+referencia como fallback, evitando exceder 48 KiB de memoria compartida dinámica.
+
+La igualdad numérica aún debe validarse en RTX 4060. Los tiempos de la tabla
+anterior corresponden al kernel de referencia y no deben atribuirse a la nueva
+ruta hasta repetir el benchmark y la paridad CPU/CUDA en GPU. Como mitigación inmediata, con el mismo número de
 parámetros, subir de 4 a 8 cabezas es ~3× más rápido en esta medición.
 
 ## Presupuesto de memoria de un 1B
