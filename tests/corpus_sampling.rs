@@ -72,11 +72,11 @@ fn zero_budget_is_rejected() {
 fn jsonl_projected_stream_sampling_is_bounded_deterministic_and_utf8() {
     let source = format!("{{\"text\":\"{}\"}}\n", "á".repeat(100_000));
     let source_bytes = source.len() as u64;
-    let open = || {
+    let mut open = || {
         JsonlTextReader::new(Cursor::new(source.as_bytes()), "train", "/text")
     };
-    let first = sample_utf8_reader(open, source_bytes, 64 * 1024, "fixture.jsonl").unwrap();
-    let second = sample_utf8_reader(open, source_bytes, 64 * 1024, "fixture.jsonl").unwrap();
+    let first = sample_utf8_reader(&mut open, source_bytes, 64 * 1024, "fixture.jsonl").unwrap();
+    let second = sample_utf8_reader(&mut open, source_bytes, 64 * 1024, "fixture.jsonl").unwrap();
 
     assert!(first.sample_bytes <= 64 * 1024);
     assert_eq!(first.source_bytes, source_bytes);
@@ -126,7 +126,6 @@ fn tokenizer_train_accepts_nested_jsonl_and_bounded_sampling() {
         .output()
         .unwrap();
 
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         result.status.success(),
         "tokenizer_train failed: {}",
@@ -134,4 +133,5 @@ fn tokenizer_train_accepts_nested_jsonl_and_bounded_sampling() {
     );
     assert!(output.exists());
     assert!(String::from_utf8_lossy(&result.stdout).contains("Muestra determinista"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
