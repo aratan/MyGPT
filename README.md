@@ -553,6 +553,20 @@ Entrenamiento en GPU (requiere `cargo build --release --features cuda`):
   --output-state artifacts/model.bin.data
 ```
 
+Entrenamiento desde JSONL (un objeto por línea, con el texto en un campo configurable):
+
+```bash
+./target/release/gpt_train \
+  --train-corpus data/train.jsonl \
+  --validation-corpus data/validation.jsonl \
+  --cache-dir artifacts/cache \
+  --jsonl-text-field /message/content \
+  --tokenizer artifacts/tokenizer.bpe \
+  --steps 200 --batch-size 4 --context-length 64
+```
+
+El selector es un JSON Pointer RFC 6901 (por ejemplo `/text` o `/message/content`). Los registros vacíos, inválidos o con un campo que no sea cadena detienen la importación. El límite por línea es 8 MiB. JSONL requiere splits explícitos, `--cache-dir` y `--jsonl-text-field`; `tokenizer_train` todavía recibe texto plano.
+
 El monitor está activo por defecto y se puede ajustar o desactivar:
 
 ```bash
@@ -565,7 +579,7 @@ El monitor está activo por defecto y se puede ajustar o desactivar:
 | Opción | Defecto | Descripción |
 |---|---|---|
 | `--corpus` o `--train-corpus` + `--validation-corpus`, y `--tokenizer` | obligatorios al empezar | Corpus único legacy o splits oficiales separados |
-| `--resume` | – | Checkpoint a continuar |
+| `--cache-dir`, `--block-size` | – / `4096` | Caché tokenizada y lectura por bloques; obligatorio para JSONL |\n| `--jsonl-text-field` | – | JSON Pointer del campo de texto; obligatorio para JSONL |\n| `--resume` | – | Checkpoint a continuar |
 | `--steps` | `20` | Pasos de optimizador |
 | `--batch-size` | `2` | Secuencias por micro-batch |
 | `--grad-accum` | `1` | Micro-batches por paso |
