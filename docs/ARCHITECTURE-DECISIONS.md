@@ -130,7 +130,7 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 1 | Issue #20 | **Completada** — auditoría AS-IS documentada |
 | 2 | Issue #26 | **Completada** — fingerprints SHA-256 y TrainingState v4 |
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
-| 4 | Issue #21 | Siguiente — contrato mínimo de datasets; texto/JSONL primero |
+| 4 | Issue #21 | **Completada** — contrato mínimo de datasets aprobado |\n| 5 | Issue #27 / PR #28 | **Implementación en validación CI** — JSONL incremental con selector JSON Pointer y caché compartida |
 | 5 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
 | 6 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
 
