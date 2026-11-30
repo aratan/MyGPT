@@ -8,9 +8,10 @@
 use super::{
     dynamic, ContextInner, CudaBf16Buffer, CudaBuffer, CudaContext, CudaStream, Error, Result,
 };
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const NVRTC_SUCCESS: c_int = 0;
 
@@ -138,6 +139,9 @@ impl NvrtcApi {
 pub struct CudaKernelModule {
     context: Arc<ContextInner>,
     module: NonNull<c_void>,
+    // CUfunction permanece válido mientras viva el módulo; evita repetir
+    // cuModuleGetFunction en cada operación y cada capa del modelo.
+    functions: Mutex<HashMap<String, usize>>,
     _nvrtc: NvrtcApi,
 }
 
@@ -170,6 +174,7 @@ impl CudaKernelModule {
         Ok(Self {
             context: Arc::clone(&context.inner),
             module,
+            functions: Mutex::new(HashMap::new()),
             _nvrtc: nvrtc,
         })
     }
@@ -1713,21 +1718,33 @@ impl CudaKernelModule {
     }
 
     pub fn function<'module>(&'module self, name: &str) -> Result<CudaKernel<'module>> {
-        let name = CString::new(name).map_err(|_| Error::new("Nombre de kernel inválido"))?;
-        self.context.make_current()?;
-        let mut raw_function = std::ptr::null_mut();
-        check_cuda(
-            unsafe {
-                (self.context.api.module_get_function)(
-                    &mut raw_function,
-                    self.module.as_ptr(),
-                    name.as_ptr(),
-                )
-            },
-            "cuModuleGetFunction",
-        )?;
-        let function = NonNull::new(raw_function)
-            .ok_or_else(|| Error::new("CUDA devolvió una función de kernel nula"))?;
+        let mut functions = self
+            .functions
+            .lock()
+            .map_err(|_| Error::new("Cache de funciones CUDA envenenada"))?;
+        let function = if let Some(&pointer) = functions.get(name) {
+            NonNull::new(pointer as *mut c_void)
+                .ok_or_else(|| Error::new("Cache CUDA contiene una función nula"))?
+        } else {
+            let c_name =
+                CString::new(name).map_err(|_| Error::new("Nombre de kernel inválido"))?;
+            self.context.make_current()?;
+            let mut raw_function = std::ptr::null_mut();
+            check_cuda(
+                unsafe {
+                    (self.context.api.module_get_function)(
+                        &mut raw_function,
+                        self.module.as_ptr(),
+                        c_name.as_ptr(),
+                    )
+                },
+                "cuModuleGetFunction",
+            )?;
+            let function = NonNull::new(raw_function)
+                .ok_or_else(|| Error::new("CUDA devolvió una función de kernel nula"))?;
+            functions.insert(name.to_owned(), function.as_ptr() as usize);
+            function
+        };
         Ok(CudaKernel {
             module: self,
             function,
