@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-30  
 **Rama auditada:** `feature/cuda-training-state`  
-**HEAD de código auditado:** `21bd76827bf1498e4d512a5a56edfd658447e7f2`  
+**HEAD de código auditado:** `f2e70e950bb7876a9fa3aa01d082e0dc21145cc7`  
 **Alcance:** código Rust, pipeline de datos, tokenización, GPT, entrenamiento, CUDA, persistencia y dependencias. Esta auditoría distingue las capacidades implementadas de los formatos y contratos todavía propuestos.
 
 ## 1. Resumen ejecutivo
@@ -58,7 +58,7 @@ Los embeddings de token del GPT no son embeddings semánticos de recuperación. 
 
 `CheckpointBundle` publica tres secciones: modelo, AdamW y estado del loader. El bundle es la fuente de verdad y los ficheros separados son espejos de compatibilidad. La cabecera versionada contiene tamaños y SHA-256 por sección; el archivo se publica mediante `AtomicFile`.
 
-El estado de entrenamiento guarda rutas, época, tokens procesados y estado del loader. Desde la versión 4 guarda además SHA-256 de train, validation y tokenizer en modo memoria; streaming mantiene esos hashes en `CacheIdentity`. El tokenizer no se incrusta como sección independiente del bundle: se referencia por ruta y su identidad se verifica, pero el artefacto sigue siendo externo.
+El estado de entrenamiento guarda rutas, época, tokens procesados y estado del loader. Desde la versión 4 guarda además SHA-256 de train, validation y tokenizer en modo memoria; streaming mantiene esos hashes en `CacheIdentity`. El tokenizer no se incrusta como sección independiente del bundle: se referencia por ruta y su identidad se verifica, pero el artefacto sigue siendo externo. La CLI `gpt_train --resume` acepta tanto la ruta del modelo (`model.bin`) como la del bundle (`model.bin.ckpt`); normaliza ambas antes de resolver bundle, espejos legacy y nombres de salida (PR #36).
 
 ## 5. Hallazgos y riesgos priorizados
 
