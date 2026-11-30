@@ -2938,6 +2938,13 @@ mod attention_shared_tests {
     }
 
     #[test]
+    fn attention_block_size_scales_with_workload() {
+        assert_eq!(attention_block_threads(3, 2), 32);
+        assert_eq!(attention_block_threads(100, 64), 128);
+        assert_eq!(attention_block_threads(2_048, 64), 256);
+    }
+
+    #[test]
     fn shared_attention_matches_reference_for_non_power_of_two_lengths() {
         let runtime = match CudaRuntime::discover() {
             Ok(runtime) => runtime,
