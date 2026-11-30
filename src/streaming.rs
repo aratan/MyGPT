@@ -258,8 +258,7 @@ impl<'a> SourceReader<'a> {
                 ));
             }
             if self.format == SourceFormat::Jsonl && !self.line.is_empty() {
-                let line: Vec<u8> = std::mem::take(&mut self.line);
-                self.push_jsonl_line(&line)?;
+                self.push_jsonl_line()?;
             }
             return Ok(false);
         }
