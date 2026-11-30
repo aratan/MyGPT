@@ -84,9 +84,9 @@ CI comprueba calidad, tests y compilación en host, pero no certifica ejecución
 
 ### P2 — Descriptor persistente de dataset pendiente
 
-Texto/UTF-8 y JSONL están implementados en el pipeline streaming. JSONL usa `serde_json`, selector JSON Pointer y fingerprint de bytes originales. `tokenizer_train` aún no consume JSONL directamente. Parquet, Arrow, audio, imagen y multimodal no están implementados.
+Texto/UTF-8 y JSONL están implementados en el pipeline streaming. JSONL usa `serde_json`, selector JSON Pointer y fingerprint de bytes originales. `gpt_train` y `tokenizer_train` comparten el adaptador JSONL. Parquet, Arrow, audio, imagen y multimodal no están implementados.
 
-**Evolución mínima:** descriptor persistente de dataset/split, procedencia/licencia y transformaciones versionadas; extender el adaptador JSONL a `tokenizer_train` sin cargar el corpus completo.
+**Evolución mínima:** descriptor persistente de dataset/split, procedencia/licencia y transformaciones versionadas; añadir el manifiesto persistente de dataset/split; JSONL ya se consume desde ambos CLIs.
 
 ### P2 — Interoperabilidad de pesos/modelos no implementada
 
