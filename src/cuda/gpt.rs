@@ -395,7 +395,6 @@ impl CudaGPT {
             final_norm_gamma,
             final_norm_beta,
             output_weights,
-            output_weights_bf16,
             gradients,
             ..
         } = self;
@@ -501,6 +500,7 @@ impl CudaGPT {
             final_norm_beta,
             epsilon,
             output_weights,
+            output_weights_bf16,
             gradients,
             ..
         } = self;
