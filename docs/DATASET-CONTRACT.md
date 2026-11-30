@@ -1,6 +1,6 @@
 # Contrato de datasets y pipeline de importación
 
-**Estado:** contrato aprobado como base; texto plano implementado y JSONL integrado parcialmente en `gpt_train` streaming. El manifiesto persistente y JSONL directo en `tokenizer_train` siguen pendientes.  
+**Estado:** contrato aprobado como base; texto plano y JSONL implementados en `gpt_train` y `tokenizer_train`. El manifiesto persistente de dataset/split sigue pendiente.  
 **Fecha:** 2026-11-30  
 **Ámbito:** MyGPT Rust, independiente del modelo GPT y del backend CPU/CUDA.
 
@@ -183,6 +183,6 @@ Cada etapa debe aterrizar en PR independiente, sin implementar todos los formato
 
 ## 12. Estado actual y siguiente decisión
 
-Implementado: texto UTF-8, splits explícitos, guardas contra archivos duplicados, BPE propio, caché streaming por split, loader por bloques, fingerprints SHA-256 y lector JSONL para `gpt_train`. No implementado: manifiesto persistente común, JSONL directo en `tokenizer_train` y normalización genérica versionada.
+Implementado: texto UTF-8, splits explícitos, guardas contra archivos duplicados, BPE propio, caché streaming por split, loader por bloques, fingerprints SHA-256 y adaptador JSONL compartido por `gpt_train` y `tokenizer_train`. No implementado: manifiesto persistente común y normalización genérica versionada.
 
 **Siguiente paso recomendado:** implementar el manifiesto persistente de dataset/split y extender `tokenizer_train` para proyectar JSONL directamente a BPE. El lector JSONL de `gpt_train` ya está integrado con la caché streaming; no reimplementar esa ruta ni tocar GPT/CUDA.
