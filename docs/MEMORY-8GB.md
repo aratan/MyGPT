@@ -4,6 +4,8 @@ Este documento separa lo implementado de lo que sería necesario para entrenar
 un modelo de ~1B en una RTX 4060 de 8 GB. No se presenta como soportado algo que
 el motor todavía no hace.
 
+**BF16 de entrenamiento:** la implementación está en PR #34 (draft), fuera de la rama de integración. Mantiene maestros/momentos FP32 y copias BF16 para proyecciones; aumenta VRAM y requiere medir estabilidad, paridad, tokens/s y pico de memoria en RTX 4060 antes de integrar.
+
 ## Estado actual del motor
 
 | Técnica | Estado |
