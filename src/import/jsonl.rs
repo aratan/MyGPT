@@ -41,7 +41,7 @@ impl JsonlTextSelector {
         if first_record {
             line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
         }
-        if line.last() == Some(&b'\\r') {
+        if line.last() == Some(&b'\r') {
             line = &line[..line.len() - 1];
         }
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
@@ -198,7 +198,7 @@ mod tests {
         let selector = JsonlTextSelector::new("/text").unwrap();
         let mut line = vec![0xEF, 0xBB, 0xBF];
         line.extend_from_slice(br#"{ "text": "uno" }"#);
-        line.push(b'\\r');
+        line.push(b'\r');
         assert_eq!(selector.extract(&line, "train", 1, true).unwrap(), "uno");
         assert!(selector.extract(&line, "train", 2, false).is_err());
     }
