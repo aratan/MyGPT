@@ -7,7 +7,7 @@
 
 ## 1. Resumen ejecutivo
 
-MyGPT es un motor GPT propio en Rust, sin dependencias externas en `Cargo.toml`, con backend CPU y backend CUDA opcional para Linux. Incluye entrenamiento GPT, BPE byte-level, generación, caché/loader streaming y checkpoints transaccionales.
+MyGPT es un motor GPT propio en Rust, sin dependencias externas en `Cargo.toml`, con backend CPU y backend CUDA opcional para Linux. Incluye entrenamiento GPT, BPE byte-level, generación, importación JSONL mediante `serde_json` aislado, caché/loader streaming y checkpoints transaccionales.
 
 No es todavía un framework genérico de entrenamiento de modelos externos. El contrato de datos es principalmente texto convertido a IDs BPE y secuencias `u32`; el modelo es la arquitectura GPT propia. No hay un importador general de pesos Safetensors/GGUF ni un runtime de modelos de embeddings semánticos externos.
 
@@ -22,7 +22,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 | Modelo | `src/gpt.rs`, `src/embedding.rs`, `src/attention.rs`, `src/transformer.rs` | GPT propio; vocabulario y parámetros ligados al modelo |
 | Tokenizador | `src/tokenizer.rs` | Byte-level BPE, formato binario propio `MINIGPTB` |
 | Loader en memoria | `src/data.rs` | Materializa texto, IDs y secuencias |
-| Loader streaming | `src/streaming.rs` | Caché tokenizada por split y bloques; RAM acotada al bloque activo |
+| Loader streaming | `src/streaming.rs` | Caché tokenizada por split y bloques; acepta texto plano y JSONL con selector explícito; RAM acotada por bloque y línea JSONL (8 MiB máx.) |
 | Estado de entrenamiento | `src/training_state.rs` | Versiones v1-v4; cursor/RNG, fingerprints SHA-256 en memoria y metadatos de loader |
 | Checkpoint | `src/checkpoint.rs`, `src/serialize.rs` | Bundle modelo + AdamW + loader, checksums SHA-256 y publicación atómica |
 | Optimizador CPU | `src/adamw.rs` | AdamW FP32, clipping y serialización propia |
@@ -33,7 +33,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 
 ## 3. Dependencias y límites de plataforma
 
-- `Cargo.toml` no declara crates externos en `[dependencies]`.
+- `Cargo.toml` declara `serde_json = 1.0.154` como dependencia de borde para JSONL; no se filtra al núcleo tensorial, GPT ni CUDA.
 - La feature `cuda` es opcional; `src/lib.rs` limita CUDA a Linux.
 - CUDA Driver API se carga dinámicamente; NVRTC compila los kernels y cuBLAS realiza operaciones matriciales.
 - El host, los loaders, la serialización, el modelo y los optimizadores están escritos en Rust. Los kernels del dispositivo son código CUDA compilado por NVRTC; por tanto, “todo Rust” no describe literalmente el código que ejecuta la GPU.
@@ -83,9 +83,9 @@ CI comprueba calidad, tests y compilación en host, pero no certifica ejecución
 
 ### P2 — Contrato de dataset limitado a texto
 
-Texto/UTF-8 y caché tokenizada son el camino implementado. JSONL, Parquet, Arrow, audio, imagen y multimodal no son adaptadores existentes.
+Texto/UTF-8 y JSONL están implementados en el pipeline streaming. JSONL usa `serde_json`, selector JSON Pointer y fingerprint de bytes originales. `tokenizer_train` aún no consume JSONL directamente. Parquet, Arrow, audio, imagen y multimodal no están implementados.
 
-**Evolución mínima:** descriptor de dataset/split y lector incremental de registros; implementar primero texto y JSONL con fixtures, procedencia, licencia, hashes y transformaciones versionadas.
+**Evolución mínima:** descriptor persistente de dataset/split, procedencia/licencia y transformaciones versionadas; extender el adaptador JSONL a `tokenizer_train` sin cargar el corpus completo.
 
 ### P2 — Interoperabilidad de pesos/modelos no implementada
 
