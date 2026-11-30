@@ -14,6 +14,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 const NVRTC_SUCCESS: c_int = 0;
+const MAX_SHARED_ATTENTION_LEN: usize = 6_144;
 
 type NvrtcProgram = *mut c_void;
 type NvrtcCreateProgram = unsafe extern "C" fn(
@@ -597,8 +598,20 @@ impl CudaKernelModule {
             (&mut offset_arg as *mut u64).cast::<c_void>(),
             (&mut head_dim_arg as *mut u64).cast::<c_void>(),
         ];
-        let kernel = self.function("cached_attention_f32")?;
-        unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+        let shared_len = offset + query_len;
+        if shared_len <= MAX_SHARED_ATTENTION_LEN {
+            let grid = u32::try_from(rows)
+                .map_err(|_| Error::new("Filas de atención cacheada fuera de rango CUDA"))?;
+            let shared_bytes = shared_len
+                .checked_mul(2 * std::mem::size_of::<f32>())
+                .and_then(|bytes| u32::try_from(bytes).ok())
+                .ok_or_else(|| Error::new("Memoria compartida de atención cacheada fuera de rango"))?;
+            let kernel = self.function("cached_attention_f32_shared")?;
+            unsafe { kernel.launch([grid, 1, 1], [256, 1, 1], shared_bytes, stream, &mut args) }
+        } else {
+            let kernel = self.function("cached_attention_f32_reference")?;
+            unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+        }
     }
 
     /// GELU aproximada usada habitualmente en GPT, aplicada elemento a elemento.
@@ -811,8 +824,19 @@ impl CudaKernelModule {
             (&mut s as *mut u64).cast::<c_void>(),
             (&mut d as *mut u64).cast::<c_void>(),
         ];
-        let kernel = self.function("causal_attention_f32")?;
-        unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+        if seq <= MAX_SHARED_ATTENTION_LEN {
+            let grid = u32::try_from(rows)
+                .map_err(|_| Error::new("Filas de atención causal fuera de rango CUDA"))?;
+            let shared_bytes = seq
+                .checked_mul(2 * std::mem::size_of::<f32>())
+                .and_then(|bytes| u32::try_from(bytes).ok())
+                .ok_or_else(|| Error::new("Memoria compartida de atención causal fuera de rango"))?;
+            let kernel = self.function("causal_attention_f32_shared")?;
+            unsafe { kernel.launch([grid, 1, 1], [256, 1, 1], shared_bytes, stream, &mut args) }
+        } else {
+            let kernel = self.function("causal_attention_f32_reference")?;
+            unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+        }
     }
 
     /// Convierte FP32 a BF16 con redondeo al par más cercano.
@@ -1913,7 +1937,7 @@ extern "C" __global__ void reorder_heads_f32(
   output[i]=input[src];
  }
 }
-extern "C" __global__ void causal_attention_f32(
+extern "C" __global__ void causal_attention_f32_reference(
  const float* q,const float* k,const float* v,float* output,
  unsigned long long batch,unsigned long long heads,unsigned long long seq,unsigned long long head_dim) {
  unsigned long long row=(unsigned long long)blockIdx.x*blockDim.x+threadIdx.x;
@@ -1940,6 +1964,80 @@ extern "C" __global__ void causal_attention_f32(
   }
   output[qo+d]=acc;
  }
+}
+extern "C" __global__ void causal_attention_f32_shared(
+    const float* q, const float* k, const float* v, float* output,
+    unsigned long long batch, unsigned long long heads,
+    unsigned long long seq, unsigned long long head_dim
+) {
+    unsigned long long row = (unsigned long long)blockIdx.x;
+    if (row >= batch * heads * seq) return;
+    unsigned long long query = row % seq;
+    unsigned long long base = (row / seq) * seq * head_dim;
+    unsigned long long query_offset = base + query * head_dim;
+    extern __shared__ float shared[];
+    float* weights = shared;
+    float* reduction = shared + seq;
+    float scale = rsqrtf((float)head_dim);
+
+    for (unsigned long long key = threadIdx.x; key <= query; key += blockDim.x) {
+        unsigned long long key_offset = base + key * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d) {
+            score += q[query_offset + d] * k[key_offset + d];
+        }
+        weights[key] = score * scale;
+        reduction[key] = weights[key];
+    }
+    __syncthreads();
+
+    unsigned long long active = query + 1;
+    while (active > 1) {
+        unsigned long long half = (active + 1) / 2;
+        for (unsigned long long i = threadIdx.x; i < half; i += blockDim.x) {
+            if (i + half < active) {
+                reduction[i] = fmaxf(reduction[i], reduction[i + half]);
+            }
+        }
+        __syncthreads();
+        active = half;
+    }
+    float maximum = reduction[0];
+
+    for (unsigned long long key = threadIdx.x; key <= query; key += blockDim.x) {
+        weights[key] = expf(weights[key] - maximum);
+    }
+    __syncthreads();
+    for (unsigned long long key = threadIdx.x; key <= query; key += blockDim.x) {
+        reduction[key] = weights[key];
+    }
+    __syncthreads();
+
+    active = query + 1;
+    while (active > 1) {
+        unsigned long long half = (active + 1) / 2;
+        for (unsigned long long i = threadIdx.x; i < half; i += blockDim.x) {
+            if (i + half < active) {
+                reduction[i] += reduction[i + half];
+            }
+        }
+        __syncthreads();
+        active = half;
+    }
+    float denominator = reduction[0];
+    for (unsigned long long key = threadIdx.x; key <= query; key += blockDim.x) {
+        weights[key] /= denominator;
+    }
+    __syncthreads();
+
+    for (unsigned long long d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float accumulator = 0.0f;
+        for (unsigned long long key = 0; key <= query; ++key) {
+            unsigned long long value_offset = base + key * head_dim + d;
+            accumulator += weights[key] * v[value_offset];
+        }
+        output[query_offset + d] = accumulator;
+    }
 }
 extern "C" __global__ void add_position_embeddings_offset_f32(
     const float* hidden, const float* positions, float* output,
@@ -1972,7 +2070,7 @@ extern "C" __global__ void append_kv_f32(
         ((batch_index * heads + head) * capacity + offset + token_index) * head_dim + dimension;
     destination[destination_index] = source[index];
 }
-extern "C" __global__ void cached_attention_f32(
+extern "C" __global__ void cached_attention_f32_reference(
     const float* q, const float* k, const float* v, float* output,
     unsigned long long batch, unsigned long long heads, unsigned long long query_len,
     unsigned long long capacity, unsigned long long offset, unsigned long long head_dim
@@ -2006,6 +2104,83 @@ extern "C" __global__ void cached_attention_f32(
             float score = 0.0f;
             for (unsigned long long j = 0; j < head_dim; ++j) score += q[query_offset + j] * k[key_offset + j];
             accumulator += (expf(score * scale - maximum) / denominator) * v[key_offset + d];
+        }
+        output[query_offset + d] = accumulator;
+    }
+}
+extern "C" __global__ void cached_attention_f32_shared(
+    const float* q, const float* k, const float* v, float* output,
+    unsigned long long batch, unsigned long long heads, unsigned long long query_len,
+    unsigned long long capacity, unsigned long long offset, unsigned long long head_dim
+) {
+    unsigned long long row = (unsigned long long)blockIdx.x;
+    if (row >= batch * heads * query_len) return;
+    unsigned long long query = row % query_len;
+    unsigned long long head_row = row / query_len;
+    unsigned long long query_offset = (head_row * query_len + query) * head_dim;
+    unsigned long long cache_base = head_row * capacity * head_dim;
+    unsigned long long visible = offset + query;
+    unsigned long long shared_len = offset + query_len;
+    extern __shared__ float shared[];
+    float* weights = shared;
+    float* reduction = shared + shared_len;
+    float scale = rsqrtf((float)head_dim);
+
+    for (unsigned long long key = threadIdx.x; key <= visible; key += blockDim.x) {
+        unsigned long long key_offset = cache_base + key * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d) {
+            score += q[query_offset + d] * k[key_offset + d];
+        }
+        weights[key] = score * scale;
+        reduction[key] = weights[key];
+    }
+    __syncthreads();
+
+    unsigned long long active = visible + 1;
+    while (active > 1) {
+        unsigned long long half = (active + 1) / 2;
+        for (unsigned long long i = threadIdx.x; i < half; i += blockDim.x) {
+            if (i + half < active) {
+                reduction[i] = fmaxf(reduction[i], reduction[i + half]);
+            }
+        }
+        __syncthreads();
+        active = half;
+    }
+    float maximum = reduction[0];
+
+    for (unsigned long long key = threadIdx.x; key <= visible; key += blockDim.x) {
+        weights[key] = expf(weights[key] - maximum);
+    }
+    __syncthreads();
+    for (unsigned long long key = threadIdx.x; key <= visible; key += blockDim.x) {
+        reduction[key] = weights[key];
+    }
+    __syncthreads();
+
+    active = visible + 1;
+    while (active > 1) {
+        unsigned long long half = (active + 1) / 2;
+        for (unsigned long long i = threadIdx.x; i < half; i += blockDim.x) {
+            if (i + half < active) {
+                reduction[i] += reduction[i + half];
+            }
+        }
+        __syncthreads();
+        active = half;
+    }
+    float denominator = reduction[0];
+    for (unsigned long long key = threadIdx.x; key <= visible; key += blockDim.x) {
+        weights[key] /= denominator;
+    }
+    __syncthreads();
+
+    for (unsigned long long d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float accumulator = 0.0f;
+        for (unsigned long long key = 0; key <= visible; ++key) {
+            unsigned long long value_offset = cache_base + key * head_dim + d;
+            accumulator += weights[key] * v[value_offset];
         }
         output[query_offset + d] = accumulator;
     }
