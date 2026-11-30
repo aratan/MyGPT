@@ -253,20 +253,8 @@ impl CudaBackend {
         input: &CudaBf16Tensor,
         weights: &CudaBf16Tensor,
     ) -> Result<CudaTensor> {
-        if !(input.shape.len() == 2 || input.shape.len() == 3) || weights.shape.len() != 2 {
-            return Err(Error::new(
-                "linear BF16 requiere input rank 2/3 y pesos rank 2",
-            ));
-        }
-        let input_features = *input
-            .shape
-            .last()
-            .ok_or_else(|| Error::new("Input BF16 vacío"))?;
-        if weights.shape[0] != input_features {
-            return Err(Error::new("Dimensiones incompatibles en linear BF16"));
-        }
-        let rows = input.len() / input_features;
-        let output_features = weights.shape[1];
+        let (rows, input_features, output_features) =
+            validate_linear_bf16_shapes(&input.shape, &weights.shape)?;
         let mut result = CudaTensor {
             shape: vec![rows, output_features],
             buffer: self.context.allocate_f32(
@@ -1406,6 +1394,28 @@ fn bf16_round(value: f32) -> u16 {
     (rounded >> 16) as u16
 }
 
+fn validate_linear_bf16_shapes(
+    input_shape: &[usize],
+    weight_shape: &[usize],
+) -> Result<(usize, usize, usize)> {
+    if !(input_shape.len() == 2 || input_shape.len() == 3) || weight_shape.len() != 2 {
+        return Err(Error::new(
+            "linear BF16 requiere input rank 2/3 y pesos rank 2",
+        ));
+    }
+    let input_elements = checked_numel(input_shape)?;
+    checked_numel(weight_shape)?;
+    let input_features = *input_shape
+        .last()
+        .ok_or_else(|| Error::new("Input BF16 vacío"))?;
+    let output_features = weight_shape[1];
+    if weight_shape[0] != input_features {
+        return Err(Error::new("Dimensiones incompatibles en linear BF16"));
+    }
+    let rows = input_elements / input_features;
+    Ok((rows, input_features, output_features))
+}
+
 fn checked_numel(shape: &[usize]) -> Result<usize> {
     if shape.is_empty() || shape.contains(&0) {
         return Err(Error::new("La forma CUDA debe tener dimensiones no vacías"));
@@ -1485,6 +1495,22 @@ mod attention_tests {
 #[cfg(test)]
 mod precision_tests {
     use super::*;
+
+    #[test]
+    fn bf16_linear_shape_validation_rejects_empty_dimensions_without_panicking() {
+        assert!(validate_linear_bf16_shapes(&[1, 0], &[0, 4]).is_err());
+        assert!(validate_linear_bf16_shapes(&[1, 4], &[4, 0]).is_err());
+        assert!(validate_linear_bf16_shapes(&[0, 2, 4], &[4, 3]).is_err());
+        assert!(validate_linear_bf16_shapes(&[2, 4], &[3, 5]).is_err());
+    }
+
+    #[test]
+    fn bf16_linear_shape_validation_flattens_rank_three_batches() {
+        assert_eq!(
+            validate_linear_bf16_shapes(&[2, 3, 4], &[4, 5]).unwrap(),
+            (6, 4, 5)
+        );
+    }
 
     #[test]
     fn bf16_linear_accumulates_in_fp32_and_matches_fp32_within_tolerance() {
