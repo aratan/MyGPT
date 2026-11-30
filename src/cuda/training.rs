@@ -368,6 +368,7 @@ impl CudaOptimizerState {
                 decay,
             )?;
         }
+        model.refresh_bf16_weights(backend)?;
         self.step_count = next_step;
         Ok(())
     }
