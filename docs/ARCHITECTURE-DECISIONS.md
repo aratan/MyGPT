@@ -1,9 +1,9 @@
 # Decisiones de arquitectura e interoperabilidad
 
-**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre la rama de integración `feature/cuda-training-state`. Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
+**Auditoría del código actual:** [ARCHITECTURE-AS-IS.md](ARCHITECTURE-AS-IS.md), actualizada el 30-11-2026 sobre `fix/jsonl-import-contract` (PR #28 contra la rama de integración). Ese documento separa capacidades verificadas, límites y riesgos P1/P2 del diseño objetivo de este archivo.
 
 **Estado:** propuesta arquitectónica aprobada para guiar el trabajo; los contratos y adaptadores descritos aquí no implican que ya estén implementados.
-**Ámbito:** rama `feature/cuda-training-state`, seguimiento en PR #19 e issues #20–#27.
+**Ámbito:** rama de integración `feature/cuda-training-state` (PR #19) y adaptador JSONL `fix/jsonl-import-contract` (PR #28), seguimiento en issues #20–#27.
 **Principio rector:** conservar y evolucionar el motor propio Rust/CUDA. Los formatos, datasets y modelos externos se conectan mediante adaptadores aislados; nunca se convierten en dependencias del motor de entrenamiento.
 
 ## 1. Objetivos y límites
@@ -48,7 +48,7 @@ Contrato conceptual mínimo:
 - `SampleReader`: lectura incremental y errores explícitos; el lector no carga obligatoriamente el dataset entero en RAM.
 - `DatasetAdapter`: convierte un formato de origen a los registros internos sin modificar los datos originales.
 
-Primera implementación: texto plano y JSONL. JSONL ya entra por `serde_json` desde un selector JSON Pointer configurable, con lectura incremental y caché streaming existente. Parquet/Arrow se evalúan después de disponer de un caso real, medir coste y elegir una implementación Rust mantenible. La compatibilidad con Hugging Face Datasets se entiende inicialmente como lectura de exportaciones/formatos soportados, no como dependencia de su runtime Python.
+Primera implementación: texto plano y JSONL. JSONL ya entra por `serde_json` desde un selector JSON Pointer configurable, con lectura incremental y caché streaming existente; `tokenizer_train` todavía no importa JSONL directamente. Parquet/Arrow se evalúan después de disponer de un caso real, medir coste y elegir una implementación Rust mantenible. La compatibilidad con Hugging Face Datasets se entiende inicialmente como lectura de exportaciones/formatos soportados, no como dependencia de su runtime Python.
 
 ### 3.2 Tokenizadores
 
