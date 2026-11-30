@@ -61,6 +61,14 @@ impl JsonlTextSelector {
             ));
         }
 
+        std::str::from_utf8(line).map_err(|error| {
+            record_error(
+                split,
+                &self.pointer,
+                line_number,
+                format!("UTF-8 inválido: {error}"),
+            )
+        })?;
         let value: Value = serde_json::from_slice(line).map_err(|error| {
             record_error(
                 split,
