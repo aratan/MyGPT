@@ -131,7 +131,8 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 2 | Issue #26 | **Completada** — fingerprints SHA-256 y TrainingState v4 |
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
 | 4 | Issue #21 | **Completada** — contrato mínimo de datasets aprobado |
-| 5 | Issue #27 / PR #28 | **Integrado** — JSONL incremental en `gpt_train`; queda `tokenizer_train` JSONL directo |
+| 5 | Issue #27 / PR #28 | **Completada y fusionada** — JSONL incremental en `gpt_train`; JSONL directo en `tokenizer_train` queda como trabajo posterior |
+| 6 | PR #29 | En validación — rechazo de claves JSON duplicadas mediante visitor `serde` |
 | 7 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
 | 8 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
 
