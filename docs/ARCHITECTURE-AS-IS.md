@@ -27,7 +27,7 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 | Estado de entrenamiento | `src/training_state.rs` | Versiones v1-v4; cursor/RNG, fingerprints SHA-256 en memoria y metadatos de loader |
 | Checkpoint | `src/checkpoint.rs`, `src/serialize.rs` | Bundle modelo + AdamW + loader, checksums SHA-256 y publicación atómica |
 | Optimizador CPU | `src/adamw.rs` | AdamW FP32, clipping y serialización propia |
-| CUDA | `src/cuda.rs`, `src/cuda/*.rs` | Driver API dinámica, NVRTC, cuBLAS, kernels propios y snapshot de memoria global/contextual |
+| CUDA | `src/cuda.rs`, `src/cuda/*.rs` | Driver API dinámica, NVRTC, cuBLAS, kernels propios, cache de CUfunction por módulo y snapshot de memoria global/contextual |
 | Selección de dispositivo | `src/device.rs` | `auto/cpu/cuda`; CUDA solicitada falla explícitamente si no está disponible |
 | Monitor | `src/monitor.rs` | Detección de anomalías, rollback y early stopping |
 | CLI | `src/bin/*.rs`, `src/cli.rs` | Entrenamiento, tokenizador, chat y datos sintéticos |
