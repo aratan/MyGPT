@@ -350,6 +350,18 @@ impl CudaGPT {
         Ok(())
     }
 
+    /// Actualiza las copias BF16 derivadas de los pesos maestros FP32.
+    /// No-op en modo FP32.
+    pub(crate) fn refresh_bf16_weights(&mut self, backend: &CudaBackend) -> Result<()> {
+        if let Some(weights) = &mut self.output_weights_bf16 {
+            backend.refresh_bf16(&self.output_weights, weights)?;
+        }
+        for block in &mut self.blocks {
+            block.refresh_bf16_weights(backend)?;
+        }
+        Ok(())
+    }
+
     /// `(parámetro, gradiente)` del índice indicado, en el orden de `GPT`.
     pub fn parameter(&self, index: usize) -> Option<(&CudaTensor, &CudaTensor)> {
         let gradient = self.gradients.get(index)?;
@@ -383,6 +395,7 @@ impl CudaGPT {
             final_norm_gamma,
             final_norm_beta,
             output_weights,
+            output_weights_bf16,
             gradients,
             ..
         } = self;
@@ -511,11 +524,16 @@ impl CudaGPT {
 
         let features =
             backend.layer_norm_last_dim(&hidden, final_norm_gamma, final_norm_beta, *epsilon)?;
-        let logits = backend.linear(&features, output_weights)?;
+        let logits = match output_weights_bf16.as_ref() {
+            Some(weights) => backend.linear_bf16(&features, weights)?,
+            None => backend.linear(&features, output_weights)?,
+        };
         let (loss, logits_gradient) =
             backend.cross_entropy(&logits, targets, mask_tensor, valid_positions)?;
-        let (features_gradient, output_weights_gradient) =
-            backend.linear_backward(&features, output_weights, &logits_gradient)?;
+        let (features_gradient, output_weights_gradient) = match output_weights_bf16.as_ref() {
+            Some(weights) => backend.linear_backward_bf16(&features, weights, &logits_gradient)?,
+            None => backend.linear_backward(&features, output_weights, &logits_gradient)?,
+        };
         let (final_input_gradient, final_gamma_gradient, final_beta_gradient) = backend
             .layer_norm_backward_last_dim(
                 &hidden,
@@ -590,11 +608,6 @@ impl CudaGPT {
         mask: Option<&[u8]>,
         cycles: usize,
     ) -> Result<f32> {
-        if self.output_weights_bf16.is_some() {
-            return Err(Error::new(
-                "El modo BF16 es solo para inferencia; el entrenamiento requiere FP32",
-            ));
-        }
         if cycles == 0 || cycles > TestTimeConfig::MAX_EXTRA_CYCLES + 1 {
             return Err(Error::new(format!(
                 "Los ciclos de entrenamiento deben estar entre 1 y {}",
@@ -673,6 +686,7 @@ impl CudaGPT {
             final_norm_beta,
             epsilon,
             output_weights,
+            output_weights_bf16,
             gradients,
             ..
         } = self;
@@ -707,12 +721,25 @@ impl CudaGPT {
             *epsilon,
         )?;
         let features = final_tape.record("gpt.features", features);
-        let logits = backend.linear(final_tape.get(features)?, output_weights)?;
+        let logits = match output_weights_bf16.as_ref() {
+            Some(weights) => backend.linear_bf16(final_tape.get(features)?, weights)?,
+            None => backend.linear(final_tape.get(features)?, output_weights)?,
+        };
         let (loss, logits_gradient) =
             backend.cross_entropy(&logits, targets, mask_tensor.as_ref(), valid_positions)?;
 
-        let (features_gradient, output_weights_gradient) =
-            backend.linear_backward(final_tape.get(features)?, output_weights, &logits_gradient)?;
+        let (features_gradient, output_weights_gradient) = match output_weights_bf16.as_ref() {
+            Some(weights) => backend.linear_backward_bf16(
+                final_tape.get(features)?,
+                weights,
+                &logits_gradient,
+            )?,
+            None => backend.linear_backward(
+                final_tape.get(features)?,
+                output_weights,
+                &logits_gradient,
+            )?,
+        };
         let (final_input_gradient, final_gamma_gradient, final_beta_gradient) = backend
             .layer_norm_backward_last_dim(
                 final_tape.get(final_input)?,
