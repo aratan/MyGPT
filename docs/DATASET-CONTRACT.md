@@ -68,7 +68,7 @@ El dataset no depende de GPT, de dimensiones del modelo ni de CUDA. El tokenizad
 | Formato | Estado | Primera decisión |
 |---|---|---|
 | Texto UTF-8 plano | Implementado | Un archivo por split; BPE propio; memoria o caché streaming |
-| JSONL UTF-8 | Implementado en `gpt_train` streaming | `serde_json`, selector JSON Pointer explícito, límite 8 MiB y caché por split |
+| JSONL UTF-8 | Implementado en `gpt_train` streaming y `tokenizer_train` | `serde_json`, selector JSON Pointer explícito, límite 8 MiB y caché por split |
 | CSV | Diferido | Solo si hay un dataset real que lo requiera; definir dialecto/codificación antes |
 | Parquet / Arrow | Diferido | Evaluar tamaño, acceso columnar y coste de dependencias Rust antes de elegir |
 | Hugging Face Datasets | Parcial por exportación | Consumir archivos exportados soportados; no depender del runtime Python |
@@ -84,7 +84,7 @@ El dataset no depende de GPT, de dimensiones del modelo ni de CUDA. El tokenizad
 - El parser es `serde_json 1.0.154`, aislado en `src/import/jsonl.rs`; un visitor de `serde 1.0.229` rechaza claves duplicadas. No hay parser JSON propio.
 - El fingerprint SHA-256 cubre los bytes originales. La identidad de caché incorpora la versión del lector y el JSON Pointer, invalidándose al cambiar cualquiera de ellos.
 - JSONL usa el mismo `build_cache`, `RecordSink`, `AtomicFile` y `StreamingDataLoader`; no hay loader ni formato duplicado.
-- `tokenizer_train` aún no proyecta JSONL; el alcance implementado cubre el entrenamiento con tokenizer BPE ya existente.
+- `tokenizer_train` también proyecta JSONL mediante `--jsonl-text-field` antes de aprender BPE; esta ruta lee el texto proyectado en memoria y no usa la caché streaming de `gpt_train`.
 
 ## 5. Splits y prevención de fugas
 
@@ -147,9 +147,9 @@ No convertir errores de formato en registros vacíos ni continuar descartando mu
 ## 9. Plan de implementación por etapas
 
 1. **Manifiesto y validación:** parser/serialización versionada del descriptor, hashes y validación de rutas. Sin alterar el entrenamiento.
-2. **JSONL mínimo:** **implementado en `gpt_train` streaming**; selector configurable, límites por línea y fixtures negativos.
+2. **JSONL mínimo:** **implementado** en `gpt_train` streaming y en `tokenizer_train`; selector configurable, límites por línea y fixtures negativos.
 3. **Normalización versionada:** solo operaciones explícitas y reproducibles; no añadir limpieza automática genérica.
-4. **Integración con tokenizer:** JSONL conecta con BPE y caché streaming; `tokenizer_train` aún necesita el adaptador para preparar vocabularios directamente desde JSONL.
+4. **Integración con tokenizer:** **implementada**; `tokenizer_train` proyecta JSONL al texto seleccionado antes de entrenar BPE.
 5. **Pruebas de aislamiento:** asegurar que train alimenta el tokenizer/modelo y validation/test solo evaluación.
 6. **Matriz de rendimiento:** comparar memoria y streaming en el mismo fixture y medir RSS/throughput antes de ampliar formatos.
 
@@ -185,4 +185,4 @@ Cada etapa debe aterrizar en PR independiente, sin implementar todos los formato
 
 Implementado: texto UTF-8, splits explícitos, guardas contra archivos duplicados, BPE propio, caché streaming por split, loader por bloques, fingerprints SHA-256 y adaptador JSONL compartido por `gpt_train` y `tokenizer_train`. No implementado: manifiesto persistente común y normalización genérica versionada.
 
-**Siguiente paso recomendado:** implementar el manifiesto persistente de dataset/split y extender `tokenizer_train` para proyectar JSONL directamente a BPE. El lector JSONL de `gpt_train` ya está integrado con la caché streaming; no reimplementar esa ruta ni tocar GPT/CUDA.
+**Siguiente paso recomendado:** implementar el manifiesto persistente de dataset/split y registrar procedencia/licencia/revisión. JSONL ya está conectado a `gpt_train` y `tokenizer_train`; no reimplementar esa ruta ni tocar GPT/CUDA para añadir formatos sin un caso de uso concreto.
