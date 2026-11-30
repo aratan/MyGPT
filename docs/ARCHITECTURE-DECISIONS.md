@@ -132,8 +132,8 @@ Una modificación estructural solo se acepta si cumple todos los puntos aplicabl
 | 3 | Issue #22 | **Completada** — TinyStories con splits oficiales independientes y métricas repetidas |
 | 4 | Issue #21 | **Completada** — contrato mínimo de datasets aprobado |
 | 5 | Issue #27 / PR #28 | **Integrado** — JSONL incremental en `gpt_train`; queda `tokenizer_train` JSONL directo |
-| 6 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
-| 7 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
+| 7 | PR #19 | Auditoría CUDA; snapshot de memoria inicial/final implementado; medir físicamente RAM/VRAM, BF16 de entrenamiento y validación física |
+| 8 | Trabajo posterior | Adaptadores de modelos/pesos y embeddings por perfiles concretos |
 
 Esta secuencia no autoriza a fusionar la PR #19 ni a marcar issues como completadas antes de que sus criterios se verifiquen. Los cambios de código se harán en la rama de trabajo, tras revisar el HEAD y los diffs actuales, y con pruebas registradas.
 
