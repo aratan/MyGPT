@@ -11,15 +11,15 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`; la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay validación física FP32 en una RTX 4060 Laptop (sm_89, driver 13.5); la ruta de entrenamiento BF16 requiere validación física adicional. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda` y `--dtype fp32|bf16` (BF16 solo CUDA); la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay validación física FP32 en una RTX 4060 Laptop (sm_89, driver 13.5); la ruta de entrenamiento BF16 requiere validación física adicional. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente CUDA Driver API, NVRTC y cuBLAS, y compila kernels en runtime:
 no requiere `nvcc`, `build.rs` ni CMake para compilar. El entrenamiento CUDA
 mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM. La inferencia
-CUDA usa KV cache por capa y sampling residente en GPU; `--dtype bf16` acelera las
-proyecciones lineales de inferencia con acumulación FP32, pero el entrenamiento
-sigue siendo FP32. La CI host no sustituye una prueba ejecutada en GPU NVIDIA física.
+CUDA usa KV cache por capa y sampling residente en GPU. `--dtype bf16` activa
+GEMM BF16 con acumulación FP32 en inferencia y entrenamiento; maestros,
+activaciones, gradientes y AdamW permanecen en FP32. La CI host no sustituye una prueba ejecutada en GPU NVIDIA física.
 
 ---
 
@@ -598,7 +598,7 @@ El monitor está activo por defecto y se puede ajustar o desactivar:
 | `--embedding-dim`, `--num-heads`, `--num-layers`, `--mlp-hidden-dim` | `256/4/4/1024` | Arquitectura (solo desde cero) |
 | `--max-seq-len` | `128` | Longitud máxima (≤ 256) |
 | `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización; al reanudar, `--lr` solo se aplica si se indica |
-| `--device` | `cpu` | `auto`, `cpu` o `cuda` |
+| `--device` | `cpu` | `auto`, `cpu` o `cuda` |\n| `--dtype` | `fp32` | `fp32` o `bf16` (BF16 solo CUDA; al reanudar, vuelve a indicarlo) |
 | `--train-ttc-cycles` | `1` | Profundidad recurrente máxima muestreada por batch |
 | `--loss-sigma`, `--grad-limit` | `4.0/10.0` | Umbrales del monitor |
 | `--min-entropy-ratio`, `--early-stop-patience`, `--max-rollbacks` | `0.05/3/3` | Parada de emergencia |
@@ -673,7 +673,7 @@ Cómputo extra en inferencia (profundidad recurrente, mismos pesos):
 | Opción | Defecto | Descripción |
 |---|---|---|
 | `--model`, `--tokenizer` | obligatorios | Checkpoint y vocabulario |
-| `--device` | `cpu` | `auto`, `cpu` o `cuda`; los análisis y la traza usan la referencia CPU |
+| `--device` | `cpu` | `auto`, `cpu` o `cuda`; los análisis y la traza usan la referencia CPU |\n| `--dtype` | `fp32` | `fp32` o `bf16` para inferencia CUDA |
 | `--mode` | `chat` | `chat` o `completion` |
 | `--strategy` | `greedy` | `greedy` o `sampling` |
 | `--temperature` | `1.0` | Temperatura de muestreo |
