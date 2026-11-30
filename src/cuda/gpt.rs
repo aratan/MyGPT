@@ -1002,9 +1002,13 @@ mod tests {
     fn cuda_bf16_forward_and_backward_match_fp32_within_tolerance_when_cuda_is_available() {
         let runtime = match super::super::CudaRuntime::discover() {
             Ok(runtime) => runtime,
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("SKIP CUDA BF16 regression test: no usable CUDA runtime/device: {error}");
+                return;
+            }
         };
         let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        eprintln!("RUN CUDA BF16 regression test on device 0");
         let model = GPT::new(64, 32, 4, 2, 64, 32, 17, 1.0e-5).unwrap();
         let mut fp32_model = CudaGPT::from_cpu(&backend, &model).unwrap();
         let mut bf16_model = CudaGPT::from_cpu_with_precision(&backend, &model, true).unwrap();
