@@ -319,7 +319,7 @@ mod tests {
         assert!(selector.extract(br#"{"other":"x"}"#, "train", 10, false).unwrap_err().to_string().contains("no existe"));
         assert!(selector.extract(br#"{"text":42}"#, "train", 11, false).unwrap_err().to_string().contains("debe ser una cadena"));
         assert!(selector.extract(br#"[{"text":"no es objeto"}]"#, "train", 12, false).unwrap_err().to_string().contains("debe ser un objeto JSON"));
-        assert!(selector.extract(br#"{"text":"a","text":"b"}"#, "train", 13, false).unwrap_err().to_string().contains("clave duplicada"));
+        assert!(selector.extract(br#"{ "text":"a","text":"b"}"#, "train", 13, false).unwrap_err().to_string().contains("clave duplicada"));
     }
 
     #[test]
