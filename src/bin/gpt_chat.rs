@@ -1,12 +1,21 @@
 use mini_gpt::chat_mode::{build_chat_prompt, parse_chat_mode, ChatMode};
 use mini_gpt::cli;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::device::Device;
+use mini_gpt::device::{self, DevicePreference};
 use mini_gpt::inference::{evaluate_continuation, top_token_probabilities, TokenProbability};
 use mini_gpt::{
-    BpeTokenizer, Error, GenerationConfig, Result, SamplingStrategy, StopCondition, GPT,
+    BpeTokenizer, Error, GenerationConfig, Result, SamplingStrategy, StopCondition, TestTimeConfig,
+    GPT,
 };
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::cuda::tensor::CudaBackend;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::cuda::{CudaGPT, CudaRuntime};
 
 fn is_valid_utf8(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
@@ -196,10 +205,15 @@ fn print_help() {
          Uso: gpt_chat --model <checkpoint> --tokenizer <bpe> [opciones]\n\n\
            --model <ruta>          Modelo o checkpoint (obligatorio)\n\
            --tokenizer <ruta>      Vocabulario BPE (obligatorio)\n\
+           --device <modo>         auto, cpu o cuda (defecto: cpu)\n\
+           --dtype <tipo>          fp32 o bf16 en CUDA (defecto: fp32)\n\
            --strategy <estrategia> greedy o sampling (defecto: greedy)\n\
            --temperature <x>       Temperatura para sampling (defecto: 1.0)\n\
            --max-tokens <N>        Máximo de tokens nuevos por turno (defecto: 16)\n\
            --seed <N>              Semilla base de sampling (defecto: 42)\n\
+           --ttc-cycles <N>        Ciclos extra de cómputo por token (0-32; defecto: 0)\n\
+           --ttc-tolerance <x>     Parada adaptativa por cambio de estado (0 = off)\n\
+           --best-of-n <N>         Genera N continuaciones y elige la más verosímil\n\
            --mode <modo>           chat o completion (defecto: chat; continue es alias)\n\
            --top-k <N>             Candidatos para sampling; 0 desactiva (defecto: 0)\n\
            --repetition-penalty <x> Penalización de repetición (defecto: 1.0)\n\
@@ -239,10 +253,15 @@ fn run() -> Result<()> {
         &[
             "--model",
             "--tokenizer",
+            "--device",
+            "--dtype",
             "--strategy",
             "--temperature",
             "--max-tokens",
             "--seed",
+            "--ttc-cycles",
+            "--ttc-tolerance",
+            "--best-of-n",
             "--mode",
             "--top-k",
             "--repetition-penalty",
@@ -291,6 +310,12 @@ fn run() -> Result<()> {
         return Err(Error::new("--repetition-penalty debe ser al menos 1.0"));
     }
 
+    let test_time = TestTimeConfig {
+        extra_cycles: cli::size_value(&args, "--ttc-cycles", 0, 0)?,
+        halt_tolerance: cli::float_value(&args, "--ttc-tolerance", 0.0)?,
+    };
+    test_time.validate()?;
+    let best_of_n = cli::size_value(&args, "--best-of-n", 1, 1)?;
     let show_top = cli::size_value(&args, "--show-top", 0, 0)?;
     let show_adjusted = cli::has(&args, "--show-adjusted");
     let trace_enabled = cli::has(&args, "--trace");
@@ -323,6 +348,50 @@ fn run() -> Result<()> {
     }
     if show_top > model.vocab_size() {
         return Err(Error::new("--show-top no puede superar el vocabulario"));
+    }
+    let device = device::resolve(DevicePreference::parse(&cli::value(
+        &args, "--device", "cpu",
+    )?)?)?;
+    let use_bf16 = match cli::value(&args, "--dtype", "fp32")?.as_str() {
+        "fp32" | "f32" => false,
+        "bf16" | "bfloat16" => true,
+        other => {
+            return Err(Error::new(format!(
+                "--dtype desconocido: {other}; usa fp32 o bf16"
+            )))
+        }
+    };
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let cuda = if device == Device::Cuda {
+        println!(
+            "Dispositivo de generación: CUDA{}; --show-top, --expected y --trace usan la referencia CPU",
+            if use_bf16 { " (BF16, maestros FP32)" } else { " (FP32)" }
+        );
+        let runtime = CudaRuntime::discover()?;
+        let backend = CudaBackend::new(&runtime, 0)?;
+        let gpu_model = CudaGPT::from_cpu_with_precision(&backend, &model, use_bf16)?;
+        Some((runtime, backend, gpu_model))
+    } else {
+        None
+    };
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    let _cuda: Option<()> = {
+        let _ = (device, use_bf16);
+        None
+    };
+    if test_time.enabled() {
+        println!(
+            "Test-time compute: {} ciclos extra por token{}",
+            test_time.extra_cycles,
+            if test_time.halt_tolerance > 0.0 {
+                format!(
+                    ", parada adaptativa con tolerancia {}",
+                    test_time.halt_tolerance
+                )
+            } else {
+                String::new()
+            }
+        );
     }
 
     let process_prompt =
@@ -365,7 +434,37 @@ fn run() -> Result<()> {
                 );
                 return Ok(Vec::new());
             }
-            let generated = model.generate(context, &config)?;
+            let mut generated = Vec::new();
+            let mut best_score = f32::NEG_INFINITY;
+            for index in 0..best_of_n {
+                let mut candidate_config = config.clone();
+                if index > 0 {
+                    candidate_config.seed = config
+                        .seed
+                        .wrapping_add((index as u32).wrapping_mul(0x9E37_79B9));
+                }
+                #[cfg(all(feature = "cuda", target_os = "linux"))]
+                let candidate = match cuda.as_ref() {
+                    Some((_, backend, gpu_model)) => gpu_model.generate_with_test_time(
+                        backend,
+                        context,
+                        &candidate_config,
+                        test_time,
+                    )?,
+                    None => model.generate_with_test_time(context, &candidate_config, test_time)?,
+                };
+                #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+                let candidate =
+                    model.generate_with_test_time(context, &candidate_config, test_time)?;
+                let score = model.mean_log_probability(context, &candidate)?;
+                if index == 0 || score > best_score {
+                    best_score = score;
+                    generated = candidate;
+                }
+            }
+            if best_of_n > 1 {
+                println!("best-of-{best_of_n}: verosimilitud media por token {best_score:.4}");
+            }
             let text = tokenizer.decode(&generated)?;
             let printable = if is_valid_utf8(&text) {
                 String::from_utf8_lossy(&text).to_string()

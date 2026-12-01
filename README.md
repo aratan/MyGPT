@@ -11,14 +11,21 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock` y `CudaGPT::forward`. La generación autoregresiva CUDA está propuesta en la PR #17. Todavía no existe validación física confirmada en la RTX 4060. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`; la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
-carga dinámicamente el Driver API, NVRTC y cuBLAS, y compila kernels CUDA C en
-runtime: no requiere `nvcc`, `build.rs` ni `CMakeLists.txt`. El backend puede
-importar los parámetros de un `GPT` CPU a VRAM y ejecutar el forward completo.
-La generación autoregresiva aún está en revisión; no se debe confundir la
-compilación/CI host con una prueba ejecutada en GPU NVIDIA.
+carga dinámicamente CUDA Driver API, NVRTC y cuBLAS, y compila kernels en runtime:
+no requiere `nvcc`, `build.rs` ni CMake para compilar. El entrenamiento CUDA
+mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM. La inferencia
+CUDA usa KV cache por capa y sampling residente en GPU; `--dtype bf16` acelera las
+proyecciones lineales de inferencia con acumulación FP32, pero el entrenamiento
+sigue siendo FP32. La CI host no sustituye una prueba ejecutada en GPU NVIDIA física.
+
+---
+
+## Arquitectura y decisiones de interoperabilidad
+
+Consulta [docs/ARCHITECTURE-DECISIONS.md](docs/ARCHITECTURE-DECISIONS.md) para las reglas que mantienen el motor Rust/CUDA independiente de datasets, tokenizadores, pesos y modelos externos. El documento distingue capacidades implementadas de propuestas y fija criterios para aceptar cambios estructurales. El diseño de lectura incremental, cachés tokenizadas y batches por bloques está en [docs/STREAMING-DATA-PIPELINE.md](docs/STREAMING-DATA-PIPELINE.md); las etapas A-D están implementadas. BPE aprende merges de una muestra determinista con presupuesto de bytes (no del train completo), mientras que la codificación y el conteo de tokens recorren el train completo por streaming. Hay una ejecución end-to-end registrada sobre TinyStories train (1,92 GB), con límites y métricas en [resultados](docs/STREAMING-RESULTS.md).
 
 ---
 
@@ -57,17 +64,22 @@ flowchart LR
     O -. reanudar .-> GT
 ```
 
-`gpt_train` guarda tres artefactos que van juntos:
+`gpt_train` guarda tres artefactos que van juntos y publica además un bundle
+transaccional con su contenido:
 
 | Archivo | Contenido |
 |---|---|
+| `model.bin.ckpt` | Bundle transaccional: modelo + AdamW + estado del data loader |
 | `model.bin` | Pesos del modelo (`MINIGPTM`) |
 | `model_adamw.bin` | Estado de AdamW (`MINIADAM`) |
 | `model.bin.data` | Estado del data loader y metadatos (texto) |
 
 Los formatos binarios son estables y se conservan byte a byte, incluido el
 orden de los tensores, para que los checkpoints guardados sigan siendo
-legibles entre versiones.
+legibles entre versiones. El bundle escribe las tres secciones con un único
+`rename` atómico y checksums SHA-256 por sección; la reanudación y los
+rollbacks lo prefieren, mientras que los archivos separados quedan como espejo
+de compatibilidad.
 
 ## 2. Arquitectura del modelo
 
@@ -166,13 +178,20 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 
 - Rust estable reciente (`cargo`, `rustc`).
 
-**CUDA (inferencia experimental)**
+**CUDA (experimental)**
 
 - GPU NVIDIA compatible con CUDA; objetivo de validación: RTX 4060 de 8 GB (compute capability 8.9).
 - Driver NVIDIA y bibliotecas CUDA Driver API, NVRTC y cuBLAS disponibles en runtime.
 - La CI estándar usa `ubuntu-latest` sin GPU garantizada: comprueba compilación, Clippy y tests host; no demuestra ejecución CUDA física.
 - La inferencia CPU sigue disponible como referencia y fallback.
-- La generación CUDA inicial (PR #17) descarga logits para sampling host y recalcula el contexto completo en cada paso. KV cache y sampling residente en GPU siguen pendientes.
+- El entrenamiento GPU mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM; solo salen de la GPU el escalar de pérdida y, explícitamente, los checkpoints.
+- La generación usa KV cache residente en VRAM: el prompt se procesa una vez y cada paso evalúa solo el token nuevo. El sampling se ejecuta en GPU (penalización, temperatura y top-k) y solo devuelve el ID elegido; no se descargan los logits del vocabulario.
+- `gpt_chat --device cuda --dtype bf16` ejecuta las proyecciones lineales en BF16 con acumulación FP32, manteniendo los pesos maestros en FP32. El entrenamiento sigue siendo FP32 (ver [docs/MIXED-PRECISION.md](docs/MIXED-PRECISION.md)).
+- `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`. `auto` usa CUDA si el binario se compiló con `--features cuda` y hay dispositivo; `cuda` falla de forma explícita si no está disponible (nunca hay fallback silencioso).
+- El monitor de entrenamiento (`docs/TRAINING-MONITOR.md`) detecta NaN/Inf, picos de pérdida, divergencia de validación y colapso de entropía, con rollback al último checkpoint y reducción del learning rate.
+
+Consulta [docs/CUDA-TRAINING.md](docs/CUDA-TRAINING.md) para compilar, seleccionar dispositivo, entrenar/reanudar en GPU y ejecutar las pruebas físicas, y [docs/BENCHMARKS.md](docs/BENCHMARKS.md) para la metodología y los resultados CPU/CUDA; [docs/MIXED-PRECISION.md](docs/MIXED-PRECISION.md) detalla BF16 y sus límites.
+El flujo reproducible de TinyStories con splits oficiales independientes está documentado en [docs/DATASET-TINYSTORIES.md](docs/DATASET-TINYSTORIES.md): el experimento corregido de 5000 pasos obtuvo validación 2,8417 (perplejidad 17,14) en el paso 5000; las métricas antiguas se conservan solo como referencia histórica.
 
 ## 6. Compilación
 
@@ -234,9 +253,13 @@ frase por línea). El vocabulario base tiene 260 tokens y cada merge añade uno.
 Ejemplo pequeño para comprobar que todo funciona entrena en GPU:
 
 ```bash
+# Compilar una vez con CUDA habilitado:
+cargo build --release --features cuda --bin gpt_train
+
 ./target/release/gpt_train \
   --corpus data/conversations.txt \
   --tokenizer artifacts/tokenizer.bpe \
+  --device cuda \
   --steps 20 --batch-size 2 --context-length 64 \
   --embedding-dim 128 --num-heads 4 --num-layers 2 --mlp-hidden-dim 256 \
   --max-seq-len 64 \
@@ -518,17 +541,57 @@ Batch efectivo grande sin multiplicar la memoria de activaciones:
 ./target/release/gpt_train ... --batch-size 2 --grad-accum 8
 ```
 
+Entrenamiento en GPU (requiere `cargo build --release --features cuda`):
+
+```bash
+./target/release/gpt_train \
+  --corpus artifacts/synthetic.txt --tokenizer artifacts/tokenizer.bpe \
+  --device cuda --steps 200 --batch-size 4 --context-length 64 \
+  --eval-every 25 --save-every 50 \
+  --output-model artifacts/model.bin \
+  --output-optimizer artifacts/model_adamw.bin \
+  --output-state artifacts/model.bin.data
+```
+
+Entrenamiento desde JSONL (un objeto por línea, con el texto en un campo configurable):
+
+```bash
+./target/release/gpt_train \
+  --train-corpus data/train.jsonl \
+  --validation-corpus data/validation.jsonl \
+  --cache-dir artifacts/cache \
+  --jsonl-text-field /message/content \
+  --tokenizer artifacts/tokenizer.bpe \
+  --steps 200 --batch-size 4 --context-length 64
+```
+
+El selector es un JSON Pointer RFC 6901 (por ejemplo `/text` o `/message/content`). Los registros vacíos, inválidos o con un campo que no sea cadena detienen la importación. El límite por línea es 8 MiB. JSONL requiere splits explícitos, `--cache-dir` y `--jsonl-text-field`; `tokenizer_train` todavía recibe texto plano.
+
+El monitor está activo por defecto y se puede ajustar o desactivar:
+
+```bash
+./target/release/gpt_train ... --loss-sigma 4.0 --grad-limit 10.0 \
+  --min-entropy-ratio 0.05 --early-stop-patience 3 --max-rollbacks 3
+# o desactivarlo:
+./target/release/gpt_train ... --no-monitor
+```
+
 | Opción | Defecto | Descripción |
 |---|---|---|
-| `--corpus`, `--tokenizer` | obligatorios al empezar | Datos de entrenamiento |
-| `--resume` | – | Checkpoint a continuar |
+| `--corpus` o `--train-corpus` + `--validation-corpus`, y `--tokenizer` | obligatorios al empezar | Corpus único legacy o splits oficiales separados |
+| `--cache-dir`, `--block-size` | – / `4096` | Caché tokenizada y lectura por bloques; obligatorio para JSONL |\n| `--jsonl-text-field` | – | JSON Pointer del campo de texto; obligatorio para JSONL |\n| `--resume` | – | Checkpoint a continuar |
 | `--steps` | `20` | Pasos de optimizador |
 | `--batch-size` | `2` | Secuencias por micro-batch |
 | `--grad-accum` | `1` | Micro-batches por paso |
 | `--context-length` | `128` | Tokens por secuencia |
 | `--embedding-dim`, `--num-heads`, `--num-layers`, `--mlp-hidden-dim` | `256/4/4/1024` | Arquitectura (solo desde cero) |
 | `--max-seq-len` | `128` | Longitud máxima (≤ 256) |
-| `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización |
+| `--lr`, `--clip`, `--weight-decay` | `0.0003/1.0/0.01` | Optimización; al reanudar, `--lr` solo se aplica si se indica |
+| `--device` | `cpu` | `auto`, `cpu` o `cuda` |
+| `--train-ttc-cycles` | `1` | Profundidad recurrente máxima muestreada por batch |
+| `--loss-sigma`, `--grad-limit` | `4.0/10.0` | Umbrales del monitor |
+| `--min-entropy-ratio`, `--early-stop-patience`, `--max-rollbacks` | `0.05/3/3` | Parada de emergencia |
+| `--no-monitor` | desactivado | Desactiva el monitor |
 | `--eval-every`, `--save-every` | `10/50` | Evaluación y checkpoints; `0` desactiva |
 | `--overwrite` | desactivado | Permite reemplazar salidas |
 
@@ -584,9 +647,22 @@ Ver la traza interna en terminal o en HTML:
 ./target/release/gpt_chat ... --trace-tui
 ```
 
+Cómputo extra en inferencia (profundidad recurrente, mismos pesos):
+
+```bash
+./target/release/gpt_chat \
+  --model artifacts/model.bin \
+  --tokenizer artifacts/tokenizer.bpe \
+  --prompt "hola" --ttc-cycles 2 --ttc-tolerance 0.01
+
+# Best-of-N: varias muestras, se elige la más verosímil
+./target/release/gpt_chat ... --strategy sampling --temperature 1.1 --best-of-n 4
+```
+
 | Opción | Defecto | Descripción |
 |---|---|---|
 | `--model`, `--tokenizer` | obligatorios | Checkpoint y vocabulario |
+| `--device` | `cpu` | `auto`, `cpu` o `cuda`; los análisis y la traza usan la referencia CPU |
 | `--mode` | `chat` | `chat` o `completion` |
 | `--strategy` | `greedy` | `greedy` o `sampling` |
 | `--temperature` | `1.0` | Temperatura de muestreo |
@@ -594,6 +670,9 @@ Ver la traza interna en terminal o en HTML:
 | `--repetition-penalty` | `1.0` | Penalización (≥ 1) |
 | `--max-tokens` | `16` | Tokens nuevos por turno |
 | `--seed` | `42` | Semilla de muestreo |
+| `--ttc-cycles` | `0` | Ciclos extra de cómputo por token (0–32) |
+| `--ttc-tolerance` | `0` | Parada adaptativa si el estado cambia menos que `x`; `0` la desactiva |
+| `--best-of-n` | `1` | Genera N candidatos y elige el de mayor verosimilitud |
 | `--show-top` | `0` | Muestra las N predicciones |
 | `--prompt`, `--expected` | – | Consulta única / evaluación |
 | `--trace`, `--trace-tui`, `--trace-html` | desactivado | Interpretabilidad |
@@ -601,7 +680,7 @@ Ver la traza interna en terminal o en HTML:
 ### 9.5 Flujo completo copiable
 
 ```bash
-cargo build --release
+cargo build --release --features cuda
 
 ./target/release/synth_data \
   --output artifacts/synthetic.txt --count 4000 --seed 42 --overwrite
@@ -612,7 +691,7 @@ cargo build --release
 
 ./target/release/gpt_train \
   --corpus artifacts/synthetic.txt --tokenizer artifacts/tokenizer.bpe \
-  --steps 300 --batch-size 4 --context-length 64 \
+  --device cuda --steps 300 --batch-size 4 --context-length 64 \
   --embedding-dim 128 --num-heads 4 --num-layers 2 --mlp-hidden-dim 256 \
   --max-seq-len 64 --eval-every 50 --save-every 100 \
   --output-model artifacts/model.bin \
@@ -633,31 +712,35 @@ cargo build --release
 | `artifacts/model.bin` | Pesos (`MINIGPTM`) |
 | `artifacts/model_adamw.bin` | Estado de AdamW (`MINIADAM`) |
 | `artifacts/model.bin.data` | Estado del data loader y metadatos |
+| `artifacts/model.bin.ckpt` | Bundle transaccional de los tres artefactos |
 | `artifacts/trace.html` | Visor de interpretabilidad |
 
 `artifacts/`, `*.bin` y `*.bpe` están en `.gitignore`.
 
 ### 9.7 Descargar y verificar una release
 
-La release `v0.1.0` incluye los cuatro binarios para Linux x86_64. Se publican
-automáticamente al subir un tag `v*` (workflow `Release`).
+Consulta [Releases](https://github.com/aratan/MyGPT/releases) para seleccionar
+la versión publicada y sus artefactos. Las releases se generan automáticamente
+mediante el workflow `Release` al publicar un tag `v*`. No fijes una versión
+antigua en los comandos: sustituye `<VERSION>` por el tag que elijas.
 
 ```bash
-curl -LO https://github.com/aratan/MyGPT/releases/download/v0.1.0/mini-gpt-rust-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-curl -LO https://github.com/aratan/MyGPT/releases/download/v0.1.0/SHA256SUMS.txt
+curl -LO https://github.com/aratan/MyGPT/releases/download/<VERSION>/mini-gpt-rust-<VERSION>-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/aratan/MyGPT/releases/download/<VERSION>/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
 tar -xzf mini-gpt-rust-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 ./synth_data --help
 ```
 
 Si `sha256sum -c` responde `OK`, el paquete coincide con el publicado. Para
-otra versión, sustituye `v0.1.0` por su tag en ambas URLs.
+la versión elegida, sustituye `<VERSION>` por su tag en ambas URLs.
 
 
 ## 10. Estructura del proyecto
 
 ```text
 .
+├── docs/                 # CUDA, monitor de entrenamiento y Test-Time Compute
 ├── examples/
 │   └── matmul_bench.rs   # benchmark de matmul en CPU
 ├── src/
@@ -696,12 +779,21 @@ Se comprobó además:
 
 - El backend CUDA experimental ofrece operaciones FP32 residentes en VRAM
   (embeddings, linear/cuBLAS, bias, embeddings posicionales, elementwise,
-  softmax, LayerNorm y GELU). Aún no está conectado a `GPT::forward`,
-  `gpt_train` ni `gpt_chat`; por tanto, el modelo completo sigue ejecutándose
-  en CPU. La CI no sustituye la validación en una GPU NVIDIA física.
-- No hay precisión mixta (fp16/bf16). La acumulación de gradientes sí está
-  disponible (`--grad-accum`) para aumentar el batch efectivo sin multiplicar
-  la memoria de activaciones.
+  softmax, entropía, LayerNorm, GELU, backward y AdamW). `CudaGPT` ejecuta
+  forward, loss, backward y entrenamiento en GPU, y `gpt_train`/`gpt_chat`
+  lo seleccionan con `--device cuda` cuando el binario se compila con
+  `--features cuda`. La validación física en una RTX 4060 Laptop confirma
+  los kernels y la paridad CPU/CUDA; la CI host no la sustituye.
+- BF16 está disponible solo para inferencia CUDA (`--dtype bf16`); el
+  entrenamiento permanece FP32 y el backward rechaza modelos BF16. No hay FP16.
+  La acumulación de gradientes sí está disponible (`--grad-accum`) para
+  aumentar el batch efectivo sin multiplicar la memoria de activaciones.
+- Los checkpoints se publican como bundle transaccional `<modelo>.ckpt`
+  (modelo + AdamW + estado del data loader) con un único `rename` atómico y
+  checksums SHA-256 por sección. Los ficheros separados se escriben después
+  como espejo de compatibilidad y no participan en la reanudación cuando el
+  bundle existe; una interrupción entre espejos no deja un estado parcial. Los
+  checkpoints antiguos sin bundle siguen cargándose.
 - El RNG de inicialización es `xoshiro256**`, determinista para una semilla
   dada.
 - GELU usa una aproximación de `erf` (~1e-7 de error).
@@ -709,6 +801,19 @@ Se comprobó además:
   la lógica de aplicación permanece en Rust y CUDA se limita a kernels del backend.
 - `gpt_train` no captura Ctrl+C; usa `--save-every` para checkpoints
   periódicos.
+- El backward recurrente CUDA usa gradient checkpointing para más de un ciclo;
+  BF16, AdamW 8-bit y offload del optimizador no están implementados. Consulta
+  `docs/MEMORY-8GB.md` para el presupuesto real de un modelo de ~1B.
+- Los rollbacks del monitor restauran el último checkpoint escrito en disco;
+  con `--save-every 0` no hay checkpoint al que volver y solo se descarta el
+  paso. Consulta `docs/TRAINING-MONITOR.md`.
+- La monitorización de entropía y validación se ejecuta con `--eval-every`;
+  con `--eval-every 0` solo se comprueban pérdida y gradientes por paso.
+- El test-time compute recurrente es experimental: los ciclos extra ayudan si
+  el modelo se entrenó con esa profundidad; aplicarlos a un checkpoint de una
+  pasada cambia la salida sin garantía de mejora. La parada adaptativa es a
+  nivel de secuencia y, en CUDA, descarga el estado oculto una vez por ciclo.
+  Consulta `docs/TEST_TIME_COMPUTE.md`.
 
 ## 13. Licencia
 

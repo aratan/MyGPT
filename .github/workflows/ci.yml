@@ -12,7 +12,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+      - name: Formato adaptador JSONL
+        run: rustfmt --check --edition 2021 src/import/jsonl.rs src/import/mod.rs
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked
       - name: Tests

@@ -2,7 +2,9 @@
 
 use crate::error::{Error, Result};
 use crate::rng::Rng;
+use crate::sha256;
 use crate::tokenizer::BpeTokenizer;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,12 +57,299 @@ pub fn split_corpus_utf8(text: &str, validation_ratio: f64) -> Result<CorpusSpli
     })
 }
 
+/// Rechaza que train y validation apunten al mismo archivo (incluidos symlinks).
+/// Evita una fuga accidental del split oficial por reutilizar una única ruta.
+pub fn ensure_distinct_corpora(training: &Path, validation: &Path) -> Result<()> {
+    let training = std::fs::canonicalize(training).map_err(|error| {
+        Error::new(format!("Cannot resolve training corpus path: {error}"))
+    })?;
+    let validation = std::fs::canonicalize(validation).map_err(|error| {
+        Error::new(format!("Cannot resolve validation corpus path: {error}"))
+    })?;
+    if training == validation {
+        return Err(Error::new(
+            "Train y validation deben ser archivos distintos; se detectó la misma ruta",
+        ));
+    }
+
+    // canonicalize resuelve symlinks, pero no identifica hardlinks. En Unix,
+    // comparar dispositivo e inode detecta también dos nombres para el mismo
+    // archivo físico. En otras plataformas se conserva la comprobación portable
+    // de rutas canónicas anterior.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let training_metadata = std::fs::metadata(&training).map_err(|error| {
+            Error::new(format!("Cannot inspect training corpus: {error}"))
+        })?;
+        let validation_metadata = std::fs::metadata(&validation).map_err(|error| {
+            Error::new(format!("Cannot inspect validation corpus: {error}"))
+        })?;
+
+        if training_metadata.dev() == validation_metadata.dev()
+            && training_metadata.ino() == validation_metadata.ino()
+        {
+            return Err(Error::new(
+                "Train y validation no pueden ser hardlinks del mismo archivo físico",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 pub fn read_utf8_file(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path)
         .map_err(|error| Error::new(format!("Cannot open corpus {}: {error}", path.display())))?;
     String::from_utf8(bytes)
         .map_err(|_| Error::new(format!("El corpus no es UTF-8 válido: {}", path.display())))
 }
+
+/// Muestra determinista de un corpus grande para entrenar BPE con RAM acotada.
+///
+/// Los bytes se toman en bloques equiespaciados, en orden, sin superar
+/// `max_bytes` (salvo los bytes incompletos que se descartan en los bordes
+/// UTF-8). La selección depende solo del tamaño del archivo y del presupuesto.
+#[derive(Clone, Debug)]
+pub struct SampledCorpus {
+    pub text: String,
+    pub source_bytes: u64,
+    pub sample_bytes: usize,
+    pub chunks: usize,
+    pub chunk_bytes: usize,
+    pub stride_bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+pub fn sample_corpus_utf8(path: &Path, max_bytes: usize) -> Result<SampledCorpus> {
+    if max_bytes == 0 {
+        return Err(Error::new("El presupuesto de muestra debe ser positivo"));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| Error::new(format!("Cannot open corpus {}: {error}", path.display())))?;
+    let source_bytes = file
+        .metadata()
+        .map_err(|error| Error::new(format!("Cannot inspect corpus {}: {error}", path.display())))?
+        .len();
+    let mut hasher = sha256::Sha256::new();
+    let mut text = String::with_capacity(max_bytes.min(source_bytes as usize));
+
+    if source_bytes <= max_bytes as u64 {
+        let mut bytes = Vec::with_capacity(source_bytes as usize);
+        file.read_to_end(&mut bytes)
+            .map_err(|error| Error::new(format!("Cannot read corpus: {error}")))?;
+        let decoded = String::from_utf8(bytes)
+            .map_err(|_| Error::new(format!("El corpus no es UTF-8 válido: {}", path.display())))?;
+        hasher.update(decoded.as_bytes());
+        let sample_bytes = decoded.len();
+        text.push_str(&decoded);
+        return Ok(SampledCorpus {
+            text,
+            source_bytes,
+            sample_bytes,
+            chunks: 1,
+            chunk_bytes: sample_bytes,
+            stride_bytes: 0,
+            sha256: hasher.finish(),
+        });
+    }
+
+    let target_chunks = 64usize;
+    let chunk_bytes = (max_bytes / target_chunks).max(1);
+    let max_chunks = ((source_bytes as usize) / chunk_bytes.saturating_mul(2)).max(1);
+    let chunks = target_chunks.min(max_chunks).max(1);
+    let stride_bytes = if chunks > 1 {
+        (source_bytes - chunk_bytes as u64) / (chunks as u64 - 1)
+    } else {
+        0
+    };
+    let mut buffer = vec![0u8; chunk_bytes];
+    for index in 0..chunks {
+        let offset = if chunks == 1 {
+            0
+        } else {
+            (source_bytes - chunk_bytes as u64) * index as u64 / (chunks as u64 - 1)
+        };
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| Error::new(format!("Cannot seek corpus: {error}")))?;
+        let mut filled = 0usize;
+        while filled < buffer.len() {
+            let read = file
+                .read(&mut buffer[filled..])
+                .map_err(|error| Error::new(format!("Cannot read corpus: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        let window = &buffer[..filled];
+        let start = window
+            .iter()
+            .position(|byte| byte & 0xC0 != 0x80)
+            .unwrap_or(window.len());
+        let fragment = match std::str::from_utf8(&window[start..]) {
+            Ok(fragment) => fragment,
+            Err(error) if start + error.valid_up_to() + 3 >= window.len() => {
+                // Solo se descarta un carácter UTF-8 incompleto al final del bloque.
+                std::str::from_utf8(&window[start..start + error.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => {
+                return Err(Error::new(format!(
+                    "El corpus no es UTF-8 válido: {}",
+                    path.display()
+                )))
+            }
+        };
+        if !fragment.is_empty() {
+            hasher.update(fragment.as_bytes());
+            text.push_str(fragment);
+        }
+    }
+    Ok(SampledCorpus {
+        sample_bytes: text.len(),
+        text,
+        source_bytes,
+        chunks,
+        chunk_bytes,
+        stride_bytes,
+        sha256: hasher.finish(),
+    })
+}
+
+/// Muestra determinista de un flujo UTF-8 reabrible, como texto proyectado
+/// desde JSONL. La primera pasada cuenta los bytes normalizados; la segunda
+/// extrae ventanas equiespaciadas sin materializar el corpus completo.
+pub fn sample_utf8_reader<F, R>(
+    mut open_reader: F,
+    source_bytes: u64,
+    max_bytes: usize,
+    source_label: &str,
+) -> Result<SampledCorpus>
+where
+    F: FnMut() -> std::io::Result<R>,
+    R: Read,
+{
+    if max_bytes == 0 {
+        return Err(Error::new("El presupuesto de muestra debe ser positivo"));
+    }
+
+    let mut counter = open_reader()
+        .map_err(|error| Error::new(format!("Cannot open {source_label}: {error}")))?;
+    let mut projected_bytes = 0u64;
+    let mut discard = [0u8; 64 * 1024];
+    loop {
+        let read = counter
+            .read(&mut discard)
+            .map_err(|error| Error::new(format!("Cannot read {source_label}: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        projected_bytes = projected_bytes.saturating_add(read as u64);
+    }
+
+    let mut hasher = sha256::Sha256::new();
+    let mut text = String::with_capacity(max_bytes.min(projected_bytes as usize));
+    if projected_bytes <= max_bytes as u64 {
+        let mut reader = open_reader()
+            .map_err(|error| Error::new(format!("Cannot reopen {source_label}: {error}")))?;
+        let mut bytes = Vec::with_capacity(projected_bytes as usize);
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|error| Error::new(format!("Cannot read {source_label}: {error}")))?;
+        let decoded = String::from_utf8(bytes)
+            .map_err(|_| Error::new(format!("El flujo no es UTF-8 válido: {source_label}")))?;
+        hasher.update(decoded.as_bytes());
+        let sample_bytes = decoded.len();
+        text.push_str(&decoded);
+        return Ok(SampledCorpus {
+            text,
+            source_bytes,
+            sample_bytes,
+            chunks: 1,
+            chunk_bytes: sample_bytes,
+            stride_bytes: 0,
+            sha256: hasher.finish(),
+        });
+    }
+
+    let target_chunks = 64usize;
+    let chunk_bytes = (max_bytes / target_chunks).max(1);
+    let projected_len = usize::try_from(projected_bytes).unwrap_or(usize::MAX);
+    let max_chunks = (projected_len / chunk_bytes.saturating_mul(2)).max(1);
+    let chunks = target_chunks.min(max_chunks).max(1);
+    let stride_bytes = if chunks > 1 {
+        (projected_bytes - chunk_bytes as u64) / (chunks as u64 - 1)
+    } else {
+        0
+    };
+
+    let mut reader = open_reader()
+        .map_err(|error| Error::new(format!("Cannot reopen {source_label}: {error}")))?;
+    let mut position = 0u64;
+    let mut buffer = vec![0u8; chunk_bytes];
+    for index in 0..chunks {
+        let offset = if chunks == 1 {
+            0
+        } else {
+            (projected_bytes - chunk_bytes as u64) * index as u64 / (chunks as u64 - 1)
+        };
+        while position < offset {
+            let remaining = (offset - position).min(discard.len() as u64) as usize;
+            let read = reader
+                .read(&mut discard[..remaining])
+                .map_err(|error| Error::new(format!("Cannot seek {source_label}: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            position += read as u64;
+        }
+
+        let mut filled = 0usize;
+        while filled < buffer.len() {
+            let read = reader
+                .read(&mut buffer[filled..])
+                .map_err(|error| Error::new(format!("Cannot read {source_label}: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+            position += read as u64;
+        }
+
+        let window = &buffer[..filled];
+        let start = window
+            .iter()
+            .position(|byte| byte & 0xC0 != 0x80)
+            .unwrap_or(window.len());
+        let fragment = match std::str::from_utf8(&window[start..]) {
+            Ok(fragment) => fragment,
+            Err(error) if start + error.valid_up_to() + 3 >= window.len() => {
+                std::str::from_utf8(&window[start..start + error.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => {
+                return Err(Error::new(format!(
+                    "El flujo no es UTF-8 válido: {source_label}"
+                )))
+            }
+        };
+        if !fragment.is_empty() {
+            hasher.update(fragment.as_bytes());
+            text.push_str(fragment);
+        }
+    }
+
+    Ok(SampledCorpus {
+        sample_bytes: text.len(),
+        text,
+        source_bytes,
+        chunks,
+        chunk_bytes,
+        stride_bytes,
+        sha256: hasher.finish(),
+    })
+}
+
 
 #[derive(Clone, Copy, Debug)]
 struct Sequence {

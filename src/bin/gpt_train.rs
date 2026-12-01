@@ -1,11 +1,29 @@
 use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
 use mini_gpt::cli;
-use mini_gpt::data::{read_utf8_file, split_corpus_utf8, TextDataLoader};
-use mini_gpt::loss::{cross_entropy, perplexity};
-use mini_gpt::training_state::{load_training_state, save_training_state, TrainingState};
-use mini_gpt::{Error, Result, Tensor, GPT};
+use mini_gpt::data::{
+    ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader,
+};
+use mini_gpt::streaming::{
+    is_jsonl_source, SequenceLoader, StreamingDataLoader, DEFAULT_BLOCK_SIZE,
+};
+use mini_gpt::import::jsonl::DEFAULT_TEXT_POINTER;
+use mini_gpt::device::{self, Device, DevicePreference};
+use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
+use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
+use mini_gpt::rng::Rng;
+use mini_gpt::checkpoint::CheckpointBundle;
+use mini_gpt::serialize::write_bytes_atomic;
+use mini_gpt::training_state::{
+    load_training_state, LoaderState, MemoryFingerprint, TrainingState,
+};
+use mini_gpt::{Error, Result, Tensor, TestTimeConfig, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::cuda::tensor::CudaBackend;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use mini_gpt::cuda::{CudaGPT, CudaMemorySnapshot, CudaOptimizerState, CudaRuntime};
 
 struct CheckpointPaths {
     model: PathBuf,
@@ -43,6 +61,40 @@ fn next_paths(resume: &Path) -> CheckpointPaths {
     derived_paths(&parent.join(format!("{stem}_next{extension}")))
 }
 
+fn bundle_path(model: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.ckpt", model.display()))
+}
+
+/// Accept both the model path (model.bin) and the bundle path (model.bin.ckpt).
+/// Internally all resume paths are normalized to the model path so that the
+/// bundle, legacy sidecars, and default output names are derived consistently.
+fn normalize_resume_path(resume: &Path) -> PathBuf {
+    let Some(file_name) = resume.file_name().and_then(|name| name.to_str()) else {
+        return resume.to_path_buf();
+    };
+    let Some(model_name) = file_name.strip_suffix(".ckpt") else {
+        return resume.to_path_buf();
+    };
+    if model_name.is_empty() {
+        return resume.to_path_buf();
+    }
+    resume.with_file_name(model_name)
+}
+
+/// Decides the epoch and token counters after trying to restore the loader.
+/// A rejected loader state must reset progress even when the corpus and
+/// tokenizer paths still match; otherwise the run reports tokens that were
+/// never processed with the new cache.
+fn progress_after_restore(
+    previous: Option<(usize, usize)>,
+    restored: std::result::Result<(), String>,
+) -> (usize, usize) {
+    match (restored, previous) {
+        (Ok(()), Some(progress)) => progress,
+        _ => (1, 0),
+    }
+}
+
 fn normalized_path(path: &str) -> String {
     std::fs::canonicalize(path)
         .unwrap_or_else(|_| PathBuf::from(path))
@@ -52,57 +104,355 @@ fn normalized_path(path: &str) -> String {
 
 fn print_help() {
     println!(
-        "gpt_train - Entrena o reanuda un GPT\n\n\
-         Desde cero:\n  gpt_train --corpus <ruta> --tokenizer <bpe> [opciones]\n\
-         Reanudar:\n  gpt_train --resume <checkpoint> --steps <N> [opciones]\n\n\
-         Datos:\n\
-           --corpus <ruta>          Corpus UTF-8\n\
-           --tokenizer <ruta>       Vocabulario BPE\n\
-           --resume <ruta>          Checkpoint a continuar\n\
-           --steps <N>              Pasos adicionales (defecto: 20)\n\
-           --batch-size <N>         Tamaño de batch (defecto: 2)\n\
-           --grad-accum <N>         Micro-batches acumulados por paso (defecto: 1)\n\
-           --context-length <N>     Tokens por secuencia (defecto: 128)\n\
-           --seed <N>               Semilla de datos (defecto: 42)\n\n\
-         Arquitectura, solo desde cero:\n\
-           --embedding-dim <N>      Defecto: 256\n\
-           --num-heads <N>          Defecto: 4\n\
-           --num-layers <N>         Defecto: 4\n\
-           --mlp-hidden-dim <N>     Defecto: 1024\n\
-           --max-seq-len <N>        Defecto: 128; máximo: 256\n\n\
-         Optimización:\n\
-           --lr <x>                 Defecto: 0.0003\n\
-           --beta1 <x>              Defecto: 0.9\n\
-           --beta2 <x>              Defecto: 0.999\n\
-           --epsilon <x>            Defecto: 1e-8\n\
-           --weight-decay <x>       Defecto: 0.01\n\
-           --clip <x>               Norma global máxima (defecto: 1.0)\n\n\
-         Registro y checkpoints:\n\
-           --save-every <N>         Guardar cada N pasos; 0 desactiva (defecto: 50)\n\
-           --eval-every <N>         Evaluar cada N pasos; 0 desactiva (defecto: 10)\n\
-           --validation-samples <N> Secuencias por evaluación (defecto: 16)\n\
-           --log-every <N>          Registrar cada N pasos (defecto: 1)\n\
-           --output-model <ruta>    Modelo de salida\n\
-           --output-optimizer <ruta> Estado AdamW de salida\n\
-           --output-state <ruta>    Estado de datos de salida\n\
-           --optimizer <ruta>       AdamW de entrada al reanudar\n\
-           --overwrite             Autoriza sobrescribir salidas\n\
-           --help                  Muestra esta ayuda\n\n\
-         Por defecto no se sobrescribe el checkpoint de entrada: se crea *_next.bin."
+        r#"gpt_train - Entrena o reanuda un GPT
+
+Desde cero:
+  gpt_train --train-corpus <train> --validation-corpus <validation> --tokenizer <bpe> [opciones]
+  Compatibilidad legacy: --corpus <archivo> (split interno 90/10)
+
+Reanudar (acepta el modelo o su bundle .ckpt):
+  gpt_train --resume <model.bin|model.bin.ckpt> --steps <N> [opciones]
+
+Datos:
+             --corpus <ruta>              Corpus único legacy; split interno 90/10
+           --train-corpus <ruta>        Split oficial de entrenamiento
+           --validation-corpus <ruta>   Split oficial de validación (junto a train)
+           --cache-dir <ruta>           Caché tokenizada en disco y loader por bloques
+           --block-size <N>             Registros por bloque en streaming (defecto: 4096)
+           --jsonl-text-field <pointer> JSON Pointer del texto, obligatorio para JSONL
+           --tokenizer <ruta>           Vocabulario BPE
+  --resume <ruta>              Checkpoint a continuar
+  --steps <N>                  Pasos adicionales (defecto: 20)
+  --batch-size <N>             Tamaño de batch (defecto: 2)
+  --grad-accum <N>             Micro-batches acumulados por paso (defecto: 1)
+  --context-length <N>         Tokens por secuencia (defecto: 128)
+  --seed <N>                   Semilla de datos (defecto: 42)
+  --device <modo>              auto, cpu o cuda (defecto: cpu)
+
+Arquitectura, solo desde cero:
+  --embedding-dim <N>          Defecto: 256
+  --num-heads <N>              Defecto: 4
+  --num-layers <N>              Defecto: 4
+  --mlp-hidden-dim <N>         Defecto: 1024
+  --max-seq-len <N>             Defecto: 128; máximo: 256
+
+Optimización:
+  --lr <x>                     Defecto: 0.0003; al reanudar solo se aplica si se indica
+  --beta1 <x>                   Defecto: 0.9
+  --beta2 <x>                   Defecto: 0.999
+  --epsilon <x>                 Defecto: 1e-8
+  --weight-decay <x>             Defecto: 0.01
+  --clip <x>                     Norma global máxima (defecto: 1.0)
+
+Monitor:
+  --no-monitor                  Desactiva la monitorización
+  --loss-sigma <N>              Desviaciones para pico de pérdida (defecto: 4.0)
+  --grad-limit <x>              Norma anómala de gradientes (defecto: 10.0)
+  --min-entropy-ratio <x>       Entropía mínima / ln(vocab) (defecto: 0.05)
+  --early-stop-patience <N>     Evaluaciones divergentes (defecto: 3)
+  --max-rollbacks <N>           Rollbacks antes de abortar (defecto: 3)
+  --train-ttc-cycles <N>        Profundidad recurrente máxima por paso (defecto: 1)
+
+Registro y checkpoints:
+  --save-every <N>              Guardar cada N pasos; 0 desactiva (defecto: 50)
+  --eval-every <N>              Evaluar cada N pasos; 0 desactiva (defecto: 10)
+  --validation-samples <N>      Secuencias por evaluación (defecto: 16)
+  --log-every <N>               Registrar cada N pasos (defecto: 1)
+  --output-model <ruta>         Modelo de salida
+  --output-optimizer <ruta>     Estado AdamW de salida
+  --output-state <ruta>         Estado de datos de salida
+  --optimizer <ruta>             AdamW de entrada al reanudar
+  --overwrite                    Autoriza sobrescribir salidas
+  --help                         Muestra esta ayuda
+
+Los argumentos train/validation deben proporcionarse juntos y no combinarse con --corpus.
+Los checkpoints v2 guardan ambas rutas; los checkpoints v1 mantienen el modo legacy.
+El checkpoint se publica como <model>.ckpt (modelo + AdamW + datos) y luego se
+actualizan los ficheros separados como espejo; al reanudar se prefiere el bundle.
+Los rollbacks restauran el último checkpoint escrito en disco.
+Por defecto, al reanudar se crea *_next.bin."#
     );
 }
-
-fn evaluate_subset(loader: &mut TextDataLoader, model: &GPT, max_samples: usize) -> Result<f64> {
+fn evaluate_subset(loader: &mut SequenceLoader, model: &GPT, max_samples: usize) -> Result<f64> {
     loader.reset_validation();
     let mut loss_sum = 0.0f64;
     let mut tokens = 0usize;
     let mut samples = 0usize;
     while samples < max_samples {
-        let Some(batch) = loader.next_validation_batch() else {
+        let Some(batch) = loader.next_validation_batch()? else {
             break;
         };
         let logits: Tensor = model.forward(&batch.inputs, batch.batch_size, batch.seq_len)?;
         let loss = cross_entropy(&logits, &batch.targets, &batch.mask)?;
+        loss_sum += f64::from(loss) * batch.real_tokens as f64;
+        tokens += batch.real_tokens;
+        samples += batch.batch_size;
+    }
+    if tokens == 0 {
+        return Err(Error::new("No hay muestras de validación disponibles"));
+    }
+    Ok(loss_sum / tokens as f64)
+}
+
+/// Entrenador con el mismo bucle para CPU y GPU. En CUDA conserva además el
+/// modelo host y el AdamW host como destinos de checkpoint explícitos.
+enum Trainer {
+    Cpu {
+        model: GPT,
+        optimizer: AdamW,
+    },
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    Cuda {
+        _runtime: CudaRuntime,
+        backend: CudaBackend,
+        model: CudaGPT,
+        optimizer: CudaOptimizerState,
+        host_model: GPT,
+        host_optimizer: AdamW,
+    },
+}
+
+impl Trainer {
+    fn parameter_count(&self) -> usize {
+        match self {
+            Self::Cpu { model, .. } => model.parameter_count().total(),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { host_model, .. } => host_model.parameter_count().total(),
+        }
+    }
+
+    fn step_count(&self) -> usize {
+        match self {
+            Self::Cpu { optimizer, .. } => optimizer.step_count(),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { optimizer, .. } => optimizer.step_count(),
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn cuda_memory_snapshot(&self) -> Result<Option<CudaMemorySnapshot>> {
+        match self {
+            Self::Cpu { .. } => Ok(None),
+            Self::Cuda { backend, .. } => Ok(Some(backend.memory_snapshot()?)),
+        }
+    }
+
+    fn zero_grad(&mut self) -> Result<()> {
+        match self {
+            Self::Cpu { model, .. } => {
+                model.zero_grad();
+                Ok(())
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => model.zero_grad(backend),
+        }
+    }
+
+    fn backward(&mut self, batch: &SequenceBatch, cycles: usize) -> Result<f32> {
+        match self {
+            Self::Cpu { model, .. } => model.backward_with_cycles(
+                &batch.inputs,
+                batch.batch_size,
+                batch.seq_len,
+                &batch.targets,
+                &batch.mask,
+                cycles,
+            ),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => model.backward_with_cycles(
+                backend,
+                &batch.inputs,
+                batch.batch_size,
+                batch.seq_len,
+                &batch.targets,
+                Some(&batch.mask),
+                cycles,
+            ),
+        }
+    }
+
+    fn scale_gradients(&mut self, factor: f32) -> Result<()> {
+        match self {
+            Self::Cpu { model, .. } => scale_gradients(model, factor),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => model.scale_gradients(backend, factor),
+        }
+    }
+
+    fn clip_gradients(&mut self, max_norm: f64) -> Result<f64> {
+        match self {
+            Self::Cpu { model, .. } => clip_gradients(model, max_norm),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda {
+                backend,
+                model,
+                optimizer,
+                ..
+            } => optimizer.clip_gradients(backend, model, max_norm),
+        }
+    }
+
+    fn step(&mut self, config: AdamWConfig) -> Result<()> {
+        match self {
+            Self::Cpu { model, optimizer } => {
+                let _ = config;
+                optimizer.step(model)
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda {
+                backend,
+                model,
+                optimizer,
+                ..
+            } => optimizer.step(backend, model, config),
+        }
+    }
+
+    fn evaluate(&mut self, loader: &mut SequenceLoader, max_samples: usize) -> Result<f64> {
+        match self {
+            Self::Cpu { model, .. } => evaluate_subset(loader, model, max_samples),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => {
+                evaluate_subset_cuda(loader, backend, model, max_samples)
+            }
+        }
+    }
+
+    fn softmax_entropy(&mut self, batch: &SequenceBatch) -> Result<f32> {
+        match self {
+            Self::Cpu { model, .. } => {
+                let logits = model.forward(&batch.inputs, batch.batch_size, batch.seq_len)?;
+                mean_softmax_entropy(&logits, &batch.mask)
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { backend, model, .. } => model.softmax_entropy(
+                backend,
+                &batch.inputs,
+                batch.batch_size,
+                batch.seq_len,
+                Some(&batch.mask),
+            ),
+        }
+    }
+
+    fn output_weight(&self) -> Result<f32> {
+        match self {
+            Self::Cpu { model, .. } => model.output_weights().at(&[0, 0]),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { host_model, .. } => host_model.output_weights().at(&[0, 0]),
+        }
+    }
+
+    /// Serializa pesos y momentos para el checkpoint. En CUDA sincroniza una
+    /// sola vez, fuera del bucle de entrenamiento.
+    fn serialized(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
+        match self {
+            Self::Cpu { model, optimizer } => {
+                Ok((model.to_bytes()?, optimizer.to_bytes()?))
+            }
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda {
+                backend,
+                model,
+                optimizer,
+                host_model,
+                host_optimizer,
+                ..
+            } => {
+                model.copy_parameters_to_cpu(backend, host_model)?;
+                optimizer.export_to_adamw(backend, host_optimizer)?;
+                Ok((host_model.to_bytes()?, host_optimizer.to_bytes()?))
+            }
+        }
+    }
+}
+
+/// Publica modelo, AdamW y estado en un único bundle atómico y, después,
+/// actualiza los ficheros separados como espejo de compatibilidad.
+fn write_checkpoint(
+    trainer: &mut Trainer,
+    output: &CheckpointPaths,
+    state: &TrainingState,
+) -> Result<()> {
+    let (model_bytes, optimizer_bytes) = trainer.serialized()?;
+    let bundle = CheckpointBundle::new(model_bytes, optimizer_bytes, state.to_bytes());
+    let path = bundle_path(&output.model);
+    bundle.save(&path)?;
+    let mut mirror_error = None;
+    for (mirror, bytes) in [
+        (&output.model, bundle.model()),
+        (&output.optimizer, bundle.optimizer()),
+        (&output.state, bundle.state()),
+    ] {
+        if let Err(error) = write_bytes_atomic(mirror, bytes) {
+            if mirror_error.is_none() {
+                mirror_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = mirror_error {
+        println!(
+            "  Aviso: bundle {} confirmado, pero un espejo no se pudo escribir: {error}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer> {
+    match device {
+        Device::Cpu => Ok(Trainer::Cpu { model, optimizer }),
+        Device::Cuda => {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            {
+                let runtime = CudaRuntime::discover()?;
+                let backend = CudaBackend::new(&runtime, 0)?;
+                let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
+                let gpu_optimizer =
+                    CudaOptimizerState::from_adamw(&backend, &gpu_model, &optimizer)?;
+                Ok(Trainer::Cuda {
+                    _runtime: runtime,
+                    backend,
+                    model: gpu_model,
+                    optimizer: gpu_optimizer,
+                    host_model: model,
+                    host_optimizer: optimizer,
+                })
+            }
+            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+            {
+                let _ = (model, optimizer);
+                Err(Error::new(
+                    "CUDA no está disponible en este binario; recompila con --features cuda",
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn evaluate_subset_cuda(
+    loader: &mut SequenceLoader,
+    backend: &CudaBackend,
+    model: &CudaGPT,
+    max_samples: usize,
+) -> Result<f64> {
+    loader.reset_validation();
+    let mut loss_sum = 0.0f64;
+    let mut tokens = 0usize;
+    let mut samples = 0usize;
+    while samples < max_samples {
+        let Some(batch) = loader.next_validation_batch()? else {
+            break;
+        };
+        let loss = model.cross_entropy_loss(
+            backend,
+            &batch.inputs,
+            batch.batch_size,
+            batch.seq_len,
+            &batch.targets,
+            Some(&batch.mask),
+        )?;
         loss_sum += f64::from(loss) * batch.real_tokens as f64;
         tokens += batch.real_tokens;
         samples += batch.batch_size;
@@ -128,9 +478,21 @@ fn run() -> Result<()> {
     }
     cli::validate(
         &args,
-        &["--help", "--overwrite"],
+        &["--help", "--overwrite", "--no-monitor"],
         &[
+            "--device",
+            "--loss-sigma",
+            "--grad-limit",
+            "--min-entropy-ratio",
+            "--early-stop-patience",
+            "--max-rollbacks",
+            "--train-ttc-cycles",
             "--corpus",
+            "--train-corpus",
+            "--validation-corpus",
+            "--cache-dir",
+            "--block-size",
+            "--jsonl-text-field",
             "--tokenizer",
             "--resume",
             "--steps",
@@ -161,6 +523,7 @@ fn run() -> Result<()> {
     )?;
 
     let resume = cli::value(&args, "--resume", "")?;
+    let resume_path = normalize_resume_path(Path::new(&resume));
     let is_resume = !resume.is_empty();
     let overwrite = cli::has(&args, "--overwrite");
     let additional_steps = cli::size_value(&args, "--steps", 20, 1)?;
@@ -172,13 +535,33 @@ fn run() -> Result<()> {
     let validation_samples = cli::size_value(&args, "--validation-samples", 16, 1)?;
     let log_every = cli::size_value(&args, "--log-every", 1, 1)?;
     let seed = cli::size_value(&args, "--seed", 42, 0)? as u32;
+    let max_train_cycles = cli::size_value(&args, "--train-ttc-cycles", 1, 1)?;
+    if max_train_cycles > TestTimeConfig::MAX_EXTRA_CYCLES + 1 {
+        return Err(Error::new(format!(
+            "--train-ttc-cycles no puede superar {}",
+            TestTimeConfig::MAX_EXTRA_CYCLES + 1
+        )));
+    }
+    let mut ttc_rng = Rng::new(seed ^ 0x9E37_79B9);
     let clipping = f64::from(cli::float_value(&args, "--clip", 1.0)?);
     if !clipping.is_finite() || clipping <= 0.0 {
         return Err(Error::new("--clip debe ser positivo"));
     }
+    let device = device::resolve(DevicePreference::parse(&cli::value(
+        &args, "--device", "cpu",
+    )?)?)?;
+    let monitor_enabled = !cli::has(&args, "--no-monitor");
+    let monitor_config = TrainingMonitorConfig {
+        loss_sigma_threshold: cli::float_value(&args, "--loss-sigma", 4.0)?,
+        gradient_norm_limit: f64::from(cli::float_value(&args, "--grad-limit", 10.0)?),
+        min_entropy_ratio: cli::float_value(&args, "--min-entropy-ratio", 0.05)?,
+        early_stopping_patience: cli::size_value(&args, "--early-stop-patience", 3, 1)?,
+        max_rollbacks: cli::size_value(&args, "--max-rollbacks", 3, 1)?,
+        ..TrainingMonitorConfig::default()
+    };
 
     let mut output = if is_resume {
-        next_paths(Path::new(&resume))
+        next_paths(&resume_path)
     } else {
         derived_paths(Path::new("gpt_checkpoint.bin"))
     };
@@ -200,21 +583,51 @@ fn run() -> Result<()> {
     cli::require_output_file(&output.model, overwrite)?;
     cli::require_output_file(&output.optimizer, overwrite)?;
     cli::require_output_file(&output.state, overwrite)?;
+    cli::require_output_file(&bundle_path(&output.model), overwrite)?;
 
-    let previous = if is_resume && PathBuf::from(format!("{resume}.data")).exists() {
-        Some(load_training_state(Path::new(&format!("{resume}.data")))?)
+    let resume_bundle = if is_resume {
+        let path = bundle_path(&resume_path);
+        if path.exists() {
+            Some(CheckpointBundle::load(&path)?)
+        } else {
+            None
+        }
     } else {
         None
     };
-    let corpus_argument = cli::value(&args, "--corpus", "")?;
-    let tokenizer_argument = cli::value(&args, "--tokenizer", "")?;
-    let corpus_path = if !corpus_argument.is_empty() {
-        corpus_argument
-    } else if let Some(previous) = &previous {
-        previous.corpus_path.clone()
+    let previous = if let Some(bundle) = &resume_bundle {
+        Some(TrainingState::from_bytes(bundle.state())?)
+    } else if is_resume && PathBuf::from(format!("{}.data", resume_path.display())).exists() {
+        Some(load_training_state(&PathBuf::from(format!("{}.data", resume_path.display())))?)
     } else {
-        String::new()
+        if is_resume {
+            println!(
+                "Aviso: no existe {}.data; se reanudan pesos y AdamW, pero el muestreo empieza de cero.",
+                resume_path.display()
+            );
+        }
+        None
     };
+    let corpus_argument = cli::value(&args, "--corpus", "")?;
+    let train_argument = cli::value(&args, "--train-corpus", "")?;
+    let validation_argument = cli::value(&args, "--validation-corpus", "")?;
+    let explicit_splits = !train_argument.is_empty() || !validation_argument.is_empty();
+    if explicit_splits && (!corpus_argument.is_empty() || train_argument.is_empty() || validation_argument.is_empty()) {
+        return Err(Error::new(
+            "Usa --train-corpus y --validation-corpus juntos, sin combinarlos con --corpus",
+        ));
+    }
+    let (corpus_path, validation_corpus_path) = if explicit_splits {
+        (train_argument, validation_argument)
+    } else if !corpus_argument.is_empty() {
+        (corpus_argument, String::new())
+    } else if let Some(previous) = &previous {
+        (previous.corpus_path.clone(), previous.validation_corpus_path.clone())
+    } else {
+        (String::new(), String::new())
+    };
+    let tokenizer_argument = cli::value(&args, "--tokenizer", "")?;
+
     let tokenizer_path = if !tokenizer_argument.is_empty() {
         tokenizer_argument
     } else if let Some(previous) = &previous {
@@ -224,10 +637,14 @@ fn run() -> Result<()> {
     };
     if corpus_path.is_empty() || tokenizer_path.is_empty() {
         return Err(Error::new(
-            "Debes indicar --corpus y --tokenizer, o usar un checkpoint con metadatos",
+            "Debes indicar --corpus o ambos splits oficiales, además de --tokenizer; o usar un checkpoint con metadatos",
         ));
     }
     cli::require_input_file(Path::new(&corpus_path))?;
+    if !validation_corpus_path.is_empty() {
+        cli::require_input_file(Path::new(&validation_corpus_path))?;
+        ensure_distinct_corpora(Path::new(&corpus_path), Path::new(&validation_corpus_path))?;
+    }
     cli::require_input_file(Path::new(&tokenizer_path))?;
 
     let optimizer_config = AdamWConfig {
@@ -239,8 +656,11 @@ fn run() -> Result<()> {
     };
 
     let tokenizer = mini_gpt::BpeTokenizer::load(Path::new(&tokenizer_path))?;
-    let mut model = if is_resume {
-        GPT::load(Path::new(&resume))?
+    let model = if is_resume {
+        match &resume_bundle {
+            Some(bundle) => GPT::from_bytes(bundle.model())?,
+            None => GPT::load(&resume_path)?,
+        }
     } else {
         GPT::new(
             tokenizer.vocab_size(),
@@ -263,85 +683,217 @@ fn run() -> Result<()> {
     }
 
     let mut optimizer = if is_resume {
-        let optimizer_path = cli::value(
-            &args,
-            "--optimizer",
-            &derived_paths(Path::new(&resume))
-                .optimizer
-                .to_string_lossy(),
-        )?;
-        cli::require_input_file(Path::new(&optimizer_path))?;
-        AdamW::load(Path::new(&optimizer_path), &model)?
+        if let Some(bundle) = &resume_bundle {
+            AdamW::from_bytes(bundle.optimizer(), &model)?
+        } else {
+            let optimizer_path = cli::value(
+                &args,
+                "--optimizer",
+                &derived_paths(&resume_path)
+                    .optimizer
+                    .to_string_lossy(),
+            )?;
+            cli::require_input_file(Path::new(&optimizer_path))?;
+            AdamW::load(Path::new(&optimizer_path), &model)?
+        }
     } else {
         AdamW::new(&model, optimizer_config)?
     };
+    // Al reanudar, el checkpoint aporta el learning rate guardado. Un --lr
+    // explícito debe poder cambiarlo para reproducir schedules por tramos.
+    if is_resume && cli::has(&args, "--lr") {
+        optimizer.set_learning_rate(optimizer_config.learning_rate)?;
+    }
 
-    let corpus = read_utf8_file(Path::new(&corpus_path))?;
-    let split = split_corpus_utf8(&corpus, 0.1)?;
-    let mut loader = TextDataLoader::new(
-        &tokenizer,
-        &split.training,
-        &split.validation,
-        context_length,
-        batch_size,
-        seed,
-        true,
-    )?;
+    let cache_dir = cli::value(&args, "--cache-dir", "")?;
+    let block_size = cli::size_value(&args, "--block-size", DEFAULT_BLOCK_SIZE, 1)?;
+    let jsonl_text_pointer = cli::value(&args, "--jsonl-text-field", "")?;
+    let uses_jsonl = is_jsonl_source(Path::new(&corpus_path))
+        || is_jsonl_source(Path::new(&validation_corpus_path));
+    if uses_jsonl && jsonl_text_pointer.is_empty() {
+        return Err(Error::new(
+            "Las fuentes JSONL requieren --jsonl-text-field con un JSON Pointer, por ejemplo /text o /message/content",
+        ));
+    }
+    if !uses_jsonl && !jsonl_text_pointer.is_empty() {
+        return Err(Error::new(
+            "--jsonl-text-field solo se puede usar con fuentes .jsonl o .json",
+        ));
+    }
+    let jsonl_text_pointer = if jsonl_text_pointer.is_empty() {
+        DEFAULT_TEXT_POINTER
+    } else {
+        jsonl_text_pointer.as_str()
+    };
+    let mut loader = if !cache_dir.is_empty() {
+        if validation_corpus_path.is_empty() {
+            return Err(Error::new(
+                "--cache-dir requiere --train-corpus y --validation-corpus; --corpus legacy se divide en memoria",
+            ));
+        }
+        SequenceLoader::Streaming(StreamingDataLoader::open_or_build_with_jsonl_selector(
+            Path::new(&cache_dir),
+            Path::new(&corpus_path),
+            Path::new(&validation_corpus_path),
+            Path::new(&tokenizer_path),
+            &tokenizer,
+            context_length,
+            batch_size,
+            block_size,
+            seed,
+            jsonl_text_pointer,
+        )?)
+    } else {
+        if is_jsonl_source(Path::new(&corpus_path))
+            || is_jsonl_source(Path::new(&validation_corpus_path))
+        {
+            return Err(Error::new(
+                "Las fuentes JSONL requieren --cache-dir: se codifican una vez a caché y se leen por bloques",
+            ));
+        }
+        let training_corpus = read_utf8_file(Path::new(&corpus_path))?;
+        let (training_text, validation_text) = if validation_corpus_path.is_empty() {
+            let split = split_corpus_utf8(&training_corpus, 0.1)?;
+            (split.training, split.validation)
+        } else {
+            (
+                training_corpus,
+                read_utf8_file(Path::new(&validation_corpus_path))?,
+            )
+        };
+        SequenceLoader::Memory(TextDataLoader::new(
+            &tokenizer,
+            &training_text,
+            &validation_text,
+            context_length,
+            batch_size,
+            seed,
+            true,
+        )?)
+    };
     if loader.training_sample_count() == 0 {
         return Err(Error::new(
-            "El corpus no contiene suficientes tokens para entrenar",
+            "El split train no contiene suficientes tokens para entrenar",
+        ));
+    }
+    if loader.validation_sample_count() == 0 {
+        return Err(Error::new(
+            "El split validation no contiene suficientes tokens para evaluar",
         ));
     }
 
+    let current_memory_fingerprint = if matches!(&loader, SequenceLoader::Memory(_)) {
+        Some(MemoryFingerprint::from_files(
+            Path::new(&corpus_path),
+            Path::new(&validation_corpus_path),
+            Path::new(&tokenizer_path),
+        )?)
+    } else {
+        None
+    };
     let same_dataset = previous.as_ref().is_some_and(|previous| {
-        normalized_path(&previous.corpus_path) == normalized_path(&corpus_path)
-            && normalized_path(&previous.tokenizer_path) == normalized_path(&tokenizer_path)
-    });
-    if same_dataset {
-        if let Some(previous) = &previous {
-            if loader.restore_state(&previous.data).is_err() {
-                println!("El estado de datos no es compatible; se inicia un nuevo muestreo.");
+        let same_paths = normalized_path(&previous.corpus_path) == normalized_path(&corpus_path)
+            && (previous.validation_corpus_path.is_empty() && validation_corpus_path.is_empty()
+                || !previous.validation_corpus_path.is_empty()
+                    && !validation_corpus_path.is_empty()
+                    && normalized_path(&previous.validation_corpus_path)
+                        == normalized_path(&validation_corpus_path))
+            && normalized_path(&previous.tokenizer_path) == normalized_path(&tokenizer_path);
+        same_paths
+            && match (&previous.loaders, &loader) {
+                (LoaderState::Memory(_), SequenceLoader::Memory(_)) => {
+                    previous.memory_fingerprint.is_some()
+                        && previous.memory_fingerprint == current_memory_fingerprint
+                }
+                (LoaderState::Streaming { .. }, SequenceLoader::Streaming(_)) => true,
+                _ => false,
             }
+    });
+    // En memoria se exige identidad SHA-256 de train, validation y tokenizer.
+    // Los estados v1-v3 no tienen fingerprint: se leen, pero no restauran cursores.
+    // Streaming valida su propia CacheIdentity antes de restaurar.
+    let restore_result = if same_dataset {
+        match &previous {
+            Some(previous) => loader
+                .restore_state(&previous.loaders)
+                .map_err(|error| error.to_string()),
+            None => Err("no hay estado de datos previo".to_string()),
         }
-    } else if previous.is_some() {
-        println!(
-            "Corpus o vocabulario cambiado: se conservan pesos y AdamW, pero se reinicia el muestreo."
-        );
+    } else {
+        if previous.is_some() {
+            println!(
+                "Las rutas o fingerprints del dataset/tokenizador no coinciden (o el estado legacy carece de fingerprints): se conservan pesos y AdamW, pero se reinicia el muestreo."
+            );
+        }
+        Err("corpus o vocabulario cambiado".to_string())
+    };
+    if same_dataset && previous.is_some() {
+        if let Err(error) = &restore_result {
+            println!("El estado de datos no es compatible ({error}); se inicia un nuevo muestreo.");
+        }
+    }
+    // restore_state puede haber restaurado train antes de detectar un estado
+    // inválido en validation. Si falla la restauración, reinicia ambos splits
+    // para no mezclar un cursor parcial con contadores de progreso nuevos.
+    if same_dataset && previous.is_some() && restore_result.is_err() {
+        loader.reset_epoch();
+        loader.reset_validation();
     }
 
-    let mut epoch = if same_dataset {
-        previous.as_ref().map(|value| value.epoch).unwrap_or(1)
-    } else {
-        1
-    };
-    let mut processed_tokens = if same_dataset {
-        previous
-            .as_ref()
-            .map(|value| value.processed_tokens)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let (mut epoch, mut processed_tokens) = progress_after_restore(
+        previous.as_ref().map(|value| (value.epoch, value.processed_tokens)),
+        restore_result,
+    );
     let mut session_tokens = 0usize;
     let mut completed = 0usize;
     let mut last_loss = 0.0f32;
-    let initial_parameter = model.output_weights().at(&[0, 0])?;
+    let mut training_config = *optimizer.config();
+    let mut monitor = if monitor_enabled {
+        Some(TrainingMonitor::new(
+            monitor_config,
+            training_config.learning_rate,
+        )?)
+    } else {
+        None
+    };
+    let mut trainer = build_trainer(device, model, optimizer)?;
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if let Some(snapshot) = trainer.cuda_memory_snapshot()? {
+        println!(
+            "VRAM inicial: libre {:.1}/{:.1} MiB; buffers contexto activos {:.1} MiB; pool {:.1} MiB; pico activo {:.1} MiB",
+            snapshot.free_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.total_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.active_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.pooled_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.peak_active_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+    let initial_parameter = trainer.output_weight()?;
     let start_time = Instant::now();
 
     println!(
-        "Modo: {}\nVocabulario: {}\nParámetros: {}\nPasos adicionales: {}\nBatch: {}; acumulación: {}; contexto: {}\nLearning rate: {}\nPaso inicial de AdamW: {}",
+        "Dispositivo: {}\nModo: {}\nVocabulario: {}\nParámetros: {}\nPasos adicionales: {}\nBatch: {}; acumulación: {}; contexto: {}\nLearning rate: {}\nPaso inicial de AdamW: {}",
+        device.label(),
         if is_resume { "reanudación" } else { "desde cero" },
         tokenizer.vocab_size(),
-        model.parameter_count().total(),
+        trainer.parameter_count(),
         additional_steps,
         batch_size,
         grad_accum,
         context_length,
-        optimizer.config().learning_rate,
-        optimizer.step_count()
+        training_config.learning_rate,
+        trainer.step_count()
     );
+    if monitor.is_some() {
+        println!(
+            "Monitor activo: pico > EMA + {:.1}σ, grad_norm > {:.2}, entropía mínima {:.1}% de ln(V)",
+            monitor_config.loss_sigma_threshold,
+            monitor_config.gradient_norm_limit,
+            monitor_config.min_entropy_ratio * 100.0
+        );
+    }
     if eval_every != 0 {
-        let initial_validation = evaluate_subset(&mut loader, &model, validation_samples)?;
+        let initial_validation = trainer.evaluate(&mut loader, validation_samples)?;
         println!("Validation Loss inicial: {initial_validation:.6}");
         println!(
             "Perplexity inicial: {:.6}",
@@ -349,42 +901,152 @@ fn run() -> Result<()> {
         );
     }
 
-    while completed < additional_steps {
+    let mut stop_reason: Option<String> = None;
+    while completed < additional_steps && stop_reason.is_none() {
         let step_start = Instant::now();
-        model.zero_grad();
+        trainer.zero_grad()?;
         let mut accumulated_loss = 0.0f64;
         let mut accumulated_tokens = 0usize;
         for _ in 0..grad_accum {
-            let batch = match loader.next_batch() {
+            let batch = match loader.next_batch()? {
                 Some(batch) => batch,
                 None => {
                     epoch += 1;
                     loader.reset_epoch();
                     loader
-                        .next_batch()
+                        .next_batch()?
                         .ok_or_else(|| Error::new("No hay más batches de entrenamiento"))?
                 }
             };
-            let loss = model.backward(
-                &batch.inputs,
-                batch.batch_size,
-                batch.seq_len,
-                &batch.targets,
-                &batch.mask,
-            )?;
-            if !loss.is_finite() {
-                return Err(Error::new("Entrenamiento detenido por valores no finitos"));
-            }
+            let cycles = if max_train_cycles > 1 {
+                1 + (ttc_rng.next_u64() as usize % max_train_cycles)
+            } else {
+                1
+            };
+            let loss = trainer.backward(&batch, cycles)?;
             accumulated_loss += f64::from(loss);
             accumulated_tokens += batch.real_tokens;
         }
-        scale_gradients(&mut model, 1.0 / grad_accum as f32)?;
+        trainer.scale_gradients(1.0 / grad_accum as f32)?;
         let loss = (accumulated_loss / grad_accum as f64) as f32;
-        let norm = clip_gradients(&mut model, clipping)?;
-        if !norm.is_finite() {
-            return Err(Error::new("Entrenamiento detenido por valores no finitos"));
+        let norm = match trainer.clip_gradients(clipping) {
+            Ok(norm) => norm,
+            Err(error) => {
+                if let Some(monitor) = monitor.as_mut() {
+                    match monitor.observe_step(loss, f64::INFINITY) {
+                        MonitorDecision::SkipStep { reason } => {
+                            println!("  Paso omitido sin actualizar pesos: {reason}");
+                            continue;
+                        }
+                        MonitorDecision::Abort { reason } => {
+                            return Err(Error::new(format!(
+                                "Entrenamiento abortado por el monitor: {reason}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if let Some(monitor) = monitor.as_mut() {
+            match monitor.observe_step(loss, norm) {
+                MonitorDecision::Continue => {}
+                MonitorDecision::SkipStep { reason } => {
+                    println!("  Paso omitido sin actualizar pesos: {reason}");
+                    continue;
+                }
+                MonitorDecision::Rollback {
+                    reason,
+                    learning_rate,
+                } => {
+                    println!("  ROLLBACK: {reason}. Nuevo learning rate: {learning_rate}");
+                    training_config.learning_rate = learning_rate;
+                    let path = bundle_path(&output.model);
+                    let restored_set = if path.exists() {
+                        let bundle = CheckpointBundle::load(&path)?;
+                        let restored = GPT::from_bytes(bundle.model())?;
+                        let restored_optimizer = AdamW::from_bytes(bundle.optimizer(), &restored)?;
+                        let saved = TrainingState::from_bytes(bundle.state())?;
+                        Some((restored, restored_optimizer, Some(saved)))
+                    } else if output.model.exists() && output.optimizer.exists() {
+                        let restored = GPT::load(&output.model)?;
+                        let restored_optimizer = AdamW::load(&output.optimizer, &restored)?;
+                        let saved = load_training_state(&output.state).ok();
+                        Some((restored, restored_optimizer, saved))
+                    } else {
+                        None
+                    };
+                    if let Some((restored, mut restored_optimizer, saved)) = restored_set {
+                        restored_optimizer.set_learning_rate(learning_rate)?;
+                        // Suelta el estado CUDA anterior antes de construir el nuevo. Si se
+                        // asigna directamente, el trainer viejo se libera después de reservar
+                        // el nuevo y ambos conjuntos de pesos, gradientes y momentos AdamW
+                        // coexisten en VRAM durante la restauración.
+                        drop(trainer);
+                        trainer = build_trainer(device, restored, restored_optimizer)?;
+                        println!("  Restaurado checkpoint seguro: {}", path.display());
+                        match saved {
+                            Some(saved)
+                                if same_dataset
+                                    && (matches!(&loader, SequenceLoader::Streaming(_))
+                                        || (saved.memory_fingerprint.is_some()
+                                            && saved.memory_fingerprint
+                                                == current_memory_fingerprint)) =>
+                            {
+                                match loader.restore_state(&saved.loaders) {
+                                    Ok(()) => {
+                                        processed_tokens = saved.processed_tokens;
+                                        epoch = saved.epoch;
+                                        println!(
+                                            "  Estado de datos restaurado: {} tokens procesados.",
+                                            saved.processed_tokens
+                                        );
+                                    }
+                                    Err(error) => {
+                                        // El checkpoint de pesos/AdamW sigue siendo válido aunque
+                                        // la caché haya cambiado. Reinicia ambos splits para no
+                                        // conservar un cursor parcialmente restaurado.
+                                        loader.reset_epoch();
+                                        loader.reset_validation();
+                                        processed_tokens = 0;
+                                        epoch = 1;
+                                        println!(
+                                            "  Aviso: checkpoint de modelo/AdamW recuperado, pero el estado de datos no es compatible ({error}); se reinicia el muestreo."
+                                        );
+                                    }
+                                }
+                            }
+                            Some(_) => {
+                                loader.reset_epoch();
+                                loader.reset_validation();
+                                processed_tokens = 0;
+                                epoch = 1;
+                                println!(
+                                    "  Aviso: dataset/tokenizador distinto; se recuperan pesos y AdamW, pero se reinicia el muestreo."
+                                );
+                            }
+                            None => println!(
+                                "  Aviso: checkpoint sin estado de datos; el muestreo continúa desde el paso actual."
+                            ),
+                        }
+                    } else {
+                        println!("  Sin checkpoint seguro en disco; se descarta el paso.");
+                    }
+                    continue;
+                }
+                MonitorDecision::EarlyStop { reason } => {
+                    stop_reason = Some(reason);
+                    break;
+                }
+                MonitorDecision::Abort { reason } => {
+                    return Err(Error::new(format!(
+                        "Entrenamiento abortado por el monitor: {reason}"
+                    )));
+                }
+            }
         }
-        optimizer.step(&mut model)?;
+        trainer.step(training_config)?;
         completed += 1;
         processed_tokens += accumulated_tokens;
         session_tokens += accumulated_tokens;
@@ -395,7 +1057,7 @@ fn run() -> Result<()> {
         if completed % log_every == 0 || completed == additional_steps {
             println!(
                 "Paso {} (+{}): loss={:.6} perplexity={:.6} tokens/s={:.2} tiempo_paso={:.4}s total={:.2}s",
-                optimizer.step_count(),
+                trainer.step_count(),
                 completed,
                 loss,
                 perplexity(loss)?,
@@ -405,62 +1067,154 @@ fn run() -> Result<()> {
             );
         }
         if eval_every != 0 && completed % eval_every == 0 {
-            let validation = evaluate_subset(&mut loader, &model, validation_samples)?;
-            println!(
-                "  Validation Loss: {validation:.6} perplexity={:.6}",
-                perplexity(validation as f32)?
-            );
+            let validation = trainer.evaluate(&mut loader, validation_samples)?;
+            let validation_perplexity = perplexity(validation as f32)?;
+            println!("  Validation Loss: {validation:.6} perplexity={validation_perplexity:.6}");
+            if let Some(monitor) = monitor.as_mut() {
+                match monitor.observe_validation(perplexity(loss)?, validation_perplexity) {
+                    MonitorDecision::EarlyStop { reason } => {
+                        println!("  EARLY STOP: {reason}");
+                        stop_reason = Some(reason);
+                    }
+                    MonitorDecision::Abort { reason } => {
+                        return Err(Error::new(format!(
+                            "Entrenamiento abortado por el monitor: {reason}"
+                        )));
+                    }
+                    _ => {}
+                }
+                if stop_reason.is_none() {
+                    loader.reset_validation();
+                    if let Some(batch) = loader.next_validation_batch()? {
+                        let entropy = trainer.softmax_entropy(&batch)?;
+                        println!("  Entropía softmax final: {entropy:.4} nats");
+                        if let MonitorDecision::EarlyStop { reason } =
+                            monitor.observe_entropy(entropy, tokenizer.vocab_size())
+                        {
+                            println!("  EARLY STOP: {reason}");
+                            stop_reason = Some(reason);
+                        }
+                    }
+                }
+            }
         }
         if save_every != 0 && completed % save_every == 0 {
-            model.save(&output.model)?;
-            optimizer.save(&output.optimizer)?;
-            save_training_state(
-                &output.state,
+            write_checkpoint(
+                &mut trainer,
+                &output,
                 &TrainingState {
                     corpus_path: normalized_path(&corpus_path),
+                    validation_corpus_path: if validation_corpus_path.is_empty() { String::new() } else { normalized_path(&validation_corpus_path) },
                     tokenizer_path: normalized_path(&tokenizer_path),
                     epoch,
                     processed_tokens,
-                    data: loader.state(),
+                    memory_fingerprint: current_memory_fingerprint.clone(),
+                    loaders: loader.state(),
                 },
             )?;
-            println!("  Checkpoint guardado en {}", output.model.display());
+            println!(
+                "  Checkpoint guardado en {} (bundle {})",
+                output.model.display(),
+                bundle_path(&output.model).display()
+            );
         }
     }
 
-    model.save(&output.model)?;
-    optimizer.save(&output.optimizer)?;
-    save_training_state(
-        &output.state,
+    if let Some(reason) = &stop_reason {
+        println!("Parada anticipada: {reason}");
+    }
+    write_checkpoint(
+        &mut trainer,
+        &output,
         &TrainingState {
             corpus_path: normalized_path(&corpus_path),
+            validation_corpus_path: if validation_corpus_path.is_empty() { String::new() } else { normalized_path(&validation_corpus_path) },
             tokenizer_path: normalized_path(&tokenizer_path),
             epoch,
             processed_tokens,
-            data: loader.state(),
+            memory_fingerprint: current_memory_fingerprint.clone(),
+            loaders: loader.state(),
         },
     )?;
-    if initial_parameter == model.output_weights().at(&[0, 0])? && completed != 0 {
+    if initial_parameter == trainer.output_weight()? && completed != 0 {
         return Err(Error::new(
             "Los parámetros no cambiaron durante el entrenamiento",
         ));
     }
     if eval_every != 0 {
-        let validation = evaluate_subset(&mut loader, &model, validation_samples)?;
+        let validation = trainer.evaluate(&mut loader, validation_samples)?;
         println!("Validation Loss final: {validation:.6}");
         println!("Perplexity final: {:.6}", perplexity(validation as f32)?);
+    }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if let Some(snapshot) = trainer.cuda_memory_snapshot()? {
+        println!(
+            "VRAM final: libre {:.1}/{:.1} MiB; buffers contexto activos {:.1} MiB; pool {:.1} MiB; pico activo {:.1} MiB",
+            snapshot.free_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.total_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.active_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.pooled_bytes as f64 / (1024.0 * 1024.0),
+            snapshot.peak_active_bytes as f64 / (1024.0 * 1024.0),
+        );
     }
     let elapsed = start_time.elapsed().as_secs_f64();
     println!("Última training loss: {last_loss:.6}");
     println!("Pasos adicionales completados: {completed}");
-    println!("Paso total de AdamW: {}", optimizer.step_count());
+    println!("Paso total de AdamW: {}", trainer.step_count());
+    if let Some(monitor) = &monitor {
+        println!("Rollbacks del monitor: {}", monitor.rollback_count());
+    }
     println!("Tiempo total: {elapsed:.2}s");
     println!(
         "Tokens/s medio: {:.2}",
         session_tokens as f64 / elapsed.max(1.0e-9)
     );
     println!("Checkpoint final: {}", output.model.display());
+    println!("Bundle transaccional: {}", bundle_path(&output.model).display());
     println!("AdamW: {}", output.optimizer.display());
     println!("Datos: {}", output.state.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_resume_path, progress_after_restore};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resume_accepts_bundle_path_and_normalizes_to_model_path() {
+        assert_eq!(
+            normalize_resume_path(Path::new("/tmp/model.bin.ckpt")),
+            PathBuf::from("/tmp/model.bin")
+        );
+    }
+
+    #[test]
+    fn resume_model_path_without_bundle_suffix_is_unchanged() {
+        assert_eq!(
+            normalize_resume_path(Path::new("/tmp/model.bin")),
+            PathBuf::from("/tmp/model.bin")
+        );
+    }
+
+    #[test]
+    fn accepted_restore_keeps_previous_progress() {
+        assert_eq!(progress_after_restore(Some((4, 12_345)), Ok(())), (4, 12_345));
+    }
+
+    #[test]
+    fn rejected_restore_resets_progress_even_with_previous_state() {
+        // Una caché distinta con las mismas rutas de corpus y tokenizador debe
+        // empezar en época 1 y 0 tokens, no heredar el progreso anterior.
+        assert_eq!(
+            progress_after_restore(Some((4, 12_345)), Err("cache cambiada".into())),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn restore_without_previous_state_starts_from_zero() {
+        assert_eq!(progress_after_restore(None, Ok(())), (1, 0));
+        assert_eq!(progress_after_restore(None, Err("sin estado".into())), (1, 0));
+    }
 }

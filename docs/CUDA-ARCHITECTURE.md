@@ -1,46 +1,73 @@
 # Arquitectura CUDA
 
-## Estado
+## Estado actual
 
-La integración CUDA es optativa mediante `--features cuda` y actualmente solo se habilita en Linux. El build por defecto continúa siendo CPU-only y no requiere CUDA Toolkit.
+La integración CUDA es opcional mediante `--features cuda` y está habilitada
+en Linux. El build por defecto continúa siendo CPU-only y no requiere CUDA
+Toolkit para compilar.
 
 | Capa | Estado |
 |---|---|
-| CUDA Driver API dinámica | Implementada |
-| Descubrimiento de dispositivos, contexto, buffers FP32 y streams | Implementada |
-| cuBLAS SGEMM FP32 | Implementada |
-| Asociación cuBLAS a streams explícitos | Implementada |
-| NVRTC: CUDA C++ → PTX en ejecución | Implementada en código; requiere runtime NVIDIA |
-| Carga de módulos y lanzamiento de kernels | Implementada en código |
-| Elementwise add/mul y escala FP32 | Implementadas en código |
-| Reducción FP32 a escalar | Implementada en código |
-| Softmax estable por fila | Implementada en código |
-| LayerNorm por fila (varianza en dos pasadas) | Implementada en código |
-| Validación numérica real en RTX 4060 | Pendiente |
-| Integración con Tensor/Transformer | Pendiente |
-| Backward, clipping y AdamW CUDA | Pendiente |
-| Entrenamiento e inferencia GPU | Pendientes |
+| CUDA Driver API dinámica, contexto RAII y streams | Implementada |
+| Buffers FP32/BF16 y pool de asignaciones por tamaño exacto | Implementados |
+| cuBLAS SGEMM FP32 y GEMM BF16 con acumulación FP32 | Implementados |
+| NVRTC, carga de módulos y lanzamiento de kernels | Implementados |
+| Operaciones tensoriales, softmax y LayerNorm | Implementadas |
+| Atención causal multi-cabeza y TransformerBlock | Implementados |
+| Forward GPT y backward completo | Implementados |
+| ActivationTape y gradient checkpointing recurrente CUDA | Implementados |
+| AdamW residente, clipping y entrenamiento CUDA | Implementados |
+| KV cache CPU/CUDA para inferencia incremental | Implementada |
+| Sampling residente en GPU | Implementado |
+| BF16 de inferencia | Implementado; entrenamiento FP32 |
+| Selección `--device auto|cpu|cuda` en CLI | Implementada |
+| Monitor de entrenamiento | Implementado |
+| AdamW 8-bit y offload del optimizador | No implementados |
+| BF16 en entrenamiento | No implementado |
+| Checkpoint transaccional de varios artefactos | Implementado (`<modelo>.ckpt`) |
 
-## Diseño
+## Diseño y memoria
 
-- `CudaRuntime` carga el driver NVIDIA dinámicamente y enumera dispositivos.
-- `CudaContext` posee un contexto RAII.
-- `CudaBuffer` mantiene los datos FP32 en VRAM. Las transferencias host/device son explícitas.
-- `CudaStream` controla la cola de trabajo.
-- `CudaBlas` ejecuta SGEMM sobre buffers residentes; el handle puede asociarse a un stream explícito.
-- `CudaKernelModule` compila fuentes CUDA con NVRTC, carga el PTX y expone funciones.
-- `CudaKernelModule::compile_builtin_ops` compila los kernels iniciales. Sus operaciones encolan trabajo sin copiar datos a RAM ni sincronizar automáticamente.
+- `CudaRuntime` carga dinámicamente el driver NVIDIA y enumera dispositivos.
+- `CudaContext` posee un contexto RAII y buffers explícitos.
+- El pool reutiliza asignaciones de tamaño exacto y retiene como máximo 256 MiB
+  de bloques libres por contexto. No es memoria libre para el modelo: es VRAM
+  reservada por el allocator para evitar llamadas repetidas a `cuMemAlloc`.
+- `CudaTensor` envuelve un buffer y su forma; las operaciones encadenan
+  kernels/cuBLAS sobre el dispositivo.
+- `CudaBf16Tensor` contiene copias BF16 para GEMM de inferencia; los pesos
+  maestros FP32 permanecen residentes. Por tanto, este modo añade memoria de
+  pesos en lugar de reducirla.
+- `ActivationTape` contabiliza bytes vivos, pico y liberados para activaciones
+  retenidas explícitamente. Ese contador no incluye pesos, gradientes, estados
+  AdamW, KV cache, workspaces, pool allocator ni memoria externa del driver;
+  no equivale al pico total de VRAM de `nvidia-smi`.
+- Para backward recurrente con más de un ciclo, CUDA guarda entradas de
+  bloque/ciclo y recomputa una cinta temporal por bloque, reduciendo el pico de
+  activaciones a cambio de trabajo adicional.
 
-## Arquitectura objetivo
+## Backward y optimizador
 
-La RTX 4060 usa compute capability 8.9, por tanto NVRTC recibe `compute_89`. FP32 es la referencia inicial. FP16/BF16 se evaluarán después, con acumulación FP32 y pruebas de tolerancia.
+`CudaGPT::backward` retrocede desde la cross-entropy hasta embeddings y acumula
+un gradiente por parámetro en el orden canónico de `GPT::parameter(index)`.
+Las matrices usan cuBLAS con transposición para calcular gradientes de entrada
+y pesos. `CudaOptimizerState` mantiene momentos AdamW en VRAM, actualiza los
+pesos y aplica clipping global. El export de checkpoints a CPU es explícito.
 
-## Validación requerida
+## Inferencia y precisión
 
-1. Ejecutar en GPU real la compilación NVRTC y cada kernel.
-2. Comparar resultados con las operaciones CPU usando entradas aleatorias, casos límite y tolerancias explícitas.
-3. Medir errores numéricos de LayerNorm/softmax y tamaños no múltiplos de 256.
-4. Integrar un tensor CUDA residente sin transferencias por operación.
-5. Conectar forward, backward y AdamW antes de declarar entrenamiento/inferencia CUDA disponibles.
+- KV cache por capa almacena K/V con forma `[batch, heads, capacity, head_dim]`.
+- Prefill procesa el prompt y decode añade un token por paso.
+- El sampling CUDA reutiliza un workspace y devuelve solo el token elegido.
+- BF16 está limitado a las proyecciones lineales de inferencia; acumulación,
+  atención, normalización, activaciones y estado maestro permanecen FP32.
+- El modelo sigue siendo GPT denso con atención causal multi-cabeza, LayerNorm
+  y MLP Linear → GELU → Linear. GQA, RoPE y SwiGLU son experimentos futuros,
+  no parte de la arquitectura actual.
 
-La CI CPU con `--all-features` solo verifica compilación y tests que no necesitan GPU. No demuestra que NVRTC o los kernels se hayan ejecutado físicamente.
+## Qué significa validar
+
+La CI host con `--all-features` verifica compilación y pruebas que pueden
+ejecutarse sin GPU. No certifica que NVRTC haya compilado todos los kernels ni
+que estos hayan corrido en una NVIDIA física. La validación numérica registrada
+en RTX 4060 se resume en [CUDA_VALIDATION.md](CUDA_VALIDATION.md).

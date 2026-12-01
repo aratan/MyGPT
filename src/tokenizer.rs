@@ -175,6 +175,68 @@ impl BpeTokenizer {
         output
     }
 
+    /// Codifica un reader a IDs little-endian sin retener el corpus completo.
+    /// El solapamiento evita cortar merges BPE o tokens especiales entre lecturas.
+    pub fn encode_reader<R: std::io::Read, W: std::io::Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<u64> {
+        const CHUNK_SIZE: usize = 64 * 1024;
+        let max_token_bytes = self.max_token_bytes().max(
+            SPECIAL_TOKENS.iter().map(|token| token.len()).max().unwrap_or(1),
+        );
+        let overlap = max_token_bytes.saturating_sub(1);
+        let mut input = [0u8; CHUNK_SIZE];
+        let mut pending = Vec::with_capacity(CHUNK_SIZE + overlap);
+        let mut written = 0u64;
+
+        loop {
+            let count = reader
+                .read(&mut input)
+                .map_err(|error| Error::new(format!("Cannot read tokenizer input: {error}")))?;
+            if count == 0 {
+                for id in self.encode(&pending) {
+                    writer.write_all(&id.to_le_bytes()).map_err(|error| {
+                        Error::new(format!("Cannot write token stream: {error}"))
+                    })?;
+                    written += 1;
+                }
+                return Ok(written);
+            }
+
+            pending.extend_from_slice(&input[..count]);
+            if pending.len() <= overlap {
+                continue;
+            }
+
+            let safe_limit = pending.len() - overlap;
+            let encoded = self.encode(&pending);
+            let mut consumed_bytes = 0usize;
+            let mut consumed_tokens = 0usize;
+            for &id in &encoded {
+                let token_len = self.token(id)?.len();
+                if consumed_bytes + token_len > safe_limit {
+                    break;
+                }
+                consumed_bytes += token_len;
+                consumed_tokens += 1;
+            }
+
+            for id in encoded.into_iter().take(consumed_tokens) {
+                writer.write_all(&id.to_le_bytes()).map_err(|error| {
+                    Error::new(format!("Cannot write token stream: {error}"))
+                })?;
+                written += 1;
+            }
+            pending.drain(..consumed_bytes);
+        }
+    }
+
+    pub fn max_token_bytes(&self) -> usize {
+        self.vocabulary.iter().map(Vec::len).max().unwrap_or(1)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<Vec<u8>> {
         let mut output = Vec::with_capacity(ids.len());
         for &id in ids {
@@ -412,4 +474,58 @@ fn apply_merge(sequence: &mut Vec<u32>, merge: Merge, result_id: u32) {
         }
     }
     sequence.truncate(write);
+}
+
+
+#[cfg(test)]
+mod streaming_encode_tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+
+    struct ChunkedReader {
+        bytes: Cursor<Vec<u8>>,
+        chunk_size: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            let limit = output.len().min(self.chunk_size);
+            self.bytes.read(&mut output[..limit])
+        }
+    }
+
+    fn assert_streaming_matches(input: &[u8], tokenizer: &BpeTokenizer, chunk_size: usize) {
+        let expected = tokenizer.encode(input);
+        let mut reader = ChunkedReader {
+            bytes: Cursor::new(input.to_vec()),
+            chunk_size,
+        };
+        let mut encoded = Vec::new();
+        tokenizer.encode_reader(&mut reader, &mut encoded).unwrap();
+        let actual: Vec<u32> = encoded
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .collect();
+        assert_eq!(encoded.len() % 4, 0);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn streaming_encoding_preserves_special_tokens_across_read_boundaries() {
+        let tokenizer = BpeTokenizer::new(BASE_VOCABULARY_SIZE).unwrap();
+        let input = b"before<|assistant|>hello<|eot|>after<|user|>world<|end|>";
+        for chunk_size in 1..=17 {
+            assert_streaming_matches(input, &tokenizer, chunk_size);
+        }
+    }
+
+    #[test]
+    fn streaming_encoding_preserves_bpe_merges_across_read_boundaries() {
+        let mut tokenizer = BpeTokenizer::new(300).unwrap();
+        tokenizer.train(b"abcdefghijklmnopabcdefghijklmnop", |_, _| {});
+        let input = b"abcdefghijklmnopabcdefghijklmnop<|assistant|>abcdefghijklmnop";
+        for chunk_size in 1..=23 {
+            assert_streaming_matches(input, &tokenizer, chunk_size);
+        }
+    }
 }

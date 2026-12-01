@@ -64,6 +64,7 @@ _install/
 Thumbs.db
 
 # Datasets and tokenized corpora
+data/*.txt
 data/raw/
 data/processed/
 datasets/
