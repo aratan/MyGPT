@@ -50,7 +50,7 @@ El bundle conserva modelo, estado AdamW y estado del DataLoader, pero `TrainingS
 
 Comparación actual de `main` con `feature/cuda-training-state`:
 
-- Rama feature: **150 commits por delante y 2 por detrás**.
+- Rama feature: **151 commits por delante y 2 por detrás**.
 - Merge base: `cfacd9fae2c68f55ff27a0905a356af85929c2ad`.
 - Commit `9691b951391d54aa48a305db6cae8736936212d8`: añadió un prototipo `CudaTrainingState` que solo almacenaba layout y copias host/GPU.
 - Commit `d3f67054ab508c4d39683476c7beafb15fc6ec66`: retiró ese prototipo de `main` para mantener CUDA en la rama feature.
