@@ -31,12 +31,13 @@ Este documento es la referencia única del estado de cierre. No usar descripcion
 | #266 | `91c1c937d707adedb7d3a3ec905227735eedef04` | Verde: formato, Clippy, tests, release |
 | #267 | `79e8b6d0cae4139e845692eeeb84a20f6dec4380` | Verde: incluye resume desde bundle e inferencia CPU |
 | #268 | `f6a6fce4d70b71531852a1afad5d63050d42e68b` | Verde: validación documental completa |
+| #272 | `ae76be4d767378874bc591ccac7714dc0fd54c5f` | Verde: checksum en lectura desde disco, conservación de generación previa ante aborto de escritura, Clippy y release |
 
 La CI host no demuestra por sí sola el funcionamiento físico de CUDA.
 
 ## Pendiente obligatorio antes de integrar en main
 
-- [ ] Robustez del checkpoint: verificar que un fallo/interrupción durante la escritura no sustituye un bundle válido por uno parcial; comprobar recuperación de la generación anterior.
+- [~] Robustez parcial del checkpoint: CI #272 valida checksum al leer desde disco y que abortar una escritura temporal antes del rename conserva el fichero anterior y limpia el temporal. Falta prueba de fallo real de I/O y reproducción del artefacto FP32 afectado.
 - [ ] Revisar compatibilidad de formatos, mensajes de error y documentación de instalación/uso.
 - [ ] Revisión final de los 60 ficheros modificados en la PR #19; resolver defectos reales, no reformatear masivamente archivos ajenos.
 - [ ] Confirmar que el merge no reintroduce el prototipo CUDA antiguo y que la CI queda verde sobre el resultado integrado.
