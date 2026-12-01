@@ -39,7 +39,7 @@ La CI host no demuestra por sí sola el funcionamiento físico de CUDA.
 
 - [~] Robustez parcial del checkpoint: CI #272 valida checksum al leer desde disco y que abortar una escritura temporal antes del rename conserva el fichero anterior y limpia el temporal. Falta prueba de fallo real de I/O y reproducción del artefacto FP32 afectado.
 - [ ] Revisar compatibilidad de formatos, mensajes de error y documentación de instalación/uso.
-- [ ] Revisión final de los 60 ficheros modificados en la PR #19; resolver defectos reales, no reformatear masivamente archivos ajenos.
+- [ ] Revisión final de los 61 ficheros modificados en la PR #19; resolver defectos reales, no reformatear masivamente archivos ajenos.
 - [ ] Confirmar que el merge no reintroduce el prototipo CUDA antiguo y que la CI queda verde sobre el resultado integrado.
 - [ ] Integrar en `main` tras revisión controlada.
 
