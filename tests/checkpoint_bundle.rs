@@ -75,3 +75,59 @@ fn bundle_restores_the_three_artifacts_consistently() {
     );
     assert_eq!(restored_state, state);
 }
+
+#[test]
+fn bundle_load_rejects_corrupted_section_checksum() {
+    let model = GPT::new(32, 8, 2, 2, 16, 8, 2026, 1.0e-5).unwrap();
+    let optimizer = AdamW::new(&model, AdamWConfig::default()).unwrap();
+    let state = sample_state();
+    let bundle = CheckpointBundle::new(
+        model.to_bytes().unwrap(),
+        optimizer.to_bytes().unwrap(),
+        state.to_bytes(),
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "mini_gpt_corrupt_bundle_{}_{}.ckpt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    bundle.save(&path).unwrap();
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x80;
+    std::fs::write(&path, bytes).unwrap();
+
+    let error = CheckpointBundle::load(&path).unwrap_err();
+    assert!(
+        error.to_string().contains("checksum"),
+        "unexpected error: {error}"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rejected_empty_bundle_does_not_replace_existing_checkpoint() {
+    let path = std::env::temp_dir().join(format!(
+        "mini_gpt_preserve_bundle_{}_{}.ckpt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let original = CheckpointBundle::new(vec![1, 2, 3], vec![4, 5], vec![6, 7]);
+    original.save(&path).unwrap();
+    let original_bytes = std::fs::read(&path).unwrap();
+
+    let invalid = CheckpointBundle::new(Vec::new(), vec![8], vec![9]);
+    assert!(invalid.save(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+
+    std::fs::remove_file(path).unwrap();
+}
+
