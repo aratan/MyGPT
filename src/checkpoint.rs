@@ -332,4 +332,44 @@ mod tests {
         encoded[8..12].copy_from_slice(&99u32.to_le_bytes());
         assert!(CheckpointBundle::from_bytes(&encoded).is_err());
     }
+
+
+    #[test]
+    fn dropping_partial_atomic_write_preserves_previous_checkpoint() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!(
+            "mini_gpt_interrupted_bundle_{}_{}.ckpt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let previous = b"previous-complete-generation";
+        std::fs::write(&path, previous).unwrap();
+
+        {
+            let mut atomic = AtomicFile::new(&path).unwrap();
+            atomic.file_mut().write_all(b"partial-new-generation").unwrap();
+            // Simulate an aborted save before the atomic rename.
+        }
+
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        let parent = path.parent().unwrap();
+        let file_name = path.file_name().unwrap().to_string_lossy();
+        let temporary_prefix = format!(".{file_name}.");
+        let leftovers = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(&temporary_prefix) && name.ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "aborted atomic write left a temporary file");
+
+        std::fs::remove_file(path).unwrap();
+    }
 }
