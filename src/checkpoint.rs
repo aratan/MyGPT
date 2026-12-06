@@ -288,6 +288,55 @@ mod tests {
     }
 
     #[test]
+    fn failed_atomic_publish_preserves_existing_destination() {
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(format!(
+            "mini_gpt_failed_publish_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // A non-empty directory at the destination makes rename fail after
+        // the temporary checkpoint has been completely written and synced.
+        let destination = root.join("checkpoint.ckpt");
+        std::fs::create_dir(&destination).unwrap();
+        let sentinel = destination.join("previous-generation");
+        std::fs::write(&sentinel, b"previous-complete-generation").unwrap();
+
+        let mut atomic = AtomicFile::new(&destination).unwrap();
+        atomic
+            .file_mut()
+            .write_all(b"new-checkpoint-generation")
+            .unwrap();
+        assert!(atomic.commit().is_err());
+
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"previous-complete-generation"
+        );
+
+        let file_name = destination.file_name().unwrap().to_string_lossy();
+        let temporary_prefix = format!(".{file_name}.");
+        let leftovers = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(&temporary_prefix) && name.ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "failed publish left a temporary file");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn bundle_save_rejects_empty_sections() {
         let empty = CheckpointBundle::new(Vec::new(), vec![1], vec![2]);
         let path = std::env::temp_dir().join(format!(
