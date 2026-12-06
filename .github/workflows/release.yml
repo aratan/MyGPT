@@ -25,7 +25,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Compilar
-        run: cargo build --release --locked
+        run: cargo build --release --features cuda --locked
 
       - name: Empaquetar binarios
         env:
