@@ -1,5 +1,22 @@
 # Changelog
 
+## [v0.1.14] - 2026-12-06
+
+## What's Changed
+* refactor: remove unused experimental checkpoint manifest by @aratan in https://github.com/aratan/MyGPT/pull/25
+* Integrate streaming data pipeline and transactional checkpoints into CUDA training by @aratan in https://github.com/aratan/MyGPT/pull/23
+* fix(data): complete bounded JSONL import contract by @aratan in https://github.com/aratan/MyGPT/pull/28
+* fix(data): reject duplicate JSONL object keys by @aratan in https://github.com/aratan/MyGPT/pull/29
+* feat(data): train BPE directly from JSONL streams by @aratan in https://github.com/aratan/MyGPT/pull/31
+* perf(cuda): cache resolved kernel function handles by @aratan in https://github.com/aratan/MyGPT/pull/32
+* fix(cli): accept checkpoint bundle path when resuming by @aratan in https://github.com/aratan/MyGPT/pull/36
+* feat(cuda): resident training, CLI device selection and safety monitor by @aratan in https://github.com/aratan/MyGPT/pull/19
+
+
+**Full Changelog**: https://github.com/aratan/MyGPT/compare/v0.1.13...v0.1.14
+
+
+
 ## [v0.1.13] - 2026-11-28
 
 ## What's Changed
