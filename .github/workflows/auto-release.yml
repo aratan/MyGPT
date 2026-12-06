@@ -88,7 +88,7 @@ jobs:
           fi
 
           sed -i "0,/^version = \".*\"/s//version = \"$version\"/" Cargo.toml
-          cargo check
+          cargo check --all-features --locked
 
           if [[ -n "$latest" ]]; then
             notes="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f previous_tag_name="$latest" --jq .body)"
@@ -110,7 +110,7 @@ jobs:
             mv /tmp/CHANGELOG.md CHANGELOG.md
           fi
 
-          cargo test --all-targets --locked
+          cargo test --all-targets --all-features --locked
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
