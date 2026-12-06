@@ -1,78 +1,64 @@
 # MyGPT — estado del proyecto
 
-**Fecha de revisión:** 2026-12-01  
+**Fecha de revisión:** 2026-12-06  
 **Rama de integración:** `feature/cuda-training-state`  
 **PR principal:** [#19](https://github.com/aratan/MyGPT/pull/19)  
-**Issue de aceptación GPU:** [#2](https://github.com/aratan/MyGPT/issues/2)
-
-Este documento es la referencia única del estado de cierre. No usar descripciones antiguas de PRs o ramas como estado actual.
+**Única aceptación pendiente:** [issue #2 — CUDA en RTX 4060](https://github.com/aratan/MyGPT/issues/2)
 
 ## Estado ejecutivo
 
-**MVP funcional: en cierre, no terminado.** El flujo completo de tokenizer, entrenamiento CPU, checkpoint, reanudación e inferencia tiene cobertura de extremo a extremo en CI. El backend CUDA FP32 está implementado en la rama de integración; falta cerrar revisión, pruebas de robustez de checkpoint e integración controlada en `main`. La prueba física final en RTX 4060 se reserva para el último hito.
+**Implementación y CI: completadas. Integración en `main`: pendiente. Validación física CUDA local: último paso.**
 
-## Integrado en la rama principal de trabajo
+El motor Rust, los flujos CPU/CUDA FP32, las herramientas CLI, los datasets, el loader, los checkpoints reanudables y la documentación funcional están implementados. No quedan tareas de desarrollo funcional abiertas para el MVP. La CI #275 pasó en el commit `df8caa6f98a6e4c33bdc6422ca0386a17ad79ee1`: formato, Clippy, tests y compilación release.
+
+La revisión final de infraestructura detectó que el workflow de publicación compilaba los binarios sin activar la feature `cuda`. Se ha corregido en esta rama: la publicación compila con `--features cuda`, y la fase previa de versionado valida `cargo check` y tests con todas las features. El backend usa carga dinámica de CUDA Driver API, NVRTC y cuBLAS; no necesita CUDA Toolkit para compilar, pero sí un driver NVIDIA compatible al ejecutarse.
+
+## Implementado
 
 - [x] GPT propio en Rust: entrenamiento e inferencia CPU.
 - [x] Backend CUDA FP32: forward/backward, atención, MLP, loss y AdamW residente.
-- [x] CLI `tokenizer_train`, `gpt_train` y `gpt_chat`, con selección CPU/CUDA.
+- [x] CLI `tokenizer_train`, `gpt_train` y `gpt_chat`, con selección explícita CPU/CUDA y sin fallback silencioso cuando se solicita CUDA.
 - [x] Tokenizer BPE propio.
-- [x] Texto UTF-8 y JSONL en `gpt_train` y `tokenizer_train`.
+- [x] Texto UTF-8 y JSONL en entrenamiento/tokenización.
 - [x] Loader en memoria y streaming, caché tokenizada, fingerprints y estado reanudable.
-- [x] Checkpoint bundle con modelo, AdamW y estado del loader, checksums y publicación atómica; espejos legacy compatibles.
-- [x] PR #36 integrada: `--resume` acepta ruta del modelo o del bundle.
-- [x] Test CLI real en CPU: tokenizer → train → bundle → borrar espejos → resume desde bundle → inferencia con `gpt_chat`.
-- [x] Documentación de arquitectura, contrato JSONL y estado del proyecto actualizados.
+- [x] Checkpoint bundle transaccional con modelo, AdamW y estado del loader; checksums y publicación atómica.
+- [x] Espejos legacy compatibles y reanudación desde ruta del modelo o bundle.
+- [x] Flujo end-to-end CPU: tokenizer → entrenamiento → bundle → reanudación → inferencia.
+- [x] Pruebas de robustez de checkpoint, incluida la conservación de la generación anterior ante un fallo real al publicar mediante rename.
+- [x] Documentación de arquitectura, contrato JSONL, entrenamiento CUDA y estado.
+- [x] CI host: formato, Clippy, tests y compilación release.
+- [x] Infraestructura de release: versionado automático, changelog, tag, binarios Linux x86_64 y checksums SHA-256. Los binarios publicados se compilan con soporte CUDA habilitado.
 
 ## Evidencia CI
 
 | Ejecución | Commit | Resultado |
 |---|---|---|
-| #266 | `91c1c937d707adedb7d3a3ec905227735eedef04` | Verde: formato, Clippy, tests, release |
-| #267 | `79e8b6d0cae4139e845692eeeb84a20f6dec4380` | Verde: incluye resume desde bundle e inferencia CPU |
-| #268 | `f6a6fce4d70b71531852a1afad5d63050d42e68b` | Verde: validación documental completa |
-| #272 | `ae76be4d767378874bc591ccac7714dc0fd54c5f` | Verde: checksum en lectura desde disco, conservación de generación previa ante aborto de escritura, Clippy y release |
+| #272 | `ae76be4d767378874bc591ccac7714dc0fd54c5f` | Verde: Clippy, tests y release |
+| #275 | `df8caa6f98a6e4c33bdc6422ca0386a17ad79ee1` | Verde: formato, Clippy, tests y compilación release |
 
-La CI host no demuestra por sí sola el funcionamiento físico de CUDA.
+La CI host comprueba que el código CUDA compila, pero no sustituye la ejecución física sobre una GPU NVIDIA.
 
-## Pendiente obligatorio antes de integrar en main
+## Integración
 
-- [~] Robustez parcial del checkpoint: CI #272 valida checksum al leer desde disco y que abortar una escritura temporal antes del rename conserva el fichero anterior y limpia el temporal. Falta prueba de fallo real de I/O y reproducción del artefacto FP32 afectado.
-- [ ] Revisar compatibilidad de formatos, mensajes de error y documentación de instalación/uso.
-- [ ] Revisión final de los 61 ficheros modificados en la PR #19; resolver defectos reales, no reformatear masivamente archivos ajenos.
-- [ ] Confirmar que el merge no reintroduce el prototipo CUDA antiguo y que la CI queda verde sobre el resultado integrado.
-- [ ] Integrar en `main` tras revisión controlada.
+La PR #19 integra la rama `feature/cuda-training-state` en `main`. La divergencia histórica de dos commits de `main` está identificada: corresponden a un prototipo CUDA antiguo, sustituido por la implementación actual. No deben cherry-pickearse ni reintroducirse mediante rebase. La comparación vigente y la estrategia de integración se verifican en la PR; no hay una segunda línea de desarrollo pendiente.
 
-### Limitación conocida de reanudación
+## Restricciones conocidas, no bloqueantes del MVP
 
-El bundle conserva modelo, estado AdamW y estado del DataLoader, pero `TrainingState` todavía no persiste `context_length` ni `batch_size`. Si se entrenó con valores no predeterminados, deben repetirse en `--resume`. La prueba de CI lo hace explícitamente. Decidir si se amplía el formato de estado a v5 o si se mantiene esta limitación documentada para el MVP; no cambiar el formato sin tests de compatibilidad v1-v4.
+- Al reanudar entrenamientos configurados con valores no predeterminados de `context_length` o `batch_size`, deben repetirse esos argumentos en la CLI. El formato actual y su comportamiento están documentados y cubiertos por las pruebas existentes; no se amplía el formato de checkpoint como parte del cierre actual.
+- Los binarios automáticos de release están orientados a Linux x86_64. CUDA requiere un driver NVIDIA disponible en el equipo de ejecución.
+- Atención CUDA optimizada (PR #33), BF16 de entrenamiento (PR #34), AdamW 8-bit, offload, FP16 de entrenamiento y multimodal permanecen fuera del MVP; no reabrirlos antes de completar la aceptación física.
 
-## Divergencia de ramas: identificada, no resuelta por rebase
+## Último paso: aceptación física en RTX 4060
 
-Comparación actual de `main` con `feature/cuda-training-state`:
+La issue #2 contiene el checklist y debe ser la única tarea abierta después de integrar la PR #19:
 
-- Rama feature: **151 commits por delante y 2 por detrás**.
-- Merge base: `cfacd9fae2c68f55ff27a0905a356af85929c2ad`.
-- Commit `9691b951391d54aa48a305db6cae8736936212d8`: añadió un prototipo `CudaTrainingState` que solo almacenaba layout y copias host/GPU.
-- Commit `d3f67054ab508c4d39683476c7beafb15fc6ec66`: retiró ese prototipo de `main` para mantener CUDA en la rama feature.
-- La rama actual contiene una implementación posterior en `src/cuda/training.rs`, integrada con `CudaGPT` y `CudaOptimizerState`.
+- [ ] Registrar GPU, compute capability, driver, runtime CUDA y versión de compilación.
+- [ ] Entrenar en CUDA FP32 y confirmar que no hay fallback silencioso a CPU.
+- [ ] Comparar loss y gradientes con CPU dentro de tolerancias documentadas.
+- [ ] Guardar checkpoint, interrumpir y reanudar desde el bundle sin espejos legacy.
+- [ ] Ejecutar inferencia CUDA y contrastar con CPU.
+- [ ] Registrar VRAM/RAM, rendimiento y latencias; contrastar memoria con `nvidia-smi`.
+- [ ] Repetir la ejecución y adjuntar logs reproducibles.
+- [ ] Actualizar `docs/CUDA_VALIDATION.md` y cerrar la issue #2 solo sobre el SHA integrado en `main`.
 
-Estos dos commits están identificados como trabajo antiguo sustituido. No cherry-pickearlos ni hacer rebase automático. La integración final debe revisar el diff completo y preservar la implementación actual.
-
-## Aplazado — no forma parte del MVP FP32
-
-- PR #33 (atención CUDA optimizada): cerrada como aplazada; rama `perf/cuda-attention-shared-softmax` conservada.
-- PR #34 (entrenamiento BF16): cerrada como aplazada; rama `feat/cuda-bf16-training-final` conservada.
-- AdamW 8-bit, offload, FP16 y multimodal: fuera de alcance.
-- Reabrir #33/#34 solo después de la validación GPU y si aportan una mejora demostrada.
-
-## Última fase: aceptación RTX 4060
-
-La issue #2 contiene el checklist físico: entrenamiento FP32, ausencia de fallback silencioso, paridad CPU/CUDA, reanudación, inferencia, memoria contrastada con `nvidia-smi`, rendimiento y repetición reproducible. Cerrar la issue únicamente con evidencia/logs sobre el SHA final integrado en `main`.
-
-## Regla de control
-
-- Una sola PR de integración abierta: #19.
-- Una sola issue de aceptación final GPU: #2.
-- Las mejoras experimentales aplazadas permanecen cerradas, con sus ramas conservadas.
-- No abrir nuevas líneas de trabajo ni declarar el proyecto terminado hasta cerrar los pendientes obligatorios.
+**Regla de cierre:** no abrir nuevas tareas de desarrollo para el MVP. Primero integrar la PR #19; después ejecutar esta validación local CUDA y cerrar la issue #2.
