@@ -1,6 +1,6 @@
 //! Bloque transformer pre-norm con atención causal y MLP GELU.
 
-use crate::attention::CausalSelfAttention;
+use crate::attention::{AttentionKvCache, CausalSelfAttention};
 use crate::error::{Error, Result};
 use crate::layer_norm::LayerNorm;
 use crate::ops::{gelu, linear};
@@ -66,6 +66,26 @@ impl TransformerBlock {
         let attention_output = self.attention.forward(&normalized_attention)?;
         let residual = input.add(&attention_output)?;
 
+        let normalized_mlp = self.norm2.forward(&residual)?;
+        let hidden = linear(&normalized_mlp, &self.fc1_weights)?;
+        let activated = gelu(&hidden);
+        let mlp_output = linear(&activated, &self.fc2_weights)?;
+        residual.add(&mlp_output)
+    }
+
+    /// Forward de tokens nuevos reutilizando la KV cache de la capa.
+    pub fn forward_cached(&self, input: &Tensor, cache: &mut AttentionKvCache) -> Result<Tensor> {
+        self.validate_parameters()?;
+        if input.rank() != 3 || input.shape()[2] != self.embedding_dim() {
+            return Err(Error::new(
+                "Transformer Block input must have shape [batch_size, seq_len, embedding_dim]",
+            ));
+        }
+        let normalized_attention = self.norm1.forward(input)?;
+        let attention_output = self
+            .attention
+            .forward_cached(&normalized_attention, cache)?;
+        let residual = input.add(&attention_output)?;
         let normalized_mlp = self.norm2.forward(&residual)?;
         let hidden = linear(&normalized_mlp, &self.fc1_weights)?;
         let activated = gelu(&hidden);

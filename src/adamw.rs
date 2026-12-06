@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::gpt::GPT;
-use crate::serialize::{read_file, BytesWriter};
+use crate::serialize::{read_file, write_atomic, BytesReader, BytesWriter};
 use std::path::Path;
 
 const FILE_MAGIC: &[u8; 8] = b"MINIADAM";
@@ -124,7 +124,7 @@ impl AdamW {
         Ok(())
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut writer = BytesWriter::new();
         writer.bytes(FILE_MAGIC);
         writer.u32(FILE_VERSION);
@@ -151,11 +151,22 @@ impl AdamW {
                 writer.f32(value);
             }
         }
-        writer.finish(path)
+        Ok(writer.into_bytes())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_atomic(path, &self.to_bytes()?)
     }
 
     pub fn load(path: &Path, model: &GPT) -> Result<Self> {
-        let mut reader = read_file(path)?;
+        Self::from_reader(read_file(path)?, model)
+    }
+
+    pub fn from_bytes(data: &[u8], model: &GPT) -> Result<Self> {
+        Self::from_reader(BytesReader::from_bytes(data.to_vec()), model)
+    }
+
+    fn from_reader(mut reader: BytesReader, model: &GPT) -> Result<Self> {
         reader.magic(FILE_MAGIC)?;
         if reader.u32()? != FILE_VERSION {
             return Err(Error::new("Unsupported AdamW file version"));
@@ -199,6 +210,18 @@ impl AdamW {
         &self.config
     }
 
+    /// Cambia el learning rate conservando momentos y contador de pasos.
+    /// Se usa tras un rollback del monitor de entrenamiento.
+    pub fn set_learning_rate(&mut self, learning_rate: f32) -> Result<()> {
+        if !learning_rate.is_finite() || learning_rate <= 0.0 {
+            return Err(Error::new(
+                "El learning rate de AdamW debe ser finito y positivo",
+            ));
+        }
+        self.config.learning_rate = learning_rate;
+        Ok(())
+    }
+
     pub fn step_count(&self) -> usize {
         self.step_count
     }
@@ -209,6 +232,23 @@ impl AdamW {
 
     pub fn state_count(&self) -> usize {
         self.states.len()
+    }
+
+    /// Momentos del parámetro indicado, para sincronizar con un backend GPU.
+    pub fn moments(&self, index: usize) -> Option<(&[f32], &[f32])> {
+        let state = self.states.get(index)?;
+        Some((&state.first_moment, &state.second_moment))
+    }
+
+    /// Momentos mutables del parámetro indicado (importación desde GPU).
+    pub fn moments_mut(&mut self, index: usize) -> Option<(&mut [f32], &mut [f32])> {
+        let state = self.states.get_mut(index)?;
+        Some((&mut state.first_moment, &mut state.second_moment))
+    }
+
+    /// Fija el contador de pasos (restauración de un estado externo).
+    pub fn set_step_count(&mut self, step_count: usize) {
+        self.step_count = step_count;
     }
 
     fn validate_before_step(&self, model: &GPT) -> Result<()> {
