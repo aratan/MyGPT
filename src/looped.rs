@@ -179,6 +179,88 @@ mod tests {
     }
 
     #[test]
+    fn recurrent_core_gradient_matches_finite_difference() {
+        use crate::gpt::{GPT, TestTimeConfig};
+        use crate::loss::cross_entropy;
+
+        let mut model = GPT::new(16, 8, 2, 4, 16, 8, 43, 1.0e-5).unwrap();
+        model
+            .set_looped_topology(LoopedTopology::new(1, 2, 1, 4).unwrap())
+            .unwrap();
+        let tokens = [1u32, 2, 3];
+        let targets = [2u32, 3, 4];
+        let mask = [1u8, 1, 1];
+        let test_time = TestTimeConfig {
+            extra_cycles: 2,
+            halt_tolerance: 0.0,
+        };
+
+        model.zero_grad();
+        model
+            .backward_with_cycles(&tokens, 1, tokens.len(), &targets, &mask, 3)
+            .unwrap();
+
+        // fc1 del primer bloque Core: su gradiente incluye las tres
+        // aplicaciones del mismo bloque compartido.
+        let parameter_index = 2 + 1 * 10 + 8;
+        let (_, gradient) = model.parameter(parameter_index).unwrap();
+        let (element, analytic) = gradient
+            .data()
+            .iter()
+            .enumerate()
+            .max_by(|left, right| {
+                left.1
+                    .abs()
+                    .partial_cmp(&right.1.abs())
+                    .unwrap()
+            })
+            .map(|(index, value)| (index, *value))
+            .unwrap();
+        let original = model.parameter(parameter_index).unwrap().0.data()[element];
+        let epsilon = 1.0e-3;
+
+        {
+            let (parameter, _) = model.parameter_mut(parameter_index).unwrap();
+            parameter.data_mut()[element] = original + epsilon;
+        }
+        let plus = cross_entropy(
+            &model
+                .forward_with_test_time(&tokens, 1, tokens.len(), test_time)
+                .unwrap()
+                .0,
+            &targets,
+            &mask,
+        )
+        .unwrap();
+
+        {
+            let (parameter, _) = model.parameter_mut(parameter_index).unwrap();
+            parameter.data_mut()[element] = original - epsilon;
+        }
+        let minus = cross_entropy(
+            &model
+                .forward_with_test_time(&tokens, 1, tokens.len(), test_time)
+                .unwrap()
+                .0,
+            &targets,
+            &mask,
+        )
+        .unwrap();
+
+        {
+            let (parameter, _) = model.parameter_mut(parameter_index).unwrap();
+            parameter.data_mut()[element] = original;
+        }
+
+        let numerical = (plus - minus) / (2.0 * epsilon);
+        let tolerance = 5.0e-3 + 0.05 * numerical.abs();
+        assert!(
+            (analytic - numerical).abs() < tolerance,
+            "gradiente analítico {analytic} != gradiente numérico {numerical}; tolerancia {tolerance}"
+        );
+    }
+
+    #[test]
     fn version_one_model_bytes_load_as_legacy_topology() {
         use crate::gpt::GPT;
 
