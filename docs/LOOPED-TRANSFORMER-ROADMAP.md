@@ -48,7 +48,8 @@ La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que 
 - [x] Forward y backward CUDA reutilizando los kernels y el gradient checkpointing.
 - [x] Versión 2 del archivo de modelo y migración de archivos v1 a legacy.
 - [x] Tests CPU de forward/backward y round-trip/migración; test de paridad CPU/CUDA condicionado a disponibilidad de GPU.
-- [ ] Benchmark reproducible y medición comparativa de calidad/coste.
+- [x] Añadir harness CPU reproducible con igual número de aplicaciones lógicas de bloques.
+- [ ] Ejecutar el benchmark y registrar resultados de latencia/tokens por segundo; completar después la comparación de calidad/coste.
 - [ ] Validación física en RTX 4060 (issue #2), reservada para el final.
 
 ## 5. Decisión de implementación propuesta
@@ -78,6 +79,8 @@ La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que 
 - Checkpoints versionados y compatibilidad demostrada con v0.1.14.
 - Tests y CI verdes; benchmark reproducible frente al baseline.
 - Documentación de limitaciones y resultados; no declarar mejora de calidad sin medición.
+
+El benchmark está disponible como `cargo run --release --example looped_transformer_bench`. Compara TTC legacy (4 bloques × 3 ciclos) con Prelude/Core/Coda (1 Prelude + 2 Core × 5 ciclos + 1 Coda), igualando 12 aplicaciones lógicas de bloques por forward y reutilizando el mismo buffer de tokens. El harness no afirma de antemano que una topología sea más rápida.
 
 ## 8. Referencias técnicas
 
