@@ -37,7 +37,7 @@ La configuración debe garantizar que P, K y C sean particiones válidas de los 
 
 ## 3. Configuración inicial implementada
 
-`src/looped.rs` incorpora `LoopedTopology`, una configuración inmutable con `prelude_layers`, `core_layers` y `coda_layers`. Valida que Core no esté vacío y que los tres segmentos formen una partición contigua y exacta de los bloques físicos. Expone rangos de ejecución y calcula las aplicaciones lógicas con comprobación de overflow. La configuración legacy se representa como P=0, K=todas las capas, C=0. Incluye pruebas unitarias de legacy, rangos, particiones inválidas y ciclos inválidos. La configuración ya está conectada al forward/backward CPU y CUDA. El forward ejecuta Prelude una vez, Core por ciclo y Coda una vez; el backward manual y el backward CUDA con gradient checkpointing acumulan gradientes sobre los mismos bloques físicos y propagan las contribuciones de la inyección. `CudaGPT` importa la topología del modelo CPU y reutiliza los kernels existentes. La persistencia del modelo usa versión 2 con P/K/C; la versión 1 se carga como topología legacy. El bundle transaccional no cambia de formato porque conserva la sección de modelo opaca.
+`src/looped.rs` incorpora `LoopedTopology`, una configuración inmutable con `prelude_layers`, `core_layers` y `coda_layers`. Valida que Core no esté vacío y que los tres segmentos formen una partición contigua y exacta de los bloques físicos. Expone rangos de ejecución y calcula las aplicaciones lógicas con comprobación de overflow. La configuración legacy se representa como P=0, K=todas las capas, C=0. Incluye pruebas unitarias de legacy, rangos, particiones inválidas y ciclos inválidos. La configuración ya está conectada al forward/backward CPU y CUDA. El forward ejecuta Prelude una vez, Core por ciclo y Coda una vez; el backward manual y el backward CUDA con gradient checkpointing acumulan gradientes sobre los mismos bloques físicos y propagan las contribuciones de la inyección. `CudaGPT` importa la topología del modelo CPU y reutiliza los kernels existentes. `gpt_train` expone `--prelude-layers`, `--core-layers` y `--coda-layers` (los tres juntos); al reanudar, si se omiten, conserva la topología guardada, y si se indican, la cambia explícitamente. La persistencia del modelo usa versión 2 con P/K/C; la versión 1 se carga como topología legacy. El bundle transaccional no cambia de formato porque conserva la sección de modelo opaca.
 
 La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que hay una KV cache por bloque físico. El orden contiguo Prelude → Core → Coda conserva esa correspondencia y permite mantener el camino de caché de una sola pasada.
 
@@ -54,7 +54,7 @@ La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que 
 
 ## 5. Decisiones de implementación adoptadas
 
-1. Se conserva TTC legacy como baseline y default; no se cambia sin evidencia.
+1. Se conserva TTC legacy como baseline y default; no se cambia sin evidencia. La CLI permite configurar P/K/C y persiste la selección en el archivo del modelo.
 2. La topología es explícita y versionada; no se infiere silenciosamente del número de capas.
 3. El primer perfil P/K/C admite Core recurrente compartido y no introduce halting aprendido.
 4. Forward CPU y backward manual recorren Prelude/Core/Coda; el Core acumula gradientes entre iteraciones y las inyecciones propagan gradientes al embedding.
