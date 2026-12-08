@@ -983,9 +983,12 @@ impl GPT {
             LoopedTopology::legacy(num_layers)?
         } else {
             LoopedTopology::new(
-                reader.dimension()?,
-                reader.dimension()?,
-                reader.dimension()?,
+                usize::try_from(reader.u64()?)
+                    .map_err(|_| Error::new("Prelude layer count exceeds usize"))?,
+                usize::try_from(reader.u64()?)
+                    .map_err(|_| Error::new("Core layer count exceeds usize"))?,
+                usize::try_from(reader.u64()?)
+                    .map_err(|_| Error::new("Coda layer count exceeds usize"))?,
                 num_layers,
             )?
         };
