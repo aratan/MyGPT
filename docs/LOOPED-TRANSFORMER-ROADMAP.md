@@ -80,7 +80,7 @@ La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que 
 - Tests y CI verdes; benchmark reproducible frente al baseline.
 - Documentación de limitaciones y resultados; no declarar mejora de calidad sin medición.
 
-El benchmark está disponible como `cargo run --release --example looped_transformer_bench`. Compara TTC legacy (4 bloques × 3 ciclos) con Prelude/Core/Coda (1 Prelude + 2 Core × 5 ciclos + 1 Coda), igualando 12 aplicaciones lógicas de bloques por forward y reutilizando el mismo buffer de tokens. El harness no afirma de antemano que una topología sea más rápida.
+El benchmark está disponible como `cargo run --release --example looped_transformer_bench`. Compara TTC legacy (4 bloques × 3 ciclos) con Prelude/Core/Coda (1 Prelude + 2 Core × 5 ciclos + 1 Coda), igualando 12 aplicaciones lógicas de bloques por forward y reutilizando el mismo buffer de tokens. El harness ejecuta 5 rondas de 100 forwards por topología y usa la mediana. En una ejecución `ubuntu-latest` de GitHub Actions: legacy TTC obtuvo 1,639 ms/forward (rango 1,631–1,681 ms; 19.520,5 tokens/s) y Prelude/Core/Coda 1,643 ms/forward (rango 1,630–1,699 ms; 19.479,7 tokens/s). Ambas configuraciones ejecutan 12 aplicaciones lógicas de bloques por forward. La diferencia de mediana es aproximadamente +0,24 % para Prelude/Core/Coda y los rangos se solapan: no hay evidencia de una mejora de velocidad ni de una penalización relevante en este runner. Es una medición orientativa, no una comparación en hardware fijo; no justifica cambiar el default.
 
 ## 8. Referencias técnicas
 
