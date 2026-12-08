@@ -42,7 +42,9 @@ impl LoopedTopology {
     /// Valida la partición contra el número de bloques físicos del modelo.
     pub fn validate(&self, physical_layers: usize) -> Result<()> {
         if self.core_layers == 0 {
-            return Err(Error::new("Looped Transformer requiere al menos una capa Core"));
+            return Err(Error::new(
+                "Looped Transformer requiere al menos una capa Core",
+            ));
         }
         let total = self
             .prelude_layers
@@ -58,9 +60,17 @@ impl LoopedTopology {
         Ok(())
     }
 
-    pub fn prelude_layers(&self) -> usize { self.prelude_layers }
-    pub fn core_layers(&self) -> usize { self.core_layers }
-    pub fn coda_layers(&self) -> usize { self.coda_layers }
+    pub fn prelude_layers(&self) -> usize {
+        self.prelude_layers
+    }
+
+    pub fn core_layers(&self) -> usize {
+        self.core_layers
+    }
+
+    pub fn coda_layers(&self) -> usize {
+        self.coda_layers
+    }
 
     pub fn prelude_range(&self) -> Range<usize> {
         0..self.prelude_layers
@@ -79,11 +89,18 @@ impl LoopedTopology {
     /// Cada ciclo ejecuta Core una vez; Prelude y Coda se ejecutan una vez.
     pub fn logical_layer_applications(&self, recurrent_cycles: usize) -> Result<usize> {
         if recurrent_cycles == 0 {
-            return Err(Error::new("El número de ciclos recurrentes debe ser mayor que cero"));
+            return Err(Error::new(
+                "El número de ciclos recurrentes debe ser mayor que cero",
+            ));
         }
         self.prelude_layers
-            .checked_add(self.core_layers.checked_mul(recurrent_cycles)
-                .ok_or_else(|| Error::new("El número de aplicaciones lógicas excede usize"))?)
+            .checked_add(
+                self.core_layers
+                    .checked_mul(recurrent_cycles)
+                    .ok_or_else(|| {
+                        Error::new("El número de aplicaciones lógicas excede usize")
+                    })?,
+            )
             .and_then(|value| value.checked_add(self.coda_layers))
             .ok_or_else(|| Error::new("El número de aplicaciones lógicas excede usize"))
     }
