@@ -7,6 +7,7 @@ use super::tensor::{CudaBackend, CudaBf16Tensor, CudaTensor};
 use super::transformer::{CudaTransformerBlock, TransformerBlockTape};
 use crate::error::{Error, Result};
 use crate::gpt::{relative_hidden_change, GenerationConfig, StopCondition, TestTimeConfig, GPT};
+use crate::looped::LoopedTopology;
 use crate::tensor::Tensor;
 
 const BLOCK_PARAMETERS: usize = 10;
@@ -28,6 +29,7 @@ pub struct CudaGPT {
     output_weights: CudaTensor,
     output_weights_bf16: Option<CudaBf16Tensor>,
     gradients: Vec<CudaTensor>,
+    topology: LoopedTopology,
 }
 
 impl CudaGPT {
@@ -76,6 +78,7 @@ impl CudaGPT {
                 None
             },
             gradients,
+            topology: model.looped_topology(),
         })
     }
 
@@ -191,28 +194,35 @@ impl CudaGPT {
         )?;
         hidden = backend.add_position_embeddings(&hidden, &self.positional_embeddings)?;
         let injection = backend.copy(&hidden)?;
-        for block in &self.blocks {
-            hidden = block.forward(backend, &hidden)?;
+        for layer in self.topology.prelude_range() {
+            hidden = self.blocks[layer].forward(backend, &hidden)?;
         }
-        let mut cycles = 1usize;
-        for _ in 0..test_time.extra_cycles {
-            let mut input = backend.copy(&hidden)?;
-            backend.add_assign(&mut input, &injection)?;
-            for block in &self.blocks {
-                input = block.forward(backend, &input)?;
+        let core = self.topology.core_range();
+        let mut cycles = 0usize;
+        for cycle in 0..=test_time.extra_cycles {
+            let previous = if cycle > 0 && test_time.halt_tolerance > 0.0 {
+                Some(backend.copy(&hidden)?)
+            } else {
+                None
+            };
+            if cycle > 0 {
+                backend.add_assign(&mut hidden, &injection)?;
+            }
+            for layer in core.clone() {
+                hidden = self.blocks[layer].forward(backend, &hidden)?;
             }
             cycles += 1;
-            if test_time.halt_tolerance > 0.0 {
-                let current = backend.to_host(&input)?;
-                let previous = backend.to_host(&hidden)?;
-                let change = relative_hidden_change(&current, &previous)?;
-                hidden = input;
+            if let Some(previous) = previous {
+                let current_host = backend.to_host(&hidden)?;
+                let previous_host = backend.to_host(&previous)?;
+                let change = relative_hidden_change(&current_host, &previous_host)?;
                 if change < test_time.halt_tolerance {
                     break;
                 }
-            } else {
-                hidden = input;
             }
+        }
+        for layer in self.topology.coda_range() {
+            hidden = self.blocks[layer].forward(backend, &hidden)?;
         }
         let features = backend.layer_norm_last_dim(
             &hidden,
@@ -489,6 +499,7 @@ impl CudaGPT {
             epsilon,
             output_weights,
             gradients,
+            topology,
             ..
         } = self;
 
@@ -496,17 +507,31 @@ impl CudaGPT {
             backend.embedding_lookup_batched(token_ids, batch_size, seq_len, token_embeddings)?;
         let injection = backend.add_position_embeddings(&embedded, positional_embeddings)?;
         let mut hidden = backend.copy(&injection)?;
-        let mut cycle_inputs: Vec<Vec<CudaTensor>> = Vec::with_capacity(cycles);
+
+        let mut prelude_inputs = Vec::with_capacity(topology.prelude_layers());
+        for layer in topology.prelude_range() {
+            prelude_inputs.push(backend.copy(&hidden)?);
+            hidden = blocks[layer].forward(backend, &hidden)?;
+        }
+
+        let core_range = topology.core_range();
+        let mut core_inputs: Vec<Vec<CudaTensor>> = Vec::with_capacity(cycles);
         for cycle in 0..cycles {
             if cycle > 0 {
                 hidden = backend.add(&hidden, &injection)?;
             }
-            let mut block_inputs = Vec::with_capacity(blocks.len());
-            for block in blocks.iter() {
-                block_inputs.push(backend.copy(&hidden)?);
-                hidden = block.forward(backend, &hidden)?;
+            let mut inputs = Vec::with_capacity(core_range.len());
+            for layer in core_range.clone() {
+                inputs.push(backend.copy(&hidden)?);
+                hidden = blocks[layer].forward(backend, &hidden)?;
             }
-            cycle_inputs.push(block_inputs);
+            core_inputs.push(inputs);
+        }
+
+        let mut coda_inputs = Vec::with_capacity(topology.coda_layers());
+        for layer in topology.coda_range() {
+            coda_inputs.push(backend.copy(&hidden)?);
+            hidden = blocks[layer].forward(backend, &hidden)?;
         }
 
         let features =
@@ -532,19 +557,42 @@ impl CudaGPT {
         let embedding_dim = token_embeddings.shape()[1];
         let mut hidden_gradient = final_input_gradient;
         let mut injection_gradient = backend.zeros([batch_size, seq_len, embedding_dim])?;
-        for cycle_index in (0..cycle_inputs.len()).rev() {
-            let block_inputs = &cycle_inputs[cycle_index];
-            for (block_index, block) in blocks.iter().enumerate().rev() {
+
+        for (offset, layer) in topology.coda_range().enumerate().rev() {
+            let mut tape = ActivationTape::new();
+            let forward = blocks[layer].forward_tape(
+                backend,
+                backend.copy(&coda_inputs[offset])?,
+                &mut tape,
+            )?;
+            let (input_gradient, block_gradients) =
+                blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
+            hidden_gradient = input_gradient;
+            let base = 2 + layer * BLOCK_PARAMETERS;
+            accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
+            accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
+            accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
+            accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
+            accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
+            accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
+            accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
+            accumulate(backend, gradients, base + 7, &block_gradients.output_weights)?;
+            accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
+            accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
+        }
+
+        for (cycle_index, inputs) in core_inputs.iter().enumerate().rev() {
+            for (offset, layer) in core_range.clone().enumerate().rev() {
                 let mut tape = ActivationTape::new();
-                let forward = block.forward_tape(
+                let forward = blocks[layer].forward_tape(
                     backend,
-                    backend.copy(&block_inputs[block_index])?,
+                    backend.copy(&inputs[offset])?,
                     &mut tape,
                 )?;
                 let (input_gradient, block_gradients) =
-                    block.backward(backend, &tape, &forward.tape, &hidden_gradient)?;
+                    blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
                 hidden_gradient = input_gradient;
-                let base = 2 + block_index * BLOCK_PARAMETERS;
+                let base = 2 + layer * BLOCK_PARAMETERS;
                 accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
                 accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
                 accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
@@ -552,18 +600,36 @@ impl CudaGPT {
                 accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
                 accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
                 accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
-                accumulate(
-                    backend,
-                    gradients,
-                    base + 7,
-                    &block_gradients.output_weights,
-                )?;
+                accumulate(backend, gradients, base + 7, &block_gradients.output_weights)?;
                 accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
                 accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
             }
             if cycle_index > 0 {
                 backend.add_assign(&mut injection_gradient, &hidden_gradient)?;
             }
+        }
+
+        for (offset, layer) in topology.prelude_range().enumerate().rev() {
+            let mut tape = ActivationTape::new();
+            let forward = blocks[layer].forward_tape(
+                backend,
+                backend.copy(&prelude_inputs[offset])?,
+                &mut tape,
+            )?;
+            let (input_gradient, block_gradients) =
+                blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
+            hidden_gradient = input_gradient;
+            let base = 2 + layer * BLOCK_PARAMETERS;
+            accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
+            accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
+            accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
+            accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
+            accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
+            accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
+            accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
+            accumulate(backend, gradients, base + 7, &block_gradients.output_weights)?;
+            accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
+            accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
         }
 
         let embedding_gradient = backend.add(&hidden_gradient, &injection_gradient)?;
@@ -650,7 +716,11 @@ impl CudaGPT {
             None => None,
         };
 
-        if cycles > 1 {
+        if cycles > 1
+            || self.topology.prelude_layers() != 0
+            || self.topology.coda_layers() != 0
+            || self.topology.core_layers() != self.blocks.len()
+        {
             return self.backward_checkpointed(
                 backend,
                 token_ids,
