@@ -271,6 +271,11 @@ impl GPT {
         let core = self.topology.core_range();
         let mut cycles = 0usize;
         for cycle in 0..=test_time.extra_cycles {
+            let previous = if cycle > 0 && test_time.halt_tolerance > 0.0 {
+                Some(hidden.clone())
+            } else {
+                None
+            };
             if cycle > 0 {
                 hidden.add_assign(&injection)?;
             }
@@ -278,10 +283,11 @@ impl GPT {
                 hidden = self.blocks[layer].forward(&hidden)?;
             }
             cycles += 1;
-            if cycle > 0 && test_time.halt_tolerance > 0.0 {
-                // La comparación usa el estado anterior al ciclo recurrente.
-                // Se conserva una copia solo cuando se solicita halting.
-                // (El camino normal no paga este coste.)
+            if let Some(previous) = previous {
+                let change = relative_hidden_change(&hidden, &previous)?;
+                if change < test_time.halt_tolerance {
+                    break;
+                }
             }
         }
         for layer in self.topology.coda_range() {
@@ -499,7 +505,6 @@ impl GPT {
         let mut hidden_gradient = final_norm_backward.input_gradient;
         let mut injection_gradient = Tensor::zeros(final_input.shape().to_vec());
 
-        let coda_start = self.topology.prelude_layers() + self.topology.core_layers();
         for (offset, layer) in self.topology.coda_range().enumerate().rev() {
             let block_backward = transformer_block_backward(
                 &self.blocks[layer],
@@ -544,7 +549,6 @@ impl GPT {
             hidden_gradient = block_backward.input_gradient;
         }
         hidden_gradient.add_assign(&injection_gradient)?;
-        let _ = coda_start;
 
         let embedding_gradients = embedding_backward(
             &self.embedding,
