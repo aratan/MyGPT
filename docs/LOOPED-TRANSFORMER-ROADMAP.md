@@ -1,0 +1,72 @@
+# MyGPT — evolución a Looped Transformer
+
+**Estado:** diseño y plan de implementación; no afirma que GPT-6 Astra use esta arquitectura.  
+**Seguimiento:** [issue #37](https://github.com/aratan/MyGPT/issues/37).  
+**Baseline:** release v0.1.14 en `main`.
+
+## 1. Hallazgo: MyGPT ya tiene recurrencia entrenable
+
+La implementación existente no parte de cero:
+
+- `GPT::forward_features_with_test_time` reutiliza la pila `self.blocks` en ciclos sucesivos e inyecta la representación de entrada.
+- `GPT::backward_with_cycles` propaga gradientes por las iteraciones y acumula gradientes sobre los mismos parámetros.
+- `gpt_train --train-ttc-cycles N` muestrea una profundidad entre 1 y N por batch.
+- `CudaGPT` tiene forward y backward recurrentes, incluido gradient checkpointing para ciclos múltiples.
+- `TestTimeConfig` controla profundidad de inferencia y parada por tolerancia.
+- `docs/TEST_TIME_COMPUTE.md` y los tests ya describen y cubren esta funcionalidad.
+
+Por tanto, no se debe volver a implementar un bucle recurrente genérico ni duplicar el motor de entrenamiento.
+
+## 2. Diferencia arquitectónica pendiente
+
+El diseño actual repite **toda la pila** de bloques. Su topología conceptual es:
+
+`Embedding → [B bloques] × R → FinalNorm → LM Head`
+
+La siguiente evolución a evaluar es una topología configurable tipo prelude/core/coda:
+
+`Embedding → Prelude(P) → [Core(K)] × R → Coda(C) → FinalNorm → LM Head`
+
+- Prelude: transforma el input una vez.
+- Core: pequeño stack con pesos compartidos entre iteraciones.
+- Inyección: el estado/input original se incorpora en cada iteración mediante una operación explícita y estable.
+- Coda: procesa el estado final una vez antes de la cabeza de lenguaje.
+- R: profundidad recurrente configurable durante entrenamiento e inferencia.
+
+La configuración debe garantizar que P, K y C sean particiones válidas de los bloques físicos y que el número de aplicaciones lógicas sea P + K·R + C. No se deben crear copias de parámetros por iteración.
+
+## 3. Decisión de implementación propuesta
+
+1. Mantener el modo actual como baseline y como configuración legacy reproducible.
+2. Introducir una configuración de topología explícita y versionada; no inferirla silenciosamente del número de capas.
+3. Empezar por una topología mínima con core recurrente y sin halting aprendido.
+4. Generalizar el forward CPU y su backward manual; acumular gradientes del core en todas las iteraciones y propagar correctamente los gradientes de las inyecciones.
+5. Replicar la misma semántica en CUDA, reutilizando el backend y su gradient checkpointing.
+6. Añadir persistencia de configuración en el modelo/checkpoint con migración compatible. Un checkpoint antiguo debe cargar como topología legacy, nunca reinterpretarse.
+7. Añadir pruebas de equivalencia legacy, particiones inválidas, gradiente numérico, compartición real de parámetros, CPU/CUDA y round-trip de checkpoints.
+8. Comparar calidad y coste con presupuestos de parámetros, tokens y FLOPs controlados antes de cambiar el modo predeterminado.
+
+## 4. Fuera del primer incremento
+
+- Halting aprendido / ACT y parada independiente por token.
+- Estados recurrentes separados o inicialización latente aprendida.
+- MoE, MLA, GQA, RoPE, RMSNorm o cambios de kernel no necesarios para la topología.
+- Optimización CUDA adicional y benchmarks locales de RTX 4060; la aceptación física sigue en issue #2.
+
+## 5. Criterios de aceptación
+
+- Topología prelude/core/coda configurable y validada.
+- Core con parámetros físicamente compartidos en todas las iteraciones.
+- Entrenamiento CPU con backward correcto a través de R iteraciones.
+- Implementación CUDA con semántica equivalente y pruebas automatizadas.
+- Checkpoints versionados y compatibilidad demostrada con v0.1.14.
+- Tests y CI verdes; benchmark reproducible frente al baseline.
+- Documentación de limitaciones y resultados; no declarar mejora de calidad sin medición.
+
+## 6. Referencias técnicas
+
+- [Huginn: Scaling up Test-Time Compute with Latent Reasoning](https://arxiv.org/abs/2502.05171).
+- [Universal Transformers (ICLR 2019)](https://research.google/pubs/universal-transformers/).
+- [Looped Transformers: When Does Recurrence Pay Off?](https://arxiv.org/abs/2611.35712).
+
+La relación de estos trabajos con GPT-6 Astra es únicamente contextual: OpenAI no ha publicado una especificación arquitectónica que permita afirmar que Astra implementa Huginn o este diseño concreto.
