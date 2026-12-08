@@ -22,7 +22,7 @@ Este documento conserva la auditoría histórica del 2026-12-01. El estado actua
 - CUDA: `CudaGPT` conserva la topología importada del GPT CPU; forward y backward con gradient checkpointing reutilizan los kernels y bloques existentes.
 - Persistencia: archivo del modelo v2 guarda P/K/C; v1 se interpreta como legacy (P=0, K=todas las capas, C=0). El bundle transaccional mantiene sus secciones y formato.
 - Validación: CI de la rama pasa Clippy, tests, compilación Release y benchmark CPU. El gradiente del Core se contrasta por diferencias finitas. La prueba CPU/CUDA está añadida, pero no sustituye la aceptación física en RTX 4060 (issue #2).
-- Benchmark de igual profundidad lógica (12 aplicaciones de bloques): en el runner `ubuntu-latest`, legacy 1,930 ms/forward frente a Prelude/Core/Coda 1,931 ms/forward; diferencia aproximada +0,05 %, dentro de la variación observada. No hay evidencia para cambiar el default legacy.
+- Benchmark de igual profundidad lógica (12 aplicaciones de bloques): dos ejecuciones `ubuntu-latest` dieron diferencias relativas de mediana de +0,18 % y +0,15 % para Prelude/Core/Coda frente a legacy. La latencia absoluta varió entre ejecuciones del runner; no hay evidencia para cambiar el default legacy.
 
 La topología actual reutiliza los bloques físicos existentes; no crea una segunda pila de parámetros ni altera el formato del bundle de checkpoint.
 
