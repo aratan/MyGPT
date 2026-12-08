@@ -37,11 +37,21 @@ La configuración debe garantizar que P, K y C sean particiones válidas de los 
 
 ## 3. Configuración inicial implementada
 
-`src/looped.rs` incorpora `LoopedTopology`, una configuración inmutable con `prelude_layers`, `core_layers` y `coda_layers`. Valida que Core no esté vacío y que los tres segmentos formen una partición contigua y exacta de los bloques físicos. Expone rangos de ejecución y calcula las aplicaciones lógicas con comprobación de overflow. La configuración legacy se representa como P=0, K=todas las capas, C=0. Incluye pruebas unitarias de legacy, rangos, particiones inválidas y ciclos inválidos. Todavía no está conectada al forward/backward ni a los checkpoints.
+`src/looped.rs` incorpora `LoopedTopology`, una configuración inmutable con `prelude_layers`, `core_layers` y `coda_layers`. Valida que Core no esté vacío y que los tres segmentos formen una partición contigua y exacta de los bloques físicos. Expone rangos de ejecución y calcula las aplicaciones lógicas con comprobación de overflow. La configuración legacy se representa como P=0, K=todas las capas, C=0. Incluye pruebas unitarias de legacy, rangos, particiones inválidas y ciclos inválidos. La configuración ya está conectada al forward/backward CPU y CUDA. El forward ejecuta Prelude una vez, Core por ciclo y Coda una vez; el backward manual y el backward CUDA con gradient checkpointing acumulan gradientes sobre los mismos bloques físicos y propagan las contribuciones de la inyección. `CudaGPT` importa la topología del modelo CPU y reutiliza los kernels existentes. La persistencia del modelo usa versión 2 con P/K/C; la versión 1 se carga como topología legacy. El bundle transaccional no cambia de formato porque conserva la sección de modelo opaca.
 
 La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que hay una KV cache por bloque físico. El orden contiguo Prelude → Core → Coda conserva esa correspondencia y permite mantener el camino de caché de una sola pasada.
 
-## 4. Decisión de implementación propuesta
+## 4. Estado de implementación
+
+- [x] Configuración Prelude/Core/Coda y validación de particiones.
+- [x] Forward y backward manual CPU.
+- [x] Forward y backward CUDA reutilizando los kernels y el gradient checkpointing.
+- [x] Versión 2 del archivo de modelo y migración de archivos v1 a legacy.
+- [x] Tests CPU de forward/backward y round-trip/migración; test de paridad CPU/CUDA condicionado a disponibilidad de GPU.
+- [ ] Benchmark reproducible y medición comparativa de calidad/coste.
+- [ ] Validación física en RTX 4060 (issue #2), reservada para el final.
+
+## 5. Decisión de implementación propuesta
 
 1. Mantener el modo actual como baseline y como configuración legacy reproducible.
 2. Introducir una configuración de topología explícita y versionada; no inferirla silenciosamente del número de capas.
@@ -52,14 +62,14 @@ La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que 
 7. Añadir pruebas de equivalencia legacy, particiones inválidas, gradiente numérico, compartición real de parámetros, CPU/CUDA y round-trip de checkpoints.
 8. Comparar calidad y coste con presupuestos de parámetros, tokens y FLOPs controlados antes de cambiar el modo predeterminado.
 
-## 5. Fuera del primer incremento
+## 6. Fuera del primer incremento
 
 - Halting aprendido / ACT y parada independiente por token.
 - Estados recurrentes separados o inicialización latente aprendida.
 - MoE, MLA, GQA, RoPE, RMSNorm o cambios de kernel no necesarios para la topología.
 - Optimización CUDA adicional y benchmarks locales de RTX 4060; la aceptación física sigue en issue #2.
 
-## 6. Criterios de aceptación
+## 7. Criterios de aceptación
 
 - Topología prelude/core/coda configurable y validada.
 - Core con parámetros físicamente compartidos en todas las iteraciones.
@@ -69,7 +79,7 @@ La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que 
 - Tests y CI verdes; benchmark reproducible frente al baseline.
 - Documentación de limitaciones y resultados; no declarar mejora de calidad sin medición.
 
-## 7. Referencias técnicas
+## 8. Referencias técnicas
 
 - [Huginn: Scaling up Test-Time Compute with Latent Reasoning](https://arxiv.org/abs/2502.05171).
 - [Universal Transformers (ICLR 2019)](https://research.google/pubs/universal-transformers/).
