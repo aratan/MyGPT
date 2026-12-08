@@ -1255,10 +1255,12 @@ mod tests {
             "1".to_string(),
         ];
         apply_looped_topology_args(&mut model, &args).unwrap();
-        assert_eq!(
-            model.looped_topology(),
-            LoopedTopology::new(1, 2, 1, 4).unwrap()
-        );
+        let configured = LoopedTopology::new(1, 2, 1, 4).unwrap();
+        assert_eq!(model.looped_topology(), configured);
+
+        // Al reanudar sin flags de topología se conserva la configuración del checkpoint.
+        apply_looped_topology_args(&mut model, &["gpt_train".to_string()]).unwrap();
+        assert_eq!(model.looped_topology(), configured);
     }
 
     #[test]
