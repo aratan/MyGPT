@@ -1361,8 +1361,12 @@ mod tests {
     fn cuda_prelude_core_coda_forward_and_backward_match_cpu_when_available() {
         let runtime = match super::super::CudaRuntime::discover() {
             Ok(runtime) => runtime,
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("SKIP CUDA Prelude/Core/Coda parity test: {error}");
+                return;
+            }
         };
+        eprintln!("Running CUDA Prelude/Core/Coda forward/backward parity test");
         let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
         let mut model = GPT::new(32, 8, 2, 4, 16, 8, 2028, 1.0e-5).unwrap();
         model
@@ -1434,6 +1438,7 @@ mod tests {
             worst.0,
             worst.1
         );
+        eprintln!("CUDA Prelude/Core/Coda parity test passed");
     }
 
     #[test]
