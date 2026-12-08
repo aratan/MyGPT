@@ -35,7 +35,13 @@ La siguiente evolución a evaluar es una topología configurable tipo prelude/co
 
 La configuración debe garantizar que P, K y C sean particiones válidas de los bloques físicos y que el número de aplicaciones lógicas sea P + K·R + C. No se deben crear copias de parámetros por iteración.
 
-## 3. Decisión de implementación propuesta
+## 3. Configuración inicial implementada
+
+`src/looped.rs` incorpora `LoopedTopology`, una configuración inmutable con `prelude_layers`, `core_layers` y `coda_layers`. Valida que Core no esté vacío y que los tres segmentos formen una partición contigua y exacta de los bloques físicos. Expone rangos de ejecución y calcula las aplicaciones lógicas con comprobación de overflow. La configuración legacy se representa como P=0, K=todas las capas, C=0. Incluye pruebas unitarias de legacy, rangos, particiones inválidas y ciclos inválidos. Todavía no está conectada al forward/backward ni a los checkpoints.
+
+La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que hay una KV cache por bloque físico. El orden contiguo Prelude → Core → Coda conserva esa correspondencia y permite mantener el camino de caché de una sola pasada.
+
+## 4. Decisión de implementación propuesta
 
 1. Mantener el modo actual como baseline y como configuración legacy reproducible.
 2. Introducir una configuración de topología explícita y versionada; no inferirla silenciosamente del número de capas.
@@ -46,14 +52,14 @@ La configuración debe garantizar que P, K y C sean particiones válidas de los 
 7. Añadir pruebas de equivalencia legacy, particiones inválidas, gradiente numérico, compartición real de parámetros, CPU/CUDA y round-trip de checkpoints.
 8. Comparar calidad y coste con presupuestos de parámetros, tokens y FLOPs controlados antes de cambiar el modo predeterminado.
 
-## 4. Fuera del primer incremento
+## 5. Fuera del primer incremento
 
 - Halting aprendido / ACT y parada independiente por token.
 - Estados recurrentes separados o inicialización latente aprendida.
 - MoE, MLA, GQA, RoPE, RMSNorm o cambios de kernel no necesarios para la topología.
 - Optimización CUDA adicional y benchmarks locales de RTX 4060; la aceptación física sigue en issue #2.
 
-## 5. Criterios de aceptación
+## 6. Criterios de aceptación
 
 - Topología prelude/core/coda configurable y validada.
 - Core con parámetros físicamente compartidos en todas las iteraciones.
@@ -63,7 +69,7 @@ La configuración debe garantizar que P, K y C sean particiones válidas de los 
 - Tests y CI verdes; benchmark reproducible frente al baseline.
 - Documentación de limitaciones y resultados; no declarar mejora de calidad sin medición.
 
-## 6. Referencias técnicas
+## 7. Referencias técnicas
 
 - [Huginn: Scaling up Test-Time Compute with Latent Reasoning](https://arxiv.org/abs/2502.05171).
 - [Universal Transformers (ICLR 2019)](https://research.google/pubs/universal-transformers/).
