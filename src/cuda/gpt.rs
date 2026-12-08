@@ -1358,6 +1358,85 @@ mod tests {
     }
 
     #[test]
+    fn cuda_prelude_core_coda_forward_and_backward_match_cpu_when_available() {
+        let runtime = match super::super::CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let mut model = GPT::new(32, 8, 2, 4, 16, 8, 2028, 1.0e-5).unwrap();
+        model
+            .set_looped_topology(crate::looped::LoopedTopology::new(1, 2, 1, 4).unwrap())
+            .unwrap();
+
+        let tokens = [1u32, 4, 7, 2, 9, 3, 5];
+        let inputs = &tokens[..tokens.len() - 1];
+        let targets = &tokens[1..];
+        let (cpu_logits, cpu_cycles) = model
+            .forward_with_test_time(
+                inputs,
+                1,
+                inputs.len(),
+                TestTimeConfig {
+                    extra_cycles: 2,
+                    halt_tolerance: 0.0,
+                },
+            )
+            .unwrap();
+        let gpu_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let (gpu_logits, gpu_cycles) = gpu_model
+            .forward_with_test_time(
+                &backend,
+                inputs,
+                1,
+                inputs.len(),
+                TestTimeConfig {
+                    extra_cycles: 2,
+                    halt_tolerance: 0.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(cpu_cycles, gpu_cycles);
+        let gpu_logits = backend.to_host(&gpu_logits).unwrap();
+        for (cpu, gpu) in cpu_logits.data().iter().zip(gpu_logits.data()) {
+            assert!((cpu - gpu).abs() < 2.0e-3, "logits CPU {cpu} != CUDA {gpu}");
+        }
+
+        let cpu_loss = model
+            .backward_with_cycles(inputs, 1, inputs.len(), targets, &[], 3)
+            .unwrap();
+        let mut gpu_model = CudaGPT::from_cpu(&backend, &model).unwrap();
+        let gpu_loss = gpu_model
+            .backward_with_cycles(&backend, inputs, 1, inputs.len(), targets, None, 3)
+            .unwrap();
+        backend.synchronize().unwrap();
+        assert!(
+            (cpu_loss - gpu_loss).abs() < 2.0e-3,
+            "pérdida Prelude/Core/Coda CPU {cpu_loss} != CUDA {gpu_loss}"
+        );
+        let mut worst = (String::new(), 0.0f32);
+        for index in 0..model.parameter_count_refs() {
+            let (name, _) = model.parameter_spec(index).unwrap();
+            let (_, cpu_gradient) = model.parameter(index).unwrap();
+            let actual = backend
+                .to_host(gpu_model.gradient(index).expect("gradiente CUDA"))
+                .unwrap();
+            for (got, want) in actual.data().iter().zip(cpu_gradient.data()) {
+                let difference = (got - want).abs();
+                if difference > worst.1 {
+                    worst = (name.clone(), difference);
+                }
+            }
+        }
+        assert!(
+            worst.1 < 7.0e-4,
+            "gradiente Prelude/Core/Coda {} difiere en {}",
+            worst.0,
+            worst.1
+        );
+    }
+
+    #[test]
     fn cuda_generation_matches_cpu_greedy_when_cuda_is_available() {
         let runtime = match super::super::CudaRuntime::discover() {
             Ok(runtime) => runtime,
