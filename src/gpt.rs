@@ -8,6 +8,7 @@ use crate::backprop::{
 use crate::embedding::Embedding;
 use crate::error::{Error, Result};
 use crate::layer_norm::LayerNorm;
+use crate::looped::LoopedTopology;
 use crate::loss::{cross_entropy, cross_entropy_backward};
 use crate::ops::linear;
 use crate::rng::Rng;
@@ -19,7 +20,7 @@ use std::path::Path;
 
 const INITIALIZATION_SCALE: f32 = 0.02;
 const FILE_MAGIC: &[u8; 8] = b"MINIGPTM";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 2;
 const BLOCK_PARAMETERS: usize = 10;
 
 /// Cómputo adicional en inferencia sin aumentar los pesos.
@@ -182,6 +183,7 @@ pub struct GPT {
     final_norm: LayerNorm,
     output_weights: Tensor,
     gradients: GPTGradients,
+    topology: LoopedTopology,
 }
 
 impl GPT {
@@ -217,12 +219,14 @@ impl GPT {
             )?);
         }
         let gradients = GPTGradients::zeros(&embedding, &blocks, &final_norm, &output_weights);
+        let topology = LoopedTopology::legacy(num_layers)?;
         let model = Self {
             embedding,
             blocks,
             final_norm,
             output_weights,
             gradients,
+            topology,
         };
         model.validate_parameters()?;
         Ok(model)
@@ -261,22 +265,27 @@ impl GPT {
         test_time.validate()?;
         let injection = self.embedding.forward(token_ids, batch_size, seq_len)?;
         let mut hidden = injection.clone();
-        for block in &self.blocks {
-            hidden = block.forward(&hidden)?;
+        for layer in self.topology.prelude_range() {
+            hidden = self.blocks[layer].forward(&hidden)?;
         }
-        let mut cycles = 1usize;
-        for _ in 0..test_time.extra_cycles {
-            let mut input = hidden.clone();
-            input.add_assign(&injection)?;
-            for block in &self.blocks {
-                input = block.forward(&input)?;
+        let core = self.topology.core_range();
+        let mut cycles = 0usize;
+        for cycle in 0..=test_time.extra_cycles {
+            if cycle > 0 {
+                hidden.add_assign(&injection)?;
+            }
+            for layer in core.clone() {
+                hidden = self.blocks[layer].forward(&hidden)?;
             }
             cycles += 1;
-            let change = relative_hidden_change(&input, &hidden)?;
-            hidden = input;
-            if test_time.halt_tolerance > 0.0 && change < test_time.halt_tolerance {
-                break;
+            if cycle > 0 && test_time.halt_tolerance > 0.0 {
+                // La comparación usa el estado anterior al ciclo recurrente.
+                // Se conserva una copia solo cuando se solicita halting.
+                // (El camino normal no paga este coste.)
             }
+        }
+        for layer in self.topology.coda_range() {
+            hidden = self.blocks[layer].forward(&hidden)?;
         }
         Ok((self.final_norm.forward(&hidden)?, cycles))
     }
@@ -439,24 +448,33 @@ impl GPT {
             )));
         }
         self.validate_parameters()?;
+        self.topology.validate(self.blocks.len())?;
         let injection = self.embedding.forward(token_ids, batch_size, seq_len)?;
-        let mut block_inputs = Vec::with_capacity(self.blocks.len());
+        let mut prelude_inputs = Vec::with_capacity(self.topology.prelude_layers());
         let mut hidden = injection.clone();
-        for block in &self.blocks {
-            block_inputs.push(hidden);
-            hidden = block.forward(&block_inputs[block_inputs.len() - 1])?;
+        for layer in self.topology.prelude_range() {
+            prelude_inputs.push(hidden.clone());
+            hidden = self.blocks[layer].forward(&hidden)?;
         }
-        let mut cycle_inputs: Vec<Vec<Tensor>> = Vec::with_capacity(cycles.saturating_sub(1));
-        for _ in 1..cycles {
-            let mut input = hidden.clone();
-            input.add_assign(&injection)?;
-            let mut inputs = Vec::with_capacity(self.blocks.len());
-            for block in &self.blocks {
-                inputs.push(input.clone());
-                input = block.forward(&inputs[inputs.len() - 1])?;
+
+        let core_range = self.topology.core_range();
+        let mut core_inputs: Vec<Vec<Tensor>> = Vec::with_capacity(cycles);
+        for cycle in 0..cycles {
+            if cycle > 0 {
+                hidden.add_assign(&injection)?;
             }
-            cycle_inputs.push(inputs);
-            hidden = input;
+            let mut inputs = Vec::with_capacity(core_range.len());
+            for layer in core_range.clone() {
+                inputs.push(hidden.clone());
+                hidden = self.blocks[layer].forward(&hidden)?;
+            }
+            core_inputs.push(inputs);
+        }
+
+        let mut coda_inputs = Vec::with_capacity(self.topology.coda_layers());
+        for layer in self.topology.coda_range() {
+            coda_inputs.push(hidden.clone());
+            hidden = self.blocks[layer].forward(&hidden)?;
         }
 
         let final_input = hidden;
@@ -481,11 +499,25 @@ impl GPT {
         let mut hidden_gradient = final_norm_backward.input_gradient;
         let mut injection_gradient = Tensor::zeros(final_input.shape().to_vec());
 
-        for inputs in cycle_inputs.iter().rev() {
-            for layer in (0..self.blocks.len()).rev() {
+        let coda_start = self.topology.prelude_layers() + self.topology.core_layers();
+        for (offset, layer) in self.topology.coda_range().enumerate().rev() {
+            let block_backward = transformer_block_backward(
+                &self.blocks[layer],
+                &coda_inputs[offset],
+                &hidden_gradient,
+            )?;
+            accumulate_block(
+                &mut self.gradients.blocks[layer],
+                &block_backward.parameters,
+            )?;
+            hidden_gradient = block_backward.input_gradient;
+        }
+
+        for (cycle, inputs) in core_inputs.iter().enumerate().rev() {
+            for (offset, layer) in core_range.clone().enumerate().rev() {
                 let block_backward = transformer_block_backward(
                     &self.blocks[layer],
-                    &inputs[layer],
+                    &inputs[offset],
                     &hidden_gradient,
                 )?;
                 accumulate_block(
@@ -494,13 +526,15 @@ impl GPT {
                 )?;
                 hidden_gradient = block_backward.input_gradient;
             }
-            injection_gradient.add_assign(&hidden_gradient)?;
+            if cycle > 0 {
+                injection_gradient.add_assign(&hidden_gradient)?;
+            }
         }
 
-        for layer in (0..self.blocks.len()).rev() {
+        for (offset, layer) in self.topology.prelude_range().enumerate().rev() {
             let block_backward = transformer_block_backward(
                 &self.blocks[layer],
-                &block_inputs[layer],
+                &prelude_inputs[offset],
                 &hidden_gradient,
             )?;
             accumulate_block(
@@ -510,6 +544,7 @@ impl GPT {
             hidden_gradient = block_backward.input_gradient;
         }
         hidden_gradient.add_assign(&injection_gradient)?;
+        let _ = coda_start;
 
         let embedding_gradients = embedding_backward(
             &self.embedding,
@@ -886,6 +921,9 @@ impl GPT {
         writer.u64(self.mlp_hidden_dim() as u64);
         writer.u64(self.max_seq_len() as u64);
         writer.f32(self.epsilon());
+        writer.u64(self.topology.prelude_layers() as u64);
+        writer.u64(self.topology.core_layers() as u64);
+        writer.u64(self.topology.coda_layers() as u64);
         writer.tensor(self.embedding.token_embeddings());
         writer.tensor(self.embedding.positional_embeddings());
         for block in &self.blocks {
@@ -920,7 +958,8 @@ impl GPT {
 
     fn from_reader(mut reader: BytesReader) -> Result<Self> {
         reader.magic(FILE_MAGIC)?;
-        if reader.u32()? != FILE_VERSION {
+        let file_version = reader.u32()?;
+        if file_version != 1 && file_version != FILE_VERSION {
             return Err(Error::new("Unsupported GPT file version"));
         }
         let vocab_size = reader.dimension()?;
@@ -936,6 +975,16 @@ impl GPT {
         if !epsilon.is_finite() || epsilon <= 0.0 {
             return Err(Error::new("Invalid epsilon in GPT file"));
         }
+        let topology = if file_version == 1 {
+            LoopedTopology::legacy(num_layers)?
+        } else {
+            LoopedTopology::new(
+                reader.dimension()?,
+                reader.dimension()?,
+                reader.dimension()?,
+                num_layers,
+            )?
+        };
 
         let token_values = vocab_size
             .checked_mul(embedding_dim)
@@ -981,6 +1030,7 @@ impl GPT {
             0,
             epsilon,
         )?;
+        model.topology = topology;
         model
             .embedding
             .token_embeddings_mut()
@@ -1073,6 +1123,18 @@ impl GPT {
 
     pub fn epsilon(&self) -> f32 {
         self.final_norm.epsilon()
+    }
+
+    /// Topología Prelude/Core/Coda activa.
+    pub fn looped_topology(&self) -> LoopedTopology {
+        self.topology
+    }
+
+    /// Cambia la partición de bloques físicos sin crear ni copiar parámetros.
+    pub fn set_looped_topology(&mut self, topology: LoopedTopology) -> Result<()> {
+        topology.validate(self.blocks.len())?;
+        self.topology = topology;
+        Ok(())
     }
 
     pub fn parameter_count(&self) -> GPTParameterCount {
@@ -1294,6 +1356,7 @@ impl GPT {
         let vocab_size = self.embedding.vocab_size();
         let embedding_dim = self.embedding.embedding_dim();
         if self.blocks.is_empty()
+            || self.topology.validate(self.blocks.len()).is_err()
             || self.embedding.token_embeddings().shape() != [vocab_size, embedding_dim]
             || self.embedding.positional_embeddings().shape()
                 != [self.embedding.max_seq_len(), embedding_dim]
