@@ -16,7 +16,7 @@ use mini_gpt::serialize::write_bytes_atomic;
 use mini_gpt::training_state::{
     load_training_state, LoaderState, MemoryFingerprint, TrainingState,
 };
-use mini_gpt::{Error, Result, Tensor, TestTimeConfig, GPT};
+use mini_gpt::{Error, LoopedTopology, Result, Tensor, TestTimeConfig, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -102,6 +102,26 @@ fn normalized_path(path: &str) -> String {
         .to_string()
 }
 
+fn apply_looped_topology_args(model: &mut GPT, args: &[String]) -> Result<()> {
+    let flags = ["--prelude-layers", "--core-layers", "--coda-layers"];
+    let supplied = flags.iter().filter(|flag| cli::has(args, flag)).count();
+    if supplied == 0 {
+        return Ok(());
+    }
+    if supplied != flags.len() {
+        return Err(Error::new(
+            "Debes indicar juntos --prelude-layers, --core-layers y --coda-layers",
+        ));
+    }
+    let topology = LoopedTopology::new(
+        cli::size_value(args, "--prelude-layers", 0, 0)?,
+        cli::size_value(args, "--core-layers", 0, 1)?,
+        cli::size_value(args, "--coda-layers", 0, 0)?,
+        model.blocks().len(),
+    )?;
+    model.set_looped_topology(topology)
+}
+
 fn print_help() {
     println!(
         r#"gpt_train - Entrena o reanuda un GPT
@@ -132,9 +152,14 @@ Datos:
 Arquitectura, solo desde cero:
   --embedding-dim <N>          Defecto: 256
   --num-heads <N>              Defecto: 4
-  --num-layers <N>              Defecto: 4
+  --num-layers <N>             Defecto: 4
   --mlp-hidden-dim <N>         Defecto: 1024
-  --max-seq-len <N>             Defecto: 128; máximo: 256
+  --max-seq-len <N>            Defecto: 128; máximo: 256
+
+Topología recurrente (opcional; usar los tres flags juntos, también al reanudar):
+  --prelude-layers <N>         Capas no recurrentes iniciales (defecto: 0)
+  --core-layers <N>            Capas compartidas recurrentes (obligatorio si se configura)
+  --coda-layers <N>            Capas no recurrentes finales (defecto: 0)
 
 Optimización:
   --lr <x>                     Defecto: 0.0003; al reanudar solo se aplica si se indica
@@ -487,6 +512,9 @@ fn run() -> Result<()> {
             "--early-stop-patience",
             "--max-rollbacks",
             "--train-ttc-cycles",
+            "--prelude-layers",
+            "--core-layers",
+            "--coda-layers",
             "--corpus",
             "--train-corpus",
             "--validation-corpus",
@@ -656,7 +684,7 @@ fn run() -> Result<()> {
     };
 
     let tokenizer = mini_gpt::BpeTokenizer::load(Path::new(&tokenizer_path))?;
-    let model = if is_resume {
+    let mut model = if is_resume {
         match &resume_bundle {
             Some(bundle) => GPT::from_bytes(bundle.model())?,
             None => GPT::load(&resume_path)?,
@@ -673,6 +701,7 @@ fn run() -> Result<()> {
             1.0e-5,
         )?
     };
+    apply_looped_topology_args(&mut model, &args)?;
     if tokenizer.vocab_size() != model.vocab_size() {
         return Err(Error::new("El vocabulario no es compatible con el modelo"));
     }
@@ -1178,7 +1207,7 @@ fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_resume_path, progress_after_restore};
+    use super::{apply_looped_topology_args, normalize_resume_path, progress_after_restore};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1194,6 +1223,41 @@ mod tests {
         assert_eq!(
             normalize_resume_path(Path::new("/tmp/model.bin")),
             PathBuf::from("/tmp/model.bin")
+        );
+    }
+
+    #[test]
+    fn topology_cli_requires_all_three_segments() {
+        let mut model = super::GPT::new(16, 8, 2, 4, 16, 8, 1, 1.0e-5).unwrap();
+        let args = vec![
+            "gpt_train".to_string(),
+            "--prelude-layers".to_string(),
+            "1".to_string(),
+        ];
+        assert!(apply_looped_topology_args(&mut model, &args).is_err());
+    }
+
+    #[test]
+    fn topology_cli_sets_explicit_partition_and_legacy_is_default() {
+        use mini_gpt::LoopedTopology;
+
+        let mut model = super::GPT::new(16, 8, 2, 4, 16, 8, 1, 1.0e-5).unwrap();
+        apply_looped_topology_args(&mut model, &["gpt_train".to_string()]).unwrap();
+        assert_eq!(model.looped_topology(), LoopedTopology::legacy(4).unwrap());
+
+        let args = vec![
+            "gpt_train".to_string(),
+            "--prelude-layers".to_string(),
+            "1".to_string(),
+            "--core-layers".to_string(),
+            "2".to_string(),
+            "--coda-layers".to_string(),
+            "1".to_string(),
+        ];
+        apply_looped_topology_args(&mut model, &args).unwrap();
+        assert_eq!(
+            model.looped_topology(),
+            LoopedTopology::new(1, 2, 1, 4).unwrap()
         );
     }
 
