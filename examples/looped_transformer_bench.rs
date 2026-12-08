@@ -11,12 +11,12 @@ const MEASURED_ITERATIONS: usize = 100;
 const BATCH_SIZE: usize = 1;
 const SEQ_LEN: usize = 32;
 
-fn measure(model: &GPT, label: &str, config: TestTimeConfig) {
+fn measure(model: &GPT, token_ids: &[u32], label: &str, config: TestTimeConfig) {
     for _ in 0..WARMUP_ITERATIONS {
         black_box(
             model
                 .forward_with_test_time(
-                    &tokens(),
+                    token_ids,
                     BATCH_SIZE,
                     SEQ_LEN,
                     config,
@@ -65,6 +65,7 @@ fn tokens() -> Vec<u32> {
 fn main() {
     let mut model = GPT::new(256, 64, 4, 4, 128, 64, 42, 1.0e-5)
         .expect("create benchmark model");
+    let token_ids = tokens();
     let legacy = LoopedTopology::legacy(4).expect("legacy topology");
     let prelude_core_coda = LoopedTopology::new(1, 2, 1, 4)
         .expect("Prelude/Core/Coda topology");
@@ -75,6 +76,7 @@ fn main() {
         .expect("set legacy topology");
     measure(
         &model,
+        &token_ids,
         "legacy TTC",
         TestTimeConfig {
             extra_cycles: 2,
@@ -87,6 +89,7 @@ fn main() {
         .expect("set Prelude/Core/Coda topology");
     measure(
         &model,
+        &token_ids,
         "Prelude/Core/Coda",
         TestTimeConfig {
             extra_cycles: 4,
