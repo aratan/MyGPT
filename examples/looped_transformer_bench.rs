@@ -16,12 +16,7 @@ fn measure(model: &GPT, token_ids: &[u32], label: &str, config: TestTimeConfig) 
     for _ in 0..WARMUP_ITERATIONS {
         black_box(
             model
-                .forward_with_test_time(
-                    token_ids,
-                    BATCH_SIZE,
-                    SEQ_LEN,
-                    config,
-                )
+                .forward_with_test_time(token_ids, BATCH_SIZE, SEQ_LEN, config)
                 .expect("warmup forward"),
         );
     }
