@@ -22,6 +22,7 @@ pub mod gpt;
 pub mod inference;
 pub mod layer_norm;
 pub mod loss;
+pub mod looped;
 pub mod checkpoint;
 pub mod monitor;
 pub mod ops;
@@ -60,3 +61,5 @@ pub mod optim {
 }
 
 pub mod adamw;
+
+pub use looped::LoopedTopology;
