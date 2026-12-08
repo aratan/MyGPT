@@ -7,7 +7,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 const WARMUP_ITERATIONS: usize = 10;
-const MEASURED_ITERATIONS: usize = 100;
+const MEASURED_ROUNDS: usize = 5;
+const MEASURED_ITERATIONS_PER_ROUND: usize = 100;
 const BATCH_SIZE: usize = 1;
 const SEQ_LEN: usize = 32;
 
@@ -25,36 +26,39 @@ fn measure(model: &GPT, token_ids: &[u32], label: &str, config: TestTimeConfig) 
         );
     }
 
-    let started = Instant::now();
-    for _ in 0..MEASURED_ITERATIONS {
-        black_box(
-            model
-                .forward_with_test_time(
-                    &tokens(),
-                    BATCH_SIZE,
-                    SEQ_LEN,
-                    config,
-                )
-                .expect("measured forward"),
-        );
+    let mut samples = Vec::with_capacity(MEASURED_ROUNDS);
+    for _ in 0..MEASURED_ROUNDS {
+        let started = Instant::now();
+        for _ in 0..MEASURED_ITERATIONS_PER_ROUND {
+            black_box(
+                model
+                    .forward_with_test_time(token_ids, BATCH_SIZE, SEQ_LEN, config)
+                    .expect("measured forward"),
+            );
+        }
+        samples.push(started.elapsed().as_secs_f64());
     }
-    let elapsed = started.elapsed();
-    let token_count = (BATCH_SIZE * SEQ_LEN * MEASURED_ITERATIONS) as f64;
-    let seconds = elapsed.as_secs_f64();
+    samples.sort_by(f64::total_cmp);
+    let median_seconds = samples[samples.len() / 2];
+    let minimum_seconds = samples[0];
+    let maximum_seconds = samples[samples.len() - 1];
+    let token_count = (BATCH_SIZE * SEQ_LEN * MEASURED_ITERATIONS_PER_ROUND) as f64;
     let applications = model
         .looped_topology()
         .logical_layer_applications(config.extra_cycles + 1)
         .expect("logical layer applications");
 
     println!(
-        "{label}: topology={:?}, recurrent_cycles={}, block_applications/forward={}, iterations={}, elapsed={:.3}s, mean={:.3}ms, tokens/s={:.1}",
+        "{label}: topology={:?}, recurrent_cycles={}, block_applications/forward={}, rounds={}, iterations/round={}, median={:.3}ms, min={:.3}ms, max={:.3}ms, tokens/s(median)={:.1}",
         model.looped_topology(),
         config.extra_cycles + 1,
         applications,
-        MEASURED_ITERATIONS,
-        seconds,
-        seconds * 1000.0 / MEASURED_ITERATIONS as f64,
-        token_count / seconds,
+        MEASURED_ROUNDS,
+        MEASURED_ITERATIONS_PER_ROUND,
+        median_seconds * 1000.0 / MEASURED_ITERATIONS_PER_ROUND as f64,
+        minimum_seconds * 1000.0 / MEASURED_ITERATIONS_PER_ROUND as f64,
+        maximum_seconds * 1000.0 / MEASURED_ITERATIONS_PER_ROUND as f64,
+        token_count / median_seconds,
     );
 }
 
