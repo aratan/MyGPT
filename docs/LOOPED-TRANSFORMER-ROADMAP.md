@@ -1,6 +1,6 @@
 # MyGPT — evolución a Looped Transformer
 
-**Estado:** diseño y plan de implementación; no afirma que GPT-6 Astra use esta arquitectura.  
+**Estado:** implementación CPU/CUDA y checkpoint v2 en la rama; PR #38 abierta. Pendientes: evaluación de calidad/coste controlada y aceptación física RTX 4060. No afirma que GPT-6 Astra use esta arquitectura.  
 **Seguimiento:** [issue #37](https://github.com/aratan/MyGPT/issues/37).  
 **Baseline:** release v0.1.14 en `main`.
 
@@ -47,21 +47,21 @@ La auditoría de `GPT::forward_cached` y `CudaGPT::forward_cached` confirma que 
 - [x] Forward y backward manual CPU.
 - [x] Forward y backward CUDA reutilizando los kernels y el gradient checkpointing.
 - [x] Versión 2 del archivo de modelo y migración de archivos v1 a legacy.
-- [x] Tests CPU de forward/backward y round-trip/migración; test de paridad CPU/CUDA condicionado a disponibilidad de GPU.
-- [x] Añadir harness CPU reproducible con igual número de aplicaciones lógicas de bloques.
-- [ ] Ejecutar el benchmark y registrar resultados de latencia/tokens por segundo; completar después la comparación de calidad/coste.
+- [x] Tests CPU de forward/backward, gradiente del Core por diferencias finitas, round-trip/migración; test de paridad CPU/CUDA condicionado a disponibilidad de GPU.
+- [x] Añadir y ejecutar harness CPU reproducible con igual número de aplicaciones lógicas de bloques; registrar mediana, rango y tokens/s.
+- [ ] Completar comparación de calidad/coste con presupuestos y métricas de evaluación controlados.
 - [ ] Validación física en RTX 4060 (issue #2), reservada para el final.
 
-## 5. Decisión de implementación propuesta
+## 5. Decisiones de implementación adoptadas
 
-1. Mantener el modo actual como baseline y como configuración legacy reproducible.
-2. Introducir una configuración de topología explícita y versionada; no inferirla silenciosamente del número de capas.
-3. Empezar por una topología mínima con core recurrente y sin halting aprendido.
-4. Generalizar el forward CPU y su backward manual; acumular gradientes del core en todas las iteraciones y propagar correctamente los gradientes de las inyecciones.
-5. Replicar la misma semántica en CUDA, reutilizando el backend y su gradient checkpointing.
-6. Añadir persistencia de configuración en el modelo/checkpoint con migración compatible. Un checkpoint antiguo debe cargar como topología legacy, nunca reinterpretarse.
-7. Añadir pruebas de equivalencia legacy, particiones inválidas, gradiente numérico, compartición real de parámetros, CPU/CUDA y round-trip de checkpoints.
-8. Comparar calidad y coste con presupuestos de parámetros, tokens y FLOPs controlados antes de cambiar el modo predeterminado.
+1. Se conserva TTC legacy como baseline y default; no se cambia sin evidencia.
+2. La topología es explícita y versionada; no se infiere silenciosamente del número de capas.
+3. El primer perfil P/K/C admite Core recurrente compartido y no introduce halting aprendido.
+4. Forward CPU y backward manual recorren Prelude/Core/Coda; el Core acumula gradientes entre iteraciones y las inyecciones propagan gradientes al embedding.
+5. CUDA aplica la misma semántica reutilizando los kernels y el gradient checkpointing existentes.
+6. El archivo del modelo v2 persiste P/K/C y migra v1 a legacy; el bundle transaccional conserva su formato.
+7. Las pruebas cubren legacy, particiones inválidas, gradiente numérico, round-trip y paridad CPU/CUDA condicionada a GPU.
+8. El benchmark iguala las aplicaciones lógicas de bloques; la evaluación de calidad/coste queda pendiente antes de cambiar el modo predeterminado.
 
 ## 6. Fuera del primer incremento
 
