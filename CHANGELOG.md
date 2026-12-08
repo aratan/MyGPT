@@ -50,7 +50,7 @@
 
 
 ### Added
-- Added configurable Prelude/Core/Coda recurrence over existing physical Transformer blocks on CPU and CUDA, with shared Core weights, CPU finite-difference gradient validation, CUDA parity coverage, and model-file v2 with v1 legacy loading.
+- Added configurable Prelude/Core/Coda recurrence over existing physical Transformer blocks on CPU and CUDA, CLI flags `--prelude-layers/--core-layers/--coda-layers`, shared Core weights, CPU finite-difference gradient validation, CUDA parity coverage, and model-file v2 with v1 legacy loading.
 - Added an equal-depth CPU benchmark comparing legacy TTC and Prelude/Core/Coda.
 - CUDA caches resolved `CUfunction` handles per module instead of calling `cuModuleGetFunction` on every launch.
 - `tokenizer_train` admite JSONL mediante el selector compartido y muestreo determinista de texto proyectado en dos pasadas.
