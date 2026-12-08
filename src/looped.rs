@@ -140,4 +140,57 @@ mod tests {
         let topology = LoopedTopology::legacy(2).unwrap();
         assert!(topology.logical_layer_applications(0).is_err());
     }
+
+    #[test]
+    fn cpu_forward_backward_and_checkpoint_round_trip_use_configured_topology() {
+        use crate::gpt::{GPT, TestTimeConfig};
+
+        let mut model = GPT::new(16, 8, 2, 4, 16, 8, 42, 1.0e-5).unwrap();
+        let topology = LoopedTopology::new(1, 2, 1, 4).unwrap();
+        model.set_looped_topology(topology).unwrap();
+
+        let tokens = [1, 2, 3];
+        let targets = [2, 3, 4];
+        let mask = [1, 1, 1];
+        let (features, cycles) = model
+            .forward_features_with_test_time(
+                &tokens,
+                1,
+                3,
+                TestTimeConfig {
+                    extra_cycles: 2,
+                    halt_tolerance: 0.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(features.shape(), &[1, 3, 8]);
+        assert_eq!(cycles, 3);
+
+        model.zero_grad();
+        let loss = model
+            .backward_with_cycles(&tokens, 1, 3, &targets, &mask, 3)
+            .unwrap();
+        assert!(loss.is_finite());
+        let output_gradient = model.parameter(model.parameter_count_refs() - 1).unwrap().1;
+        assert!(output_gradient.data().iter().any(|value| value.abs() > 0.0));
+
+        let restored = GPT::from_bytes(&model.to_bytes().unwrap()).unwrap();
+        assert_eq!(restored.looped_topology(), topology);
+    }
+
+    #[test]
+    fn version_one_model_bytes_load_as_legacy_topology() {
+        use crate::gpt::GPT;
+
+        let model = GPT::new(16, 8, 2, 4, 16, 8, 42, 1.0e-5).unwrap();
+        let current = model.to_bytes().unwrap();
+        let topology_offset = 8 + 4 + 6 * 8 + 4;
+        let mut legacy = Vec::with_capacity(current.len() - 24);
+        legacy.extend_from_slice(&current[..topology_offset]);
+        legacy.extend_from_slice(&current[topology_offset + 24..]);
+        legacy[8..12].copy_from_slice(&1u32.to_le_bytes());
+
+        let restored = GPT::from_bytes(&legacy).unwrap();
+        assert_eq!(restored.looped_topology(), LoopedTopology::legacy(4).unwrap());
+    }
 }
