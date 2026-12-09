@@ -1158,26 +1158,27 @@ impl GPT {
     }
 
     pub fn parameter_count(&self) -> GPTParameterCount {
-        let mut count = GPTParameterCount {
-            embeddings: self.embedding.token_embeddings().size()
-                + self.embedding.positional_embeddings().size(),
-            ..Default::default()
-        };
-        for block in &self.blocks {
-            count.transformer_blocks += block.norm1().gamma().size()
-                + block.norm1().beta().size()
-                + block.norm2().gamma().size()
-                + block.norm2().beta().size()
-                + block.attention().q_weights().size()
-                + block.attention().k_weights().size()
-                + block.attention().v_weights().size()
-                + block.attention().output_weights().size()
-                + block.fc1_weights().size()
-                + block.fc2_weights().size();
+        let total = self.parameter_count_refs();
+        let embeddings = self.embedding.token_embeddings().size()
+            + self.embedding.positional_embeddings().size();
+        // Count the canonical trainable inventory rather than the backing
+        // legacy fields. GQA/SwiGLU blocks retain compatibility storage for
+        // legacy accessors, but those unused tensors are not trainable params.
+        let mut transformer_blocks = 0usize;
+        for index in 2..total.saturating_sub(3) {
+            if let Some((parameter, _)) = self.parameter(index) {
+                transformer_blocks += parameter.size();
+            }
         }
-        count.final_layer_norm = self.final_norm.gamma().size() + self.final_norm.beta().size();
-        count.output_projection = self.output_weights.size();
-        count
+        let final_layer_norm = self.final_norm.gamma().size()
+            + self.final_norm.beta().size();
+        let output_projection = self.output_weights.size();
+        GPTParameterCount {
+            embeddings,
+            transformer_blocks,
+            final_layer_norm,
+            output_projection,
+        }
     }
 
     pub fn zero_grad(&mut self) {
