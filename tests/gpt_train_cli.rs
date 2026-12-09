@@ -99,5 +99,42 @@ fn gqa_swiglu_muon_training_checkpoint_and_resume_are_transactional() {
     ]);
     assert_eq!(read_muon_checkpoint(&resumed_bundle), 2);
 
+    // La ejecución continua de dos pasos debe ser idéntica a guardar tras el
+    // primero, cerrar el proceso y reanudar desde el bundle transaccional.
+    let continuous_model = root.join("continuous.bin");
+    let continuous_optimizer = root.join("continuous_optimizer.bin");
+    let continuous_state = root.join("continuous_state.bin");
+    let continuous_bundle = PathBuf::from(format!("{}.ckpt", continuous_model.display()));
+    run_trainer(&[
+        "--corpus", corpus_path.to_str().unwrap(),
+        "--tokenizer", tokenizer_path.to_str().unwrap(),
+        "--steps", "2",
+        "--batch-size", "1",
+        "--context-length", "4",
+        "--device", "cpu",
+        "--architecture", "gqa-swiglu",
+        "--num-kv-heads", "1",
+        "--embedding-dim", "8",
+        "--num-heads", "2",
+        "--num-layers", "1",
+        "--mlp-hidden-dim", "12",
+        "--max-seq-len", "8",
+        "--optimizer-type", "muon-adamw",
+        "--muon-ns-steps", "2",
+        "--save-every", "1",
+        "--eval-every", "0",
+        "--no-monitor",
+        "--output-model", continuous_model.to_str().unwrap(),
+        "--output-optimizer", continuous_optimizer.to_str().unwrap(),
+        "--output-state", continuous_state.to_str().unwrap(),
+        "--overwrite",
+    ]);
+
+    let resumed = CheckpointBundle::load(&resumed_bundle).unwrap();
+    let continuous = CheckpointBundle::load(&continuous_bundle).unwrap();
+    assert_eq!(resumed.model(), continuous.model(), "resumed model differs from continuous training");
+    assert_eq!(resumed.optimizer(), continuous.optimizer(), "resumed optimizer differs from continuous training");
+    assert_eq!(resumed.state(), continuous.state(), "resumed DataLoader state differs from continuous training");
+
     std::fs::remove_dir_all(root).unwrap();
 }
