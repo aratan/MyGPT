@@ -46,7 +46,7 @@ At the current PR head:
 
 ## Attention decision: GDN + QSA
 
-No verifiable GDN/QSA specification has been recovered from the repository. GDN and GQA are not synonyms or equivalent variants; QSA is not defined. Do not replace the historical decision or change defaults by assumption. Recover the original specification or document an explicit new decision with equations, state/cache semantics, complexity, and comparative tests.
+The user's earlier project context identifies GDN as **Gated DeltaNet**, a recurrent/linear attention family with gated forgetting and state updates. The exact equations, head/state configuration and implementation contract have not been recovered. **QSA remains undefined**: no confirmed expansion, variant or equations are available. GDN and GQA are not synonyms or equivalent variants. Do not replace the historical GDN+QSA direction with GQA or change defaults by assumption. Recover the original QSA specification or document an explicit new decision with equations, state/cache semantics, complexity, and comparative tests.
 
 ## CUDA and hardware
 
@@ -54,8 +54,8 @@ CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture 
 
 ## Current PR #40 status — 2026-12-09
 
-- HEAD: `a0ba87d507fbf1845fb57e83390d5ae1e6ea6bfb`.
-- GitHub Actions CI run #351: **success**; JSONL formatting, Clippy, tests and Release compilation passed.
+- Last code snapshot validated: `a0ba87d507fbf1845fb57e83390d5ae1e6ea6bfb` (CI run #351: **success**; JSONL formatting, Clippy, tests and Release compilation passed).
+- Documentation-only follow-up commit: `cb6f6a2a4a334da01375ab3fe8ab03c308705b3d`; CI run #352 was still running when this status was recorded.
 - The workflow's “Benchmark CPU Looped Transformer” step was **skipped**. It is not counted as a benchmark result for this PR.
 - CI validates the current Rust/CPU state, not the still-pending CLI, versioned model checkpoint, hybrid bundle, trace or CUDA integration.
 
