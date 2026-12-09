@@ -69,9 +69,29 @@ impl TransformerBlock {
         seed: u32,
         epsilon: f32,
     ) -> Result<Self> {
-        let mut block = Self::new(embedding_dim, num_query_heads, mlp_hidden_dim, seed, epsilon)?;
-        block.gqa_attention = Some(GqaAttention::new(embedding_dim, num_query_heads, num_kv_heads, seed)?);
-        block.swiglu = Some(SwiGlu::new(embedding_dim, mlp_hidden_dim, seed.wrapping_add(8))?);
+        if mlp_hidden_dim == 0 {
+            return Err(Error::new("mlp_hidden_dim must be greater than zero"));
+        }
+        let block = Self {
+            mlp_hidden_dim,
+            attention: CausalSelfAttention::metadata_only(embedding_dim, num_query_heads)?,
+            norm1: LayerNorm::new(embedding_dim, epsilon)?,
+            norm2: LayerNorm::new(embedding_dim, epsilon)?,
+            // Empty compatibility slots: GQA/SwiGLU owns the active parameters.
+            fc1_weights: Tensor::zeros([0, 0]),
+            fc2_weights: Tensor::zeros([0, 0]),
+            gqa_attention: Some(GqaAttention::new(
+                embedding_dim,
+                num_query_heads,
+                num_kv_heads,
+                seed,
+            )?),
+            swiglu: Some(SwiGlu::new(
+                embedding_dim,
+                mlp_hidden_dim,
+                seed.wrapping_add(8),
+            )?),
+        };
         block.validate_parameters()?;
         Ok(block)
     }
@@ -396,24 +416,37 @@ impl TransformerBlock {
 
     fn validate_parameters(&self) -> Result<()> {
         let dimension = self.embedding_dim();
-        if !self
-            .attention
-            .q_weights()
-            .shape()
-            .eq(&[dimension, dimension])
-        {
-            return Err(Error::new(
-                "Transformer Block parameters have incompatible shapes",
-            ));
-        }
-        if self.fc1_weights.shape() != [dimension, self.mlp_hidden_dim]
-            || self.fc2_weights.shape() != [self.mlp_hidden_dim, dimension]
-            || self.gqa_attention.as_ref().map_or(false, |a| a.embedding_dim() != dimension || a.num_query_heads() != self.num_heads())
-            || self.swiglu.as_ref().map_or(false, |m| m.input_dim() != dimension || m.hidden_dim() != self.mlp_hidden_dim)
-        {
-            return Err(Error::new(
-                "Transformer Block parameters have incompatible shapes",
-            ));
+        match (&self.gqa_attention, &self.swiglu) {
+            (Some(attention), Some(mlp)) => {
+                if self.attention.embedding_dim() != dimension
+                    || self.attention.num_heads() != attention.num_query_heads()
+                    || attention.embedding_dim() != dimension
+                    || attention.num_query_heads() != self.num_heads()
+                    || mlp.input_dim() != dimension
+                    || mlp.hidden_dim() != self.mlp_hidden_dim
+                    || !self.fc1_weights.is_empty()
+                    || !self.fc2_weights.is_empty()
+                {
+                    return Err(Error::new(
+                        "GQA/SwiGLU Transformer Block parameters have incompatible shapes",
+                    ));
+                }
+            }
+            (None, None) => {
+                if self.attention.q_weights().shape() != [dimension, dimension]
+                    || self.fc1_weights.shape() != [dimension, self.mlp_hidden_dim]
+                    || self.fc2_weights.shape() != [self.mlp_hidden_dim, dimension]
+                {
+                    return Err(Error::new(
+                        "Transformer Block parameters have incompatible shapes",
+                    ));
+                }
+            }
+            _ => {
+                return Err(Error::new(
+                    "Transformer Block must configure GQA and SwiGLU together",
+                ));
+            }
         }
         Ok(())
     }
@@ -427,6 +460,9 @@ mod architecture_tests {
     #[test]
     fn gqa_swiglu_block_forward_and_cached_forward_match() {
         let block = TransformerBlock::new_gqa_swiglu(16, 4, 2, 24, 31, 1.0e-5).unwrap();
+        assert_eq!(block.attention().q_weights().size(), 0);
+        assert_eq!(block.fc1_weights().size(), 0);
+        assert_eq!(block.fc2_weights().size(), 0);
         let input = Tensor::random([1, 4, 16], 41, -0.5, 0.5).unwrap();
         let expected = block.forward(&input).unwrap();
         assert_eq!(expected.shape(), [1, 4, 16]);
