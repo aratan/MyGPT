@@ -917,6 +917,9 @@ impl GPT {
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.validate_parameters()?;
+        if self.blocks.iter().any(|block| block.uses_gqa() || block.uses_swiglu()) {
+            return Err(Error::new("GQA/SwiGLU GPT checkpoint format is not implemented; refusing to serialize as legacy MHA/GELU"));
+        }
         let mut writer = BytesWriter::new();
         writer.bytes(FILE_MAGIC);
         writer.u32(FILE_VERSION);
