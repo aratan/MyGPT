@@ -268,7 +268,8 @@ impl AdamW {
                     return Err(Error::new("Invalid AdamW parameter name length"));
                 }
                 let name = std::str::from_utf8(reader.bytes(name_len)?)
-                    .map_err(|_| Error::new("AdamW parameter name is not UTF-8"))?;
+                    .map_err(|_| Error::new("AdamW parameter name is not UTF-8"))?
+                    .to_owned();
                 let rank = usize::try_from(reader.u64()?)
                     .map_err(|_| Error::new("AdamW parameter rank exceeds usize"))?;
                 if rank == 0 || rank > 8 {
