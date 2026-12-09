@@ -269,9 +269,16 @@ mod tests {
   assert!(forward.output.data().iter().all(|value|value.is_finite()));
  }
  #[test] fn parameter_gradients_match_finite_difference(){
-  let m=GqaAttention::new(4,2,1,29).unwrap();
-  let x=Tensor::new([1,2,4],vec![0.2,-0.1,0.3,0.4,-0.2,0.15,0.05,-0.3]).unwrap();
-  let grad=Tensor::new([1,2,4],vec![0.3,-0.2,0.1,0.4,-0.1,0.25,-0.3,0.2]).unwrap();
+  // 4 query heads share 2 KV heads: verify grouped K/V gradient accumulation.
+  let m=GqaAttention::new(8,4,2,29).unwrap();
+  let x=Tensor::new([1,2,8],vec![
+   0.2,-0.1,0.3,0.4,-0.2,0.15,0.05,-0.3,
+   -0.15,0.25,0.1,-0.35,0.3,0.2,-0.1,0.05
+  ]).unwrap();
+  let grad=Tensor::new([1,2,8],vec![
+   0.3,-0.2,0.1,0.4,-0.1,0.25,-0.3,0.2,
+   -0.2,0.15,0.35,-0.1,0.25,-0.3,0.2,0.1
+  ]).unwrap();
   let f=m.forward(&x).unwrap();let b=m.backward(&x,&grad).unwrap();
   let objective=|model:&GqaAttention|{let y=model.forward(&x).unwrap().output;
    y.data().iter().zip(grad.data()).map(|(a,b)|a*b).sum::<f32>()};
