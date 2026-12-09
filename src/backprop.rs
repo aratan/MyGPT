@@ -83,6 +83,7 @@ pub struct GqaSwiGluBlockBackwardResult {
 pub struct GPTGradients {
     pub embedding: EmbeddingGradients,
     pub blocks: Vec<TransformerBlockGradients>,
+    pub gqa_swiglu_blocks: Vec<Option<GqaSwiGluBlockGradients>>,
     pub final_norm: LayerNormGradients,
     pub output_weights: Tensor,
 }
@@ -95,6 +96,7 @@ impl GPTGradients {
                 positional_embeddings: Tensor::zeros([0]),
             },
             blocks: Vec::new(),
+            gqa_swiglu_blocks: Vec::new(),
             final_norm: LayerNormGradients {
                 gamma: Tensor::zeros([0]),
                 beta: Tensor::zeros([0]),
@@ -116,6 +118,33 @@ impl GPTGradients {
                     embedding.positional_embeddings().shape().to_vec(),
                 ),
             },
+            gqa_swiglu_blocks: blocks.iter().map(|block| {
+                if block.uses_gqa() && block.uses_swiglu() {
+                    let attention = block.gqa_attention().expect("GQA block");
+                    let mlp = block.swiglu().expect("SwiGLU block");
+                    Some(GqaSwiGluBlockGradients {
+                        norm1: LayerNormGradients {
+                            gamma: Tensor::zeros(block.norm1().gamma().shape().to_vec()),
+                            beta: Tensor::zeros(block.norm1().beta().shape().to_vec()),
+                        },
+                        norm2: LayerNormGradients {
+                            gamma: Tensor::zeros(block.norm2().gamma().shape().to_vec()),
+                            beta: Tensor::zeros(block.norm2().beta().shape().to_vec()),
+                        },
+                        attention: GqaAttentionGradients {
+                            q_weights: Tensor::zeros(attention.q_weights().shape().to_vec()),
+                            k_weights: Tensor::zeros(attention.k_weights().shape().to_vec()),
+                            v_weights: Tensor::zeros(attention.v_weights().shape().to_vec()),
+                            output_weights: Tensor::zeros(attention.output_weights().shape().to_vec()),
+                        },
+                        mlp: SwiGluGradients {
+                            gate_weights: Tensor::zeros(mlp.gate_weights().shape().to_vec()),
+                            up_weights: Tensor::zeros(mlp.up_weights().shape().to_vec()),
+                            down_weights: Tensor::zeros(mlp.down_weights().shape().to_vec()),
+                        },
+                    })
+                } else { None }
+            }).collect(),
             blocks: blocks
                 .iter()
                 .map(|block| TransformerBlockGradients {
@@ -164,6 +193,19 @@ impl GPTGradients {
             tensors.push(&block.fc1_weights);
             tensors.push(&block.fc2_weights);
         }
+        for block in self.gqa_swiglu_blocks.iter().flatten() {
+            tensors.push(&block.norm1.gamma);
+            tensors.push(&block.norm1.beta);
+            tensors.push(&block.norm2.gamma);
+            tensors.push(&block.norm2.beta);
+            tensors.push(&block.attention.q_weights);
+            tensors.push(&block.attention.k_weights);
+            tensors.push(&block.attention.v_weights);
+            tensors.push(&block.attention.output_weights);
+            tensors.push(&block.mlp.gate_weights);
+            tensors.push(&block.mlp.up_weights);
+            tensors.push(&block.mlp.down_weights);
+        }
         tensors.push(&self.final_norm.gamma);
         tensors.push(&self.final_norm.beta);
         tensors.push(&self.output_weights);
@@ -186,6 +228,19 @@ impl GPTGradients {
             tensors.push(&mut block.attention.output_weights);
             tensors.push(&mut block.fc1_weights);
             tensors.push(&mut block.fc2_weights);
+        }
+        for block in self.gqa_swiglu_blocks.iter_mut().flatten() {
+            tensors.push(&mut block.norm1.gamma);
+            tensors.push(&mut block.norm1.beta);
+            tensors.push(&mut block.norm2.gamma);
+            tensors.push(&mut block.norm2.beta);
+            tensors.push(&mut block.attention.q_weights);
+            tensors.push(&mut block.attention.k_weights);
+            tensors.push(&mut block.attention.v_weights);
+            tensors.push(&mut block.attention.output_weights);
+            tensors.push(&mut block.mlp.gate_weights);
+            tensors.push(&mut block.mlp.up_weights);
+            tensors.push(&mut block.mlp.down_weights);
         }
         tensors.push(&mut self.final_norm.gamma);
         tensors.push(&mut self.final_norm.beta);
