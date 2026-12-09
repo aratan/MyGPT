@@ -23,7 +23,7 @@ At the current PR head:
 4. Cached forward must use the matching cache type/configuration; a cache from another architecture/configuration must fail explicitly.
 5. Version block/model serialization. **GPT model checkpoint v3 is implemented**: legacy v1/v2 data still loads as MHA + GELU; v3 stores a model architecture marker and KV-head count before tensor payloads, computes architecture-specific payload sizes, and restores GQA/SwiGLU tensors into their matching projections. It rejects mixed block architectures and invalid GQA head configurations. The standalone block serializer is still pending. Never reinterpret old fc1/fc2 weights as SwiGLU.
 6. Optimizer state must fingerprint parameter names, order and shapes; incompatible inventories must be rejected, never silently remapped positionally.
-7. Implement architecture-aware traces while preserving legacy GELU trace semantics.
+7. Architecture-aware traces are implemented in `TransformerBlock::forward_traced`: GQA records query-head attention and SwiGLU records `SiLU(gate) * up` activation statistics; legacy MHA+GELU remains supported.
 8. Integrate the architecture and optimizer into the CLI and transactional resume path before enabling CUDA. `gpt_train` now exposes CPU `--architecture legacy|gqa-swiglu`, `--num-kv-heads`, and `--optimizer-type adamw|muon-adamw`; optimizer payload magic restores the matching state from the bundle. Legacy defaults and standalone AdamW resume remain supported.
 
 ## Acceptance gates before CUDA
@@ -34,8 +34,8 @@ At the current PR head:
 - One AdamW or MuonAdamW step changes exactly the assigned trainable tensors, preserves shape, and round-trips optimizer state; incompatible state is rejected.
 - Full-sequence and incremental cached outputs agree for GQA; MQA and legacy MHA remain covered.
 - Looped Prelude/Core/Coda shares physical block parameters and accumulates gradients across repeated Core applications.
-- End-to-end CPU training can save, stop, resume, and continue without losing optimizer or loader state. The CLI now writes MuonAdamW's complete serialized payload into the transactional optimizer section; this gate still requires end-to-end train/resume execution tests.
-- CPU tests, Clippy, release build, and a reproducible CPU benchmark pass in CI.
+- End-to-end CPU training can save, stop, resume, and continue without losing optimizer or loader state. CI #383 adds a real CLI integration test: train one GQA+SwiGLU/MuonAdamW step, load the transactional bundle, resume, train another step, and verify Muon state advances from step 1 to step 2.
+- CPU tests, Clippy and release build pass in CI. The optional CPU benchmark is still skipped and is not considered measured.
 
 ## Muon + AdamW partition
 
@@ -59,8 +59,8 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon
 - Documentation follow-up `cb6f6a2a4a334da01375ab3fe8ab03c308705b3d`: CI run #352 **success** for format, Clippy, tests and Release; the optional benchmark step was skipped.
 - AdamW v3 implementation and parameter-count corrections, followed by GPT model checkpoint v3 and GQA/SwiGLU + legacy round-trip tests, are newer than run #352; CI for these changes has not yet been confirmed.
 - The workflow's “Benchmark CPU Looped Transformer” step was **skipped**. It is not counted as a benchmark result for this PR.
-- GPT checkpoint v3 and CLI integration for CPU GQA/SwiGLU and MuonAdamW are now present. Latest run #379 validates the optimizer integration; its result must be checked on the current HEAD before treating the work as green.
-- Hybrid optimizer payload is versioned by its own magic and remains inside the checksummed bundle. Full end-to-end interruption/resume validation is still pending.
+- GPT checkpoint v3, CPU CLI integration for GQA/SwiGLU and MuonAdamW, and architecture-aware block traces are implemented.
+- Run #48318819415 (CI #383) passed: 100 library tests, 9 `gpt_train` unit tests, the CLI integration test, Clippy and release build. The optional CPU benchmark was skipped.
 
 ## Implementation log
 
@@ -72,5 +72,6 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon
 - Corrected GPT parameter-count reporting to use the active canonical inventory, with a GQA/SwiGLU regression assertion.
 - Added GPT checkpoint v3 with architecture marker, KV-head metadata, architecture-specific tensor payloads and v1/v2 legacy readers; added advanced and legacy round-trip regression tests. CI for this increment remains unconfirmed.
 - Added `gpt_train` selection for CPU GQA/SwiGLU and MuonAdamW, configurable Muon learning rate/momentum/Newton–Schulz steps, typed optimizer restoration, and rollback protection against AdamW-only mirrors.
-- Added CLI-level optimizer payload detection tests for AdamW, MuonAdamW and unknown payloads. CI run #379 is pending on the latest CLI code; end-to-end train/interruption/resume, architecture-aware traces, CPU benchmark and CUDA remain open.
-- Do not serialize the standalone block using the legacy format.
+- Added architecture-aware trace capture for GQA query heads and SwiGLU product activations, preserving the legacy trace path.
+- Added `tests/gpt_train_cli.rs`: one-step GQA+SwiGLU/MuonAdamW training, transactional save, process restart, resume and second optimizer step. CI confirms Muon step counter 1 → 2.
+- Remaining functional gates: compare uninterrupted vs interrupted training tensors and loader cursors exactly, run a reproducible CPU benchmark, recover the GDN/QSA specification, and port CUDA. Do not serialize the standalone block using the legacy format.
