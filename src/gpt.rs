@@ -1360,6 +1360,9 @@ impl GPT {
         })
     }
     fn validate_parameters(&self) -> Result<()> {
+        if self.blocks.iter().any(|block| block.uses_gqa() || block.uses_swiglu()) {
+            return Err(Error::new("GPT-level GQA/SwiGLU is not enabled until the dynamic gradient, optimizer and checkpoint inventories are integrated"));
+        }
         let vocab_size = self.embedding.vocab_size();
         let embedding_dim = self.embedding.embedding_dim();
         if self.blocks.is_empty()
