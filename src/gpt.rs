@@ -535,30 +535,12 @@ impl GPT {
         let mut injection_gradient = Tensor::zeros(final_input.shape().to_vec());
 
         for (offset, layer) in self.topology.coda_range().enumerate().rev() {
-            let block_backward = transformer_block_backward(
-                &self.blocks[layer],
-                &coda_inputs[offset],
-                &hidden_gradient,
-            )?;
-            accumulate_block(
-                &mut self.gradients.blocks[layer],
-                &block_backward.parameters,
-            )?;
-            hidden_gradient = block_backward.input_gradient;
+            hidden_gradient = self.backward_block_and_accumulate(layer, &coda_inputs[offset], &hidden_gradient)?;
         }
 
         for (cycle, inputs) in core_inputs.iter().enumerate().rev() {
             for (offset, layer) in core_range.clone().enumerate().rev() {
-                let block_backward = transformer_block_backward(
-                    &self.blocks[layer],
-                    &inputs[offset],
-                    &hidden_gradient,
-                )?;
-                accumulate_block(
-                    &mut self.gradients.blocks[layer],
-                    &block_backward.parameters,
-                )?;
-                hidden_gradient = block_backward.input_gradient;
+                hidden_gradient = self.backward_block_and_accumulate(layer, &inputs[offset], &hidden_gradient)?;
             }
             if cycle > 0 {
                 injection_gradient.add_assign(&hidden_gradient)?;
@@ -566,16 +548,7 @@ impl GPT {
         }
 
         for (offset, layer) in self.topology.prelude_range().enumerate().rev() {
-            let block_backward = transformer_block_backward(
-                &self.blocks[layer],
-                &prelude_inputs[offset],
-                &hidden_gradient,
-            )?;
-            accumulate_block(
-                &mut self.gradients.blocks[layer],
-                &block_backward.parameters,
-            )?;
-            hidden_gradient = block_backward.input_gradient;
+            hidden_gradient = self.backward_block_and_accumulate(layer, &prelude_inputs[offset], &hidden_gradient)?;
         }
         hidden_gradient.add_assign(&injection_gradient)?;
 
@@ -1247,6 +1220,22 @@ impl GPT {
     }
 
     /// Número total de tensores de parámetros (y de gradientes).
+    fn backward_block_and_accumulate(
+        &mut self, layer: usize, input: &Tensor, output_gradient: &Tensor,
+    ) -> Result<Tensor> {
+        if self.blocks[layer].uses_gqa() && self.blocks[layer].uses_swiglu() {
+            let result = transformer_block_gqa_swiglu_backward(&self.blocks[layer], input, output_gradient)?;
+            let target = self.gradients.gqa_swiglu_blocks[layer].as_mut()
+                .ok_or_else(|| Error::new("Missing GQA/SwiGLU gradient storage"))?;
+            accumulate_gqa_swiglu_block(target, &result.parameters)?;
+            Ok(result.input_gradient)
+        } else {
+            let result = transformer_block_backward(&self.blocks[layer], input, output_gradient)?;
+            accumulate_block(&mut self.gradients.blocks[layer], &result.parameters)?;
+            Ok(result.input_gradient)
+        }
+    }
+
     /// Número de tensores entrenables según la arquitectura de cada bloque.
     pub fn parameter_count_refs(&self) -> usize {
         5 + self.blocks.iter().map(|block| if block.uses_gqa() && block.uses_swiglu() { 11 } else { BLOCK_PARAMETERS }).sum::<usize>()
