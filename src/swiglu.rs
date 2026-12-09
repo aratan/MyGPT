@@ -75,5 +75,26 @@ impl SwiGlu {
   let analytic=backward.input_gradient.data()[2];
   assert!((numeric-analytic).abs()<2.0e-4,"numeric {numeric}, analytic {analytic}");
  }
+ #[test]fn parameter_gradients_match_finite_difference(){
+  let m=SwiGlu::new(4,5,23).unwrap();
+  let x=Tensor::new([1,2,4],vec![0.2,-0.1,0.3,0.4,-0.2,0.15,0.05,-0.3]).unwrap();
+  let grad=Tensor::new([1,2,4],vec![0.3,-0.2,0.1,0.4,-0.1,0.25,-0.3,0.2]).unwrap();
+  let f=m.forward(&x).unwrap(); let b=m.backward(&x,&f,&grad).unwrap();
+  let objective=|model:&SwiGlu|{let y=model.forward(&x).unwrap().output;
+   y.data().iter().zip(grad.data()).map(|(a,b)|a*b).sum::<f32>()};
+  let eps=1.0e-3;
+  let mut plus=m.clone();plus.gate_weights_mut().data_mut()[3]+=eps;
+  let mut minus=m.clone();minus.gate_weights_mut().data_mut()[3]-=eps;
+  let numeric=(objective(&plus)-objective(&minus))/(2.0*eps);
+  assert!((numeric-b.parameters.gate_weights.data()[3]).abs()<3.0e-4);
+  let mut plus=m.clone();plus.up_weights_mut().data_mut()[5]+=eps;
+  let mut minus=m.clone();minus.up_weights_mut().data_mut()[5]-=eps;
+  let numeric=(objective(&plus)-objective(&minus))/(2.0*eps);
+  assert!((numeric-b.parameters.up_weights.data()[5]).abs()<3.0e-4);
+  let mut plus=m.clone();plus.down_weights_mut().data_mut()[7]+=eps;
+  let mut minus=m.clone();minus.down_weights_mut().data_mut()[7]-=eps;
+  let numeric=(objective(&plus)-objective(&minus))/(2.0*eps);
+  assert!((numeric-b.parameters.down_weights.data()[7]).abs()<3.0e-4);
+ }
  #[test]fn rejects_zero_dimensions(){assert!(SwiGlu::new(0,8,1).is_err());assert!(SwiGlu::new(8,0,1).is_err());}
 }
