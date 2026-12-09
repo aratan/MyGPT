@@ -154,6 +154,8 @@ impl TransformerBlock {
     }
 
     /// Forward del bloque capturando atención y estadísticas de la MLP.
+    /// En GQA se registra una matriz por cabeza de consulta; en SwiGLU las
+    /// estadísticas MLP se calculan sobre el producto SiLU(gate) * up.
     pub fn forward_traced(&self, input: &Tensor) -> Result<(Tensor, BlockTrace)> {
         self.validate_parameters()?;
         if input.rank() != 3 || input.shape()[2] != self.embedding_dim() {
@@ -162,31 +164,41 @@ impl TransformerBlock {
             ));
         }
 
-        if self.gqa_attention.is_some() || self.swiglu.is_some() {
-            return Err(Error::new("Traced forward for GQA/SwiGLU is not implemented yet"));
-        }
         let normalized_attention = self.norm1.forward(input)?;
-        let attention = self
-            .attention
-            .forward_with_details(&normalized_attention, false)?;
-        let residual = input.add(&attention.output)?;
+        let (attention_output, probabilities) = if let Some(attention) = &self.gqa_attention {
+            let forward = attention.forward(&normalized_attention)?;
+            (forward.output, forward.probabilities)
+        } else {
+            let forward = self
+                .attention
+                .forward_with_details(&normalized_attention, false)?;
+            (forward.output, forward.probabilities)
+        };
+        let residual = input.add(&attention_output)?;
 
         let normalized_mlp = self.norm2.forward(&residual)?;
-        let hidden = linear(&normalized_mlp, &self.fc1_weights)?;
-        let activated = gelu(&hidden);
-        let mlp_output = linear(&activated, &self.fc2_weights)?;
+        let (mlp_output, activations) = if let Some(mlp) = &self.swiglu {
+            let forward = mlp.forward(&normalized_mlp)?;
+            (forward.output, forward.product)
+        } else {
+            let hidden = linear(&normalized_mlp, &self.fc1_weights)?;
+            let activated = gelu(&hidden);
+            let output = linear(&activated, &self.fc2_weights)?;
+            (output, activated)
+        };
         let output = residual.add(&mlp_output)?;
 
         let seq_len = input.shape()[1];
         let num_heads = self.num_heads();
-        let probabilities = attention.probabilities.data();
+        let probabilities = probabilities.data();
         let mut attention_weights = Vec::with_capacity(num_heads);
         let mut attention_entropy = Vec::with_capacity(num_heads);
         for head in 0..num_heads {
+            let head_base = head * seq_len * seq_len;
             let mut weights = vec![0.0f32; seq_len * seq_len];
             let mut entropy_sum = 0.0f64;
             for query in 0..seq_len {
-                let base = (head * seq_len + query) * seq_len;
+                let base = head_base + query * seq_len;
                 let row = &probabilities[base..base + seq_len];
                 weights[query * seq_len..(query + 1) * seq_len].copy_from_slice(row);
                 entropy_sum += f64::from(crate::trace::entropy(&row[..=query]));
@@ -195,7 +207,7 @@ impl TransformerBlock {
             attention_entropy.push((entropy_sum / seq_len as f64) as f32);
         }
 
-        let activated_values = activated.data();
+        let activated_values = activations.data();
         let mut sum = 0.0f64;
         let mut maximum = f32::NEG_INFINITY;
         let mut active = 0usize;
@@ -206,7 +218,7 @@ impl TransformerBlock {
                 active += 1;
             }
         }
-        let hidden_dim = self.mlp_hidden_dim;
+        let hidden_dim = activations.shape()[2];
         let last_token = &activated_values[(seq_len - 1) * hidden_dim..seq_len * hidden_dim];
         let mut neurons: Vec<usize> = (0..hidden_dim).collect();
         neurons.sort_by(|&left, &right| {
