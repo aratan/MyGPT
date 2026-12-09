@@ -1451,8 +1451,12 @@ impl GPT {
             if block.embedding_dim() != embedding_dim
                 || block.num_heads() != num_heads
                 || block.mlp_hidden_dim() != hidden_dim
-                || block.fc1_weights().shape() != [embedding_dim, hidden_dim]
-                || block.fc2_weights().shape() != [hidden_dim, embedding_dim]
+                || block.uses_gqa() != block.uses_swiglu()
+                || (!block.uses_swiglu()
+                    && (block.fc1_weights().shape() != [embedding_dim, hidden_dim]
+                        || block.fc2_weights().shape() != [hidden_dim, embedding_dim]))
+                || (block.uses_swiglu()
+                    && (block.fc1_weights().size() != 0 || block.fc2_weights().size() != 0))
             {
                 return Err(Error::new(
                     "GPT Transformer Block parameters are incompatible",
