@@ -232,6 +232,7 @@ enum TrainOptimizer {
 }
 
 impl TrainOptimizer {
+    fn is_muon(&self) -> bool { matches!(self, Self::Muon(_)) }
     fn step(&mut self, model: &mut GPT) -> Result<()> { match self { Self::AdamW(v) => v.step(model), Self::Muon(v) => v.step(model) } }
     fn step_count(&self) -> usize { match self { Self::AdamW(v) => v.step_count(), Self::Muon(v) => v.step_count() } }
     fn config(&self) -> AdamWConfig { match self { Self::AdamW(v) => *v.config(), Self::Muon(v) => v.config().adamw } }
@@ -666,7 +667,7 @@ fn run() -> Result<()> {
     } else {
         if is_resume {
             println!(
-                "Aviso: no existe {}.data; se reanudan pesos y AdamW, pero el muestreo empieza de cero.",
+                "Aviso: no existe {}.data; se reanudan pesos y el optimizador guardado, pero el muestreo empieza de cero.",
                 resume_path.display()
             );
         }
@@ -918,7 +919,7 @@ fn run() -> Result<()> {
     } else {
         if previous.is_some() {
             println!(
-                "Las rutas o fingerprints del dataset/tokenizador no coinciden (o el estado legacy carece de fingerprints): se conservan pesos y AdamW, pero se reinicia el muestreo."
+                "Las rutas o fingerprints del dataset/tokenizador no coinciden (o el estado legacy carece de fingerprints): se conservan pesos y el optimizador, pero se reinicia el muestreo."
             );
         }
         Err("corpus o vocabulario cambiado".to_string())
@@ -968,7 +969,7 @@ fn run() -> Result<()> {
     let start_time = Instant::now();
 
     println!(
-        "Dispositivo: {}\nModo: {}\nVocabulario: {}\nParámetros: {}\nPasos adicionales: {}\nBatch: {}; acumulación: {}; contexto: {}\nLearning rate: {}\nPaso inicial de AdamW: {}",
+        "Dispositivo: {}\nModo: {}\nVocabulario: {}\nParámetros: {}\nPasos adicionales: {}\nBatch: {}; acumulación: {}; contexto: {}\nLearning rate: {}\nPaso inicial del optimizador: {}",
         device.label(),
         if is_resume { "reanudación" } else { "desde cero" },
         tokenizer.vocab_size(),
@@ -1100,7 +1101,7 @@ fn run() -> Result<()> {
                                         );
                                     }
                                     Err(error) => {
-                                        // El checkpoint de pesos/AdamW sigue siendo válido aunque
+                                        // El checkpoint de pesos/optimizador sigue siendo válido aunque
                                         // la caché haya cambiado. Reinicia ambos splits para no
                                         // conservar un cursor parcialmente restaurado.
                                         loader.reset_epoch();
@@ -1108,7 +1109,7 @@ fn run() -> Result<()> {
                                         processed_tokens = 0;
                                         epoch = 1;
                                         println!(
-                                            "  Aviso: checkpoint de modelo/AdamW recuperado, pero el estado de datos no es compatible ({error}); se reinicia el muestreo."
+                                            "  Aviso: checkpoint de modelo/optimizador recuperado, pero el estado de datos no es compatible ({error}); se reinicia el muestreo."
                                         );
                                     }
                                 }
@@ -1119,7 +1120,7 @@ fn run() -> Result<()> {
                                 processed_tokens = 0;
                                 epoch = 1;
                                 println!(
-                                    "  Aviso: dataset/tokenizador distinto; se recuperan pesos y AdamW, pero se reinicia el muestreo."
+                                    "  Aviso: dataset/tokenizador distinto; se recuperan pesos y el optimizador, pero se reinicia el muestreo."
                                 );
                             }
                             None => println!(
