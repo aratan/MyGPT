@@ -442,6 +442,39 @@ mod architecture_tests {
     }
 
     #[test]
+    fn gqa_swiglu_traced_forward_reports_query_heads_and_swiglu_activations() {
+        let block = TransformerBlock::new_gqa_swiglu(16, 4, 2, 24, 37, 1.0e-5).unwrap();
+        let input = Tensor::random([1, 3, 16], 43, -0.5, 0.5).unwrap();
+        let expected = block.forward(&input).unwrap();
+        let (actual, trace) = block.forward_traced(&input).unwrap();
+
+        assert_eq!(actual.shape(), expected.shape());
+        for (left, right) in actual.data().iter().zip(expected.data()) {
+            assert!((left - right).abs() < 1.0e-6);
+        }
+        assert_eq!(trace.attention.len(), 4);
+        assert_eq!(trace.attention_entropy.len(), 4);
+        assert!(trace.attention.iter().all(|head| head.len() == 9));
+        assert!(trace.attention_entropy.iter().all(|value| value.is_finite()));
+        assert!(trace.mlp.mean.is_finite());
+        assert!(trace.mlp.max.is_finite());
+        assert_eq!(trace.mlp.top_neurons.len(), 8);
+    }
+
+    #[test]
+    fn legacy_block_traced_forward_remains_available() {
+        let block = TransformerBlock::new(16, 4, 24, 47, 1.0e-5).unwrap();
+        let input = Tensor::random([1, 3, 16], 53, -0.5, 0.5).unwrap();
+        let expected = block.forward(&input).unwrap();
+        let (actual, trace) = block.forward_traced(&input).unwrap();
+        for (left, right) in actual.data().iter().zip(expected.data()) {
+            assert!((left - right).abs() < 1.0e-6);
+        }
+        assert_eq!(trace.attention.len(), 4);
+        assert_eq!(trace.mlp.top_neurons.len(), 8);
+    }
+
+    #[test]
     fn legacy_block_keeps_legacy_architecture() {
         let block = TransformerBlock::new(16, 4, 24, 31, 1.0e-5).unwrap();
         assert!(!block.uses_gqa());
