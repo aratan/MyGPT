@@ -1402,3 +1402,45 @@ impl GPT {
 fn component_seed(seed: u32, component: usize) -> u32 {
     seed.wrapping_add(6u32.wrapping_mul(component as u32 + 1))
 }
+
+
+#[cfg(test)]
+mod gqa_swiglu_gpt_tests {
+    use super::*;
+    use crate::adamw::{gradient_global_norm, AdamW, AdamWConfig};
+
+    #[test]
+    fn gqa_swiglu_gpt_runs_forward_backward_and_adamw_step() {
+        let mut model = GPT::new_gqa_swiglu(16, 8, 4, 2, 1, 12, 8, 101, 1.0e-5).unwrap();
+        let logits = model.forward(&[1, 2, 3], 1, 3).unwrap();
+        assert_eq!(logits.shape(), [1, 3, 16]);
+        assert_eq!(model.parameter_count_refs(), 16);
+        for index in 0..model.parameter_count_refs() {
+            let (parameter, gradient) = model.parameter(index).expect("canonical parameter");
+            assert_eq!(parameter.shape(), gradient.shape());
+            assert!(model.parameter_spec(index).is_some());
+        }
+
+        let loss = model.backward(&[1, 2, 3], 1, 3, &[2, 3, 4], &[1, 1, 1]).unwrap();
+        assert!(loss.is_finite());
+        assert!(gradient_global_norm(&model).unwrap() > 0.0);
+
+        let before: Vec<Vec<f32>> = (0..model.parameter_count_refs())
+            .map(|index| model.parameter(index).unwrap().0.data().to_vec())
+            .collect();
+        let mut optimizer = AdamW::new(&model, AdamWConfig::default()).unwrap();
+        optimizer.step(&mut model).unwrap();
+        assert_eq!(optimizer.parameter_count(), model.parameter_count_refs());
+        for (index, previous) in before.iter().enumerate() {
+            let current = model.parameter(index).unwrap().0.data();
+            assert!(current.iter().zip(previous).any(|(a, b)| a != b),
+                "AdamW did not update parameter {index}");
+        }
+    }
+
+    #[test]
+    fn gqa_swiglu_gpt_refuses_legacy_checkpoint_encoding() {
+        let model = GPT::new_gqa_swiglu(16, 8, 4, 2, 1, 12, 8, 103, 1.0e-5).unwrap();
+        assert!(model.to_bytes().is_err());
+    }
+}
