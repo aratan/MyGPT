@@ -69,3 +69,38 @@ Do not modify the Prelude/Core/Coda topology as part of this work. Do not start 
 - Unit tests cover parameter routing, rectangular/square Newton–Schulz matrices, a hybrid training step and optimizer-state round-trip.
 - Important limitation: this is an optimizer API, not yet wired to `gpt_train`'s `--optimizer` selection or the CUDA trainer. Existing CLI training continues to use AdamW. CPU CI must pass before integrating the CLI; CUDA remains last.
 - Memory accounting: Muon retains one momentum buffer per selected matrix instead of AdamW's two moment buffers. This reduces persistent optimizer-state memory for those matrices, not model/gradient/activation memory. Newton–Schulz uses temporary matrix buffers, so peak step memory and runtime must be benchmarked before claiming an end-to-end memory reduction.
+
+
+## Estado consolidado — auditoría 2026-12-09
+
+### Implementado en esta rama
+
+- Primitivas CPU de GQA/MQA y SwiGLU, con backward manual.
+- TransformerBlock y GPT::new_gqa_swiglu pueden construir y ejecutar el bloque nuevo en CPU; el camino legacy MHA+GELU sigue disponible.
+- El backward GPT despacha por tipo de bloque y acumula gradientes sobre bloques físicos compartidos por Prelude/Core/Coda.
+- La generación incremental dispone de caché GQA compacta; existe test de paridad full-sequence/cached.
+- El inventario diferencia bloques legacy (10 tensores) y GQA/SwiGLU (11); AdamW acepta inventario dinámico y máscara.
+- MuonAdamW existe como API CPU, con routing selectivo, momentum, Nesterov opcional, Newton–Schulz y serialización propia.
+- CI del commit 95d5f677a89ef0f9baa8ecb5d8877330e9dc3abe terminó en success (workflow run #339).
+
+### Pendiente real; no marcar como integrado
+
+1. CLI de arquitectura: gpt_train todavía construye el modelo legacy; no expone configuración GQA/MQA/SwiGLU ni persiste esas opciones.
+2. CLI de optimizador: gpt_train sigue tipado directamente a AdamW. MuonAdamW aún no se selecciona mediante --optimizer ni participa en el bucle de entrenamiento.
+3. Checkpoint de modelo: el formato GPT actual no serializa de forma versionada el descriptor GQA/SwiGLU y sus tensores. La ruta legacy debe seguir rechazando una arquitectura nueva; no convertirla silenciosamente.
+4. Bundle de entrenamiento: el bundle transaccional contiene bytes del modelo y bytes AdamW. Falta un discriminador/versionado del optimizador híbrido para reanudar Muon+AdamW sin pérdida de estado.
+5. Trazas: el forward trazado de GQA/SwiGLU todavía no está implementado.
+6. CUDA GQA/SwiGLU: el backend CUDA sigue siendo legacy MHA/GELU; falta portar forward/backward, acumulación de gradientes, caché y serialización/reanudación CUDA. No habilitar el nuevo modelo en CUDA ni permitir fallback silencioso.
+7. Benchmark: faltan medidas comparables de parámetros, KV cache, throughput, memoria persistente/pico y calidad con dataset y presupuesto fijos.
+
+### Decisiones de seguridad de entrenamiento
+
+- Hasta resolver los puntos 1–4, GQA/SwiGLU y MuonAdamW son APIs CPU experimentales, no una ruta completa de entrenamiento reanudable.
+- Muon reduce el estado persistente del optimizador en las matrices asignadas (un buffer de momentum frente a dos momentos AdamW). No reduce pesos, gradientes ni activaciones; Newton–Schulz requiere temporales. No se afirma reducción de RAM/VRAM pico sin benchmark.
+- El paso híbrido actual aplica AdamW antes de Muon. Si Muon falla después de modificar AdamW, el paso puede quedar parcialmente aplicado. Antes de entrenamientos prolongados debe hacerse atómico/prevalidado o revertible.
+- No se cambia el default legacy ni el formato de checkpoints existentes hasta completar pruebas de migración.
+- La validación física RTX 4060 permanece en issue #2 y al final.
+
+### GDN + QSA
+
+No se han encontrado referencias GDN, Gated DeltaNet ni QSA en el código indexado ni en las issues/PR abiertas consultadas. No se puede afirmar que esta rama implemente esa arquitectura ni que GQA sea su sustituto. QSA no está definido en el repositorio y no se expandirá por conjetura. Antes de consolidar la atención definitiva hay que recuperar la especificación original o documentar una nueva decisión explícita, con coste/beneficio y pruebas.
