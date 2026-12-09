@@ -1,6 +1,6 @@
 # GQA/SwiGLU integration contract
 
-Status: partial block-level implementation on PR #40. GPT-level training/inference, dynamic parameter inventory, AdamW and checkpoint migration are still pending.
+Status: GPT-level CPU training, parameter inventory, AdamW updates and incremental GQA inference are now wired on PR #40. Versioned GQA/SwiGLU checkpoint persistence and trace support remain pending; legacy checkpoints are preserved and lossy serialization is rejected.
 
 ## Verified baseline
 
@@ -10,7 +10,7 @@ At the current PR head:
 - `src/swiglu.rs` contains an independent CPU SwiGLU primitive with trainable `gate`, `up`, and `down` matrices.
 - `src/transformer.rs` now has an explicit `new_gqa_swiglu` block constructor, CPU GQA+SwiGLU forward, and a separate `forward_cached_gqa` path. Legacy constructors remain MHA+GELU. Traced forward and block serialization deliberately reject GQA/SwiGLU until their formats are versioned.
 - `src/backprop.rs` now has block-level GQA+SwiGLU backward and a recurrent-gradient accumulation helper. The legacy `TransformerBlockGradients` and `GPTGradients::tensors{,_mut}` still assume ten legacy parameter tensors per block.
-- `src/gpt.rs` explicitly rejects GQA/SwiGLU blocks at model validation while the fixed gradient/optimizer/checkpoint inventories remain. This prevents silent use of legacy gradients, KV caches, or serialization with the new architecture.
+- `src/gpt.rs` now exposes `GPT::new_gqa_swiglu`, routes forward/backward through the block architecture, enumerates 11 tensors for GQA+SwiGLU blocks and 10 for legacy blocks, and uses compact GQA KV caches for incremental inference. The legacy checkpoint writer explicitly rejects GQA/SwiGLU until the new format is implemented.
 - `src/gpt.rs` has `BLOCK_PARAMETERS = 10`; parameter enumeration, mutable access, specs, and validation rely on fixed slot indices. Loop-topology tests also refer to those indices.
 - `src/adamw.rs` is already tensor-list driven through GPT's parameter accessors. It should not need a second optimizer; it needs a stable, architecture-aware parameter enumeration.
 - Block serialization in `src/transformer.rs` is version 1 and stores fixed MHA/GELU tensors. GPT serialization is also versioned separately in `src/gpt.rs`.
@@ -19,8 +19,8 @@ At the current PR head:
 
 1. Replace the current optional block-level GQA/SwiGLU paths with a canonical architecture descriptor and eliminate unused legacy tensors from new blocks. Keep the existing constructor and legacy model loading mapped to MHA + GELU.
 2. Keep the shared forward contract: pre-norm, attention, residual, pre-norm, feed-forward, residual. The block-level CPU path now dispatches attention and feed-forward while sharing residual/norm logic.
-3. Finish architecture-aware gradient storage in GPT. Block-level backward and accumulation now exist, but zeroing, scaling, clipping, finite checks, and GPT-wide accumulation still use the legacy inventory.
-4. Replace the fixed ten-slot GPT parameter indexing with one canonical per-block tensor inventory. Parameter name, tensor reference, gradient reference, and weight-decay policy must come from the same ordering. Preserve the existing public accessors where practical, but do not keep a second hard-coded index table.
+3. GPT now stores architecture-specific gradients and its optimizer-facing parameter API follows the per-block architecture. Generic gradient scaling/clipping includes the architecture-specific gradient tensors.
+4. GPT parameter accessors now enumerate ten legacy tensors or eleven GQA/SwiGLU tensors per block. Keep parameter names, references, gradient references and decay flags in sync as the inventory evolves.
 5. Cached forward must use the matching cache type/configuration. GQA cache shape is based on KV heads, not query heads. A cache created for another architecture/configuration must fail explicitly.
 6. Version block/model serialization. Legacy v1 data must load as its original MHA + GELU architecture. New formats must store architecture kind and dimensions before tensors, validate all tensor shapes and payload length, and never reinterpret old fc1/fc2 weights as SwiGLU.
 7. AdamW state compatibility must be explicit. A state whose parameter inventory differs in count, order, or shape must be rejected; no silent positional remapping.
@@ -48,3 +48,14 @@ Do not modify the Prelude/Core/Coda topology as part of this work. Do not start 
 - Added tests for full/cached forward parity and finite block gradients. Primitive-level finite-difference tests remain in the GQA and SwiGLU modules.
 - Added an explicit GPT validation guard: the new block architecture cannot be used through GPT until parameter enumeration, optimizer state and model serialization are migrated. This is intentional fail-closed behavior, not a claim of completed GPT integration.
 - CI passed for commit `23c34a40f01344ff19881d8358e7582485543354`. Later backward/GPT changes are under CI at the current PR head; see the PR checks before treating them as validated.
+
+
+## Latest GPT-level implementation
+
+- `GPT::new_gqa_swiglu` constructs a complete GPT with GQA/MQA and SwiGLU blocks.
+- GPT forward and training backward dispatch by block architecture; gradients accumulate across Prelude/Core/Coda reuse through the same block-level accumulator.
+- The optimizer-facing inventory exposes 11 tensors per GQA/SwiGLU block (four LayerNorm, four attention, three SwiGLU), while legacy MHA/GELU blocks retain their 10-tensor layout.
+- AdamW consumes the dynamic inventory without a separate optimizer implementation.
+- GPT incremental generation now uses a per-layer cache enum and compact KV storage for GQA.
+- Tests cover forward, backward, finite gradients, all-parameter AdamW updates, full-vs-incremental cache parity, and explicit refusal to serialize a new architecture using the legacy checkpoint layout.
+- Remaining: versioned model/checkpoint format for GQA/SwiGLU, optimizer-state inventory fingerprinting, architecture-aware traces, and CPU benchmark coverage. CUDA remains deferred.
