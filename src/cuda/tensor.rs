@@ -1424,6 +1424,67 @@ mod attention_tests {
 }
 
 #[cfg(test)]
+mod gqa_activation_tests {
+    use super::*;
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn gqa_head_expansion_and_gradient_reduction_match_cpu_mapping_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).unwrap();
+        let data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let input = backend
+            .upload(&Tensor::new([1, 2, 2, 2], data.clone()).unwrap())
+            .unwrap();
+        let expanded = backend.expand_kv_heads(&input, 4).unwrap();
+        assert_eq!(expanded.shape(), [1, 4, 2, 2]);
+        let expanded_host = backend.to_host(&expanded).unwrap();
+        backend.synchronize().unwrap();
+        let expected = vec![
+            1.0, 2.0, 3.0, 4.0,
+            1.0, 2.0, 3.0, 4.0,
+            5.0, 6.0, 7.0, 8.0,
+            5.0, 6.0, 7.0, 8.0,
+        ];
+        assert_eq!(expanded_host.data(), expected);
+
+        let reduced = backend.reduce_kv_heads(&expanded, 2).unwrap();
+        let reduced_host = backend.to_host(&reduced).unwrap();
+        backend.synchronize().unwrap();
+        for (got, original) in reduced_host.data().iter().zip(data.iter()) {
+            assert!((got - original * 2.0).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn silu_and_backward_match_cpu_reference_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).unwrap();
+        let values = vec![-3.0, -1.0, 0.0, 0.5, 2.0];
+        let gradients = vec![0.5, 1.0, -0.5, 2.0, 1.5];
+        let input = backend.upload(&Tensor::new([5], values.clone()).unwrap()).unwrap();
+        let gradient = backend.upload(&Tensor::new([5], gradients.clone()).unwrap()).unwrap();
+        let actual = backend.to_host(&backend.silu(&input).unwrap()).unwrap();
+        let backward = backend.to_host(&backend.silu_backward(&input, &gradient).unwrap()).unwrap();
+        backend.synchronize().unwrap();
+
+        for i in 0..values.len() {
+            let sigmoid = 1.0 / (1.0 + (-values[i]).exp());
+            let expected = values[i] * sigmoid;
+            let expected_gradient = gradients[i] * sigmoid * (1.0 + values[i] * (1.0 - sigmoid));
+            assert!((actual.data()[i] - expected).abs() < 1.0e-5);
+            assert!((backward.data()[i] - expected_gradient).abs() < 1.0e-5);
+        }
+    }
+}
+
+#[cfg(test)]
 mod precision_tests {
     use super::*;
 
