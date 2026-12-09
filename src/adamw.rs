@@ -420,3 +420,32 @@ pub fn clip_gradients(model: &mut GPT, max_norm: f64) -> Result<f64> {
     }
     Ok(norm)
 }
+
+
+#[cfg(test)]
+mod atomic_step_tests {
+    use super::*;
+    use crate::gpt::GPT;
+
+    #[test]
+    fn overflow_rejects_adamw_step_without_mutating_parameters_or_moments() {
+        let mut model = GPT::new(16, 8, 2, 1, 12, 8, 41, 1.0e-5).unwrap();
+        model.backward(&[1, 2, 3], 1, 3, &[2, 3, 4], &[1, 1, 1]).unwrap();
+        let config = AdamWConfig {
+            learning_rate: f32::MAX,
+            ..AdamWConfig::default()
+        };
+        let mut optimizer = AdamW::new(&model, config).unwrap();
+        let before_state = optimizer.to_bytes().unwrap();
+        let before_parameters: Vec<Vec<f32>> = (0..model.parameter_count_refs())
+            .map(|index| model.parameter(index).unwrap().0.data().to_vec())
+            .collect();
+
+        assert!(optimizer.step(&mut model).is_err());
+        assert_eq!(optimizer.step_count(), 0);
+        assert_eq!(optimizer.to_bytes().unwrap(), before_state);
+        for (index, previous) in before_parameters.iter().enumerate() {
+            assert_eq!(model.parameter(index).unwrap().0.data(), previous.as_slice());
+        }
+    }
+}
