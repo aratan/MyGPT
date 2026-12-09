@@ -11,7 +11,7 @@ At the current PR head:
 - `src/transformer.rs` has an explicit `new_gqa_swiglu` block constructor, CPU GQA+SwiGLU forward, and a separate `forward_cached_gqa` path. Legacy constructors remain MHA+GELU. Traced forward and block serialization deliberately reject GQA/SwiGLU until their formats are versioned.
 - `src/backprop.rs` has block-level GQA+SwiGLU backward and recurrent-gradient accumulation.
 - `src/gpt.rs` exposes `GPT::new_gqa_swiglu`, routes forward/backward through the block architecture, enumerates 11 tensors for GQA+SwiGLU blocks and 10 for legacy blocks, and uses compact GQA KV caches for incremental inference. The legacy checkpoint writer explicitly rejects GQA/SwiGLU.
-- `src/adamw.rs` supports an active-parameter mask, so a hybrid optimizer can delegate disjoint parameter groups without applying two updates to the same tensor.
+- `src/adamw.rs` supports an active-parameter mask, so a hybrid optimizer can delegate disjoint parameter groups without applying two updates to the same tensor. AdamW checkpoint v3 also stores the canonical parameter name and shape per slot; v1/v2 remain readable, while v3 rejects identity/shape mismatches.
 - `src/muon.rs` provides CPU MuonAdamW with selective matrix routing, momentum/Nesterov, Newton–Schulz, and serialized optimizer state.
 
 ## Required integration shape
@@ -54,8 +54,9 @@ CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture 
 
 ## Current PR #40 status — 2026-12-09
 
-- Last code snapshot validated: `a0ba87d507fbf1845fb57e83390d5ae1e6ea6bfb` (CI run #351: **success**; JSONL formatting, Clippy, tests and Release compilation passed).
-- Documentation-only follow-up commit: `cb6f6a2a4a334da01375ab3fe8ab03c308705b3d`; CI run #352 was still running when this status was recorded.
+- Baseline code snapshot `a0ba87d507fbf1845fb57e83390d5ae1e6ea6bfb`: CI run #351 **success**.
+- Documentation follow-up `cb6f6a2a4a334da01375ab3fe8ab03c308705b3d`: CI run #352 **success** for format, Clippy, tests and Release; the optional benchmark step was skipped.
+- AdamW v3 implementation commit `d465a3757c0685df709d92c3213cf8be1aafa0b3` and regression-test commit `12903478a0792d5ead9d168f89a9fed39dc85772` are newer than run #352; their CI status has not yet been confirmed.
 - The workflow's “Benchmark CPU Looped Transformer” step was **skipped**. It is not counted as a benchmark result for this PR.
 - CI validates the current Rust/CPU state, not the still-pending CLI, versioned model checkpoint, hybrid bundle, trace or CUDA integration.
 
@@ -65,4 +66,5 @@ CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture 
 - Added GPT-level construction, dynamic parameter inventory, backward dispatch and incremental inference.
 - Added AdamW parameter masking and the CPU MuonAdamW API with disjoint routing and a prepared/validated hybrid update.
 - Added documentation for architecture integration, optimizer state and the unresolved attention decision.
-- The remaining implementation must be coordinated across `gpt_train`, model serialization, optimizer-state fingerprints and the transactional bundle. Do not patch only the CLI or serialize the new architecture using the legacy format.
+- Added AdamW v3 parameter identity/shape fingerprints, preserving v1/v2 readers, plus a regression test for same-count/different-shape models.
+- Remaining implementation is coordinated across `gpt_train`, architecture-aware model serialization, hybrid bundle persistence and end-to-end resume. Do not patch only the CLI or serialize the new architecture using the legacy format.
