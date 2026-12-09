@@ -1556,4 +1556,27 @@ mod gqa_swiglu_gpt_tests {
         assert!(!restored.blocks()[0].uses_swiglu());
         assert_eq!(restored.to_bytes().unwrap(), bytes);
     }
+
+    #[test]
+    fn legacy_gpt_v1_and_v2_checkpoint_layouts_remain_readable() {
+        let model = GPT::new(16, 8, 2, 1, 12, 8, 109, 1.0e-5).unwrap();
+        let current = model.to_bytes().unwrap();
+
+        // v2 contains Prelude/Core/Coda metadata but predates the v3
+        // architecture marker and KV-head count.
+        let mut v2 = current.clone();
+        v2.drain(88..100);
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let restored_v2 = GPT::from_bytes(&v2).unwrap();
+        assert!(!restored_v2.blocks()[0].uses_gqa());
+        assert!(!restored_v2.blocks()[0].uses_swiglu());
+
+        // v1 predates the loop-topology metadata as well.
+        let mut v1 = v2;
+        v1.drain(64..88);
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let restored_v1 = GPT::from_bytes(&v1).unwrap();
+        assert!(!restored_v1.blocks()[0].uses_gqa());
+        assert!(!restored_v1.blocks()[0].uses_swiglu());
+    }
 }
