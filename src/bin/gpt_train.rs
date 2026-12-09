@@ -236,7 +236,16 @@ impl TrainOptimizer {
     fn step(&mut self, model: &mut GPT) -> Result<()> { match self { Self::AdamW(v) => v.step(model), Self::Muon(v) => v.step(model) } }
     fn step_count(&self) -> usize { match self { Self::AdamW(v) => v.step_count(), Self::Muon(v) => v.step_count() } }
     fn config(&self) -> AdamWConfig { match self { Self::AdamW(v) => *v.config(), Self::Muon(v) => v.config().adamw } }
-    fn set_learning_rate(&mut self, lr: f32) -> Result<()> { match self { Self::AdamW(v) => v.set_learning_rate(lr), Self::Muon(v) => v.set_learning_rates(v.config().muon_learning_rate, lr) } }
+    fn set_learning_rate(&mut self, lr: f32) -> Result<()> {
+        match self {
+            Self::AdamW(value) => value.set_learning_rate(lr),
+            Self::Muon(value) => {
+                let current_adamw_lr = value.config().adamw.learning_rate;
+                let scaled_muon_lr = value.config().muon_learning_rate * (lr / current_adamw_lr);
+                value.set_learning_rates(scaled_muon_lr, lr)
+            }
+        }
+    }
     fn to_bytes(&self) -> Result<Vec<u8>> { match self { Self::AdamW(v) => v.to_bytes(), Self::Muon(v) => v.to_bytes() } }
     fn from_bytes(data: &[u8], model: &GPT) -> Result<Self> {
         if data.starts_with(b"MINIMUON") { Ok(Self::Muon(MuonAdamW::from_bytes(data, model)?)) }
@@ -769,6 +778,9 @@ fn run() -> Result<()> {
 
     let optimizer_type = cli::value(&args, "--optimizer-type", "adamw")?;
     if !matches!(optimizer_type.as_str(), "adamw" | "muon-adamw") { return Err(Error::new("--optimizer-type debe ser adamw o muon-adamw")); }
+    if optimizer_type == "adamw" && (cli::has(&args, "--muon-lr") || cli::has(&args, "--muon-momentum") || cli::has(&args, "--muon-ns-steps")) {
+        return Err(Error::new("Los parámetros --muon-* requieren --optimizer-type muon-adamw"));
+    }
     let mut optimizer = if is_resume {
         if let Some(bundle) = &resume_bundle {
             let restored = TrainOptimizer::from_bytes(bundle.optimizer(), &model)?;
