@@ -45,13 +45,13 @@ At the current PR head:
 - Muon retains one momentum buffer per selected matrix instead of AdamW's two moments. This reduces persistent optimizer state only for those matrices. It does not reduce weights, gradients or activations; Newton–Schulz uses temporary buffers. Do not claim a global RAM/VRAM reduction without peak-memory and runtime benchmarks.
 - A hybrid checkpoint stores both AdamW moments and Muon momentum in the existing checksummed bundle optimizer section. Payload magic distinguishes `MINIADAM` and `MINIMUON`; the CLI detects the type on resume and refuses Muon recovery from the AdamW-only legacy mirror. The separate optimizer mirror is now a copy of the complete optimizer payload, not a substitute for the bundle.
 
-## Attention decision: GDN + QSA
+## Attention decision: GQA/MQA vs historical GDN + QSA
 
-The user's earlier project context identifies GDN as **Gated DeltaNet**, a recurrent/linear attention family with gated forgetting and state updates. The exact equations, head/state configuration and implementation contract have not been recovered. **QSA remains undefined**: no confirmed expansion, variant or equations are available. GDN and GQA are not synonyms or equivalent variants. Do not replace the historical GDN+QSA direction with GQA or change defaults by assumption. Recover the original QSA specification or document an explicit new decision with equations, state/cache semantics, complexity, and comparative tests.
+On 2026-12-09 the user explicitly requested MQA or GQA attention and SwiGLU MLP for this implementation; this PR implements that explicit direction. The older project note about GDN + QSA is not sufficiently specified: GDN was identified as Gated DeltaNet, but QSA has no confirmed expansion/equations or state/cache contract. This PR does not silently combine GDN with GQA. If GDN+QSA is still desired, it requires a separate architecture decision and comparative design before implementation.
 
 ## CUDA and hardware
 
-CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon on CUDA; do not enable either or allow silent fallback. Port only after CPU, optimizer, checkpoint and resume gates pass, reusing existing runtime and kernels. Physical RTX 4060 validation remains last in issue #2.
+CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU on new runs and resumed checkpoints, and `CudaTransformerBlock::from_cpu_with_precision` rejects advanced blocks directly; no MHA/GELU fallback is permitted. Muon is rejected by the CUDA trainer. Port only after CPU, optimizer, checkpoint and resume gates pass, reusing existing runtime and kernels. Physical RTX 4060 validation remains last in issue #2.
 
 ## Current PR #40 status — 2026-12-09
 
@@ -65,10 +65,12 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon
 - Run #48320420380 (CI #389) passed Clippy, tests, release build and the expanded benchmark. Same-run medians: legacy TTC 3.111 ms/forward (10,285 tokens/s), Prelude/Core/Coda legacy 3.115 ms (10,272 tokens/s), GQA+SwiGLU Prelude/Core/Coda 3.245 ms (9,860 tokens/s). This is synthetic forward throughput on a GitHub runner, not a local RTX or full training benchmark.
 - Footprint for this GQA+SwiGLU fixture (batch=1, 4 physical layers, KV capacity 64): 185,472 active trainable parameters; model checkpoint 741,988 bytes; KV cache capacity 65,536 bytes; serialized AdamW state 1,486,576 bytes; serialized MuonAdamW state 1,028,202 bytes (~30.8% smaller optimizer payload). This compares serialized persistent optimizer state only; it does not measure allocator peak, gradients, activations, Newton–Schulz scratch or total process RAM.
 - CI #391 added synthetic CPU training-step timings on the same GQA+SwiGLU fixture (cycles=5, 15 measured steps): AdamW median 46.888 ms/step (682.5 tokens/s), loss 5.54143→4.75661; MuonAdamW median 118.870 ms/step (269.2 tokens/s), loss 5.54143→4.61582. Muon was ~2.54× slower on this CPU runner while using ~30.8% less serialized optimizer state. The tiny synthetic loss movement is not a quality benchmark; keep Muon opt-in until real-corpus training benchmarks justify it.
+- CI #398 repeated the expanded benchmark after eliminating duplicate legacy tensors: forward medians 1.654 ms (legacy TTC), 1.717 ms (P/C/C legacy), 1.777 ms (GQA+SwiGLU P/C/C); synthetic training medians 34.899 ms/step (AdamW) and 81.846 ms/step (MuonAdamW), ~2.35× slower for Muon on that runner. Loss changed 5.54143→4.75661 (AdamW) and 5.54143→4.61582 (Muon); these are tiny synthetic batches, not quality evidence.
 
 ## Implementation log
 
 - Added block-level GQA/MQA + SwiGLU forward, compact GQA cache and architecture-aware backward.
+- Removed unused MHA/GELU parameter allocations from GQA/SwiGLU blocks: legacy attention and FC compatibility slots are metadata-only/empty. The benchmark fixture avoids 512 KiB of duplicate legacy tensors across four layers. CUDA block conversion now explicitly rejects advanced blocks.
 - Added GPT-level construction, dynamic parameter inventory, backward dispatch and incremental inference.
 - Added AdamW parameter masking and the CPU MuonAdamW API with disjoint routing and a prepared/validated hybrid update.
 - Added documentation for architecture integration, optimizer state and the unresolved attention decision.
