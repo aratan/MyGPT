@@ -464,6 +464,9 @@ pub fn transformer_block_backward(
     input: &Tensor,
     output_gradient: &Tensor,
 ) -> Result<TransformerBlockBackwardResult> {
+    if block.uses_gqa() || block.uses_swiglu() {
+        return Err(Error::new("GQA/SwiGLU backward requires the architecture-aware GPT gradient inventory"));
+    }
     if input.rank() != 3
         || input.shape()[2] != block.embedding_dim()
         || output_gradient.shape() != input.shape()
