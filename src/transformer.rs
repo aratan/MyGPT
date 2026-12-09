@@ -396,13 +396,43 @@ impl TransformerBlock {
         }
         if self.fc1_weights.shape() != [dimension, self.mlp_hidden_dim]
             || self.fc2_weights.shape() != [self.mlp_hidden_dim, dimension]
-            || self.gqa_attention.as_ref().is_some_and(|a| a.embedding_dim() != dimension || a.num_query_heads() != self.num_heads())
-            || self.swiglu.as_ref().is_some_and(|m| m.input_dim() != dimension || m.hidden_dim() != self.mlp_hidden_dim)
+            || self.gqa_attention.as_ref().map_or(false, |a| a.embedding_dim() != dimension || a.num_query_heads() != self.num_heads())
+            || self.swiglu.as_ref().map_or(false, |m| m.input_dim() != dimension || m.hidden_dim() != self.mlp_hidden_dim)
         {
             return Err(Error::new(
                 "Transformer Block parameters have incompatible shapes",
             ));
         }
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod architecture_tests {
+    use super::*;
+
+    #[test]
+    fn gqa_swiglu_block_forward_and_cached_forward_match() {
+        let block = TransformerBlock::new_gqa_swiglu(16, 4, 2, 24, 31, 1.0e-5).unwrap();
+        let input = Tensor::random([1, 4, 16], 41, -0.5, 0.5).unwrap();
+        let expected = block.forward(&input).unwrap();
+        assert_eq!(expected.shape(), [1, 4, 16]);
+        assert!(expected.data().iter().all(|value| value.is_finite()));
+
+        let mut cache = block.gqa_attention().unwrap().new_kv_cache(1, 4).unwrap();
+        let actual = block.forward_cached_gqa(&input, &mut cache).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+        for (left, right) in actual.data().iter().zip(expected.data()) {
+            assert!((left - right).abs() < 1.0e-5, "cached {left} != full {right}");
+        }
+        assert_eq!(cache.len(), 4);
+    }
+
+    #[test]
+    fn legacy_block_keeps_legacy_architecture() {
+        let block = TransformerBlock::new(16, 4, 24, 31, 1.0e-5).unwrap();
+        assert!(!block.uses_gqa());
+        assert!(!block.uses_swiglu());
     }
 }
