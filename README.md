@@ -818,3 +818,8 @@ Se comprobó además:
 ## 13. Licencia
 
 Distribuido bajo la licencia MIT. Consulta [LICENSE](LICENSE).
+
+
+## Estado de integración de atención y optimizador
+
+La rama experimental GQA/MQA + SwiGLU y el optimizador híbrido Muon+AdamW están documentados en [GQA-SWIGLU-INTEGRATION.md](docs/GQA-SWIGLU-INTEGRATION.md) y [MUON-ADAMW.md](docs/MUON-ADAMW.md). La decisión histórica GDN + QSA sigue sin poder verificarse en el repositorio; consulta [ATTENTION-ARCHITECTURE-STATUS.md](docs/ATTENTION-ARCHITECTURE-STATUS.md). Estas rutas todavía no constituyen una configuración completa y reanudable de entrenamiento: CLI, checkpoint versionado, bundle híbrido, trazas y/o CUDA siguen pendientes. El entrenamiento legacy no cambia de arquitectura ni de optimizador por defecto. La aceptación física RTX 4060 continúa en issue #2.
