@@ -233,6 +233,34 @@ impl GPT {
         Ok(model)
     }
 
+    /// Construye un GPT con GQA/MQA y SwiGLU en todos sus bloques.
+    /// Los modelos legacy continúan creándose con `new` (MHA+GELU).
+    pub fn new_gqa_swiglu(
+        vocab_size: usize, embedding_dim: usize, num_query_heads: usize,
+        num_kv_heads: usize, num_layers: usize, mlp_hidden_dim: usize,
+        max_seq_len: usize, seed: u32, epsilon: f32,
+    ) -> Result<Self> {
+        if num_layers == 0 { return Err(Error::new("num_layers must be greater than zero")); }
+        let embedding = Embedding::new(vocab_size, embedding_dim, max_seq_len, seed)?;
+        let final_norm = LayerNorm::new(embedding_dim, epsilon)?;
+        let output_weights = Tensor::random(
+            [embedding_dim, vocab_size], component_seed(seed, num_layers),
+            -INITIALIZATION_SCALE, INITIALIZATION_SCALE,
+        )?;
+        let mut blocks = Vec::with_capacity(num_layers);
+        for layer in 0..num_layers {
+            blocks.push(TransformerBlock::new_gqa_swiglu(
+                embedding_dim, num_query_heads, num_kv_heads, mlp_hidden_dim,
+                component_seed(seed, layer), epsilon,
+            )?);
+        }
+        let gradients = GPTGradients::zeros(&embedding, &blocks, &final_norm, &output_weights);
+        let topology = LoopedTopology::legacy(num_layers)?;
+        let model = Self { embedding, blocks, final_norm, output_weights, gradients, topology };
+        model.validate_parameters()?;
+        Ok(model)
+    }
+
     pub fn forward(&self, token_ids: &[u32], batch_size: usize, seq_len: usize) -> Result<Tensor> {
         self.validate_parameters()?;
         let features = self.forward_features(token_ids, batch_size, seq_len)?;
@@ -1347,9 +1375,6 @@ impl GPT {
     }
 
     fn validate_parameters(&self) -> Result<()> {
-        if self.blocks.iter().any(|block| block.uses_gqa() || block.uses_swiglu()) {
-            return Err(Error::new("GPT-level GQA/SwiGLU is not enabled until the dynamic gradient, optimizer and checkpoint inventories are integrated"));
-        }
         let vocab_size = self.embedding.vocab_size();
         let embedding_dim = self.embedding.embedding_dim();
         if self.blocks.is_empty()
