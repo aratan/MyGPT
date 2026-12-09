@@ -1525,8 +1525,35 @@ mod gqa_swiglu_gpt_tests {
     }
 
     #[test]
-    fn gqa_swiglu_gpt_refuses_legacy_checkpoint_encoding() {
+    fn gqa_swiglu_gpt_checkpoint_round_trip_preserves_architecture_and_weights() {
         let model = GPT::new_gqa_swiglu(16, 8, 4, 2, 1, 12, 8, 103, 1.0e-5).unwrap();
-        assert!(model.to_bytes().is_err());
+        let expected = model.forward(&[1, 2, 3], 1, 3).unwrap();
+        let bytes = model.to_bytes().unwrap();
+        let restored = GPT::from_bytes(&bytes).unwrap();
+        assert!(restored.blocks()[0].uses_gqa());
+        assert!(restored.blocks()[0].uses_swiglu());
+        assert_eq!(restored.blocks()[0].gqa_attention().unwrap().num_kv_heads(), 2);
+        assert_eq!(restored.parameter_count_refs(), model.parameter_count_refs());
+        for index in 0..model.parameter_count_refs() {
+            let (left, _) = model.parameter(index).unwrap();
+            let (right, _) = restored.parameter(index).unwrap();
+            assert_eq!(left.shape(), right.shape());
+            assert_eq!(left.data(), right.data());
+        }
+        let actual = restored.forward(&[1, 2, 3], 1, 3).unwrap();
+        for (left, right) in expected.data().iter().zip(actual.data()) {
+            assert!((left - right).abs() < 1.0e-6);
+        }
+        assert_eq!(restored.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn legacy_gpt_checkpoint_v3_round_trip_remains_mha_gelu() {
+        let model = GPT::new(16, 8, 2, 1, 12, 8, 107, 1.0e-5).unwrap();
+        let bytes = model.to_bytes().unwrap();
+        let restored = GPT::from_bytes(&bytes).unwrap();
+        assert!(!restored.blocks()[0].uses_gqa());
+        assert!(!restored.blocks()[0].uses_swiglu());
+        assert_eq!(restored.to_bytes().unwrap(), bytes);
     }
 }
