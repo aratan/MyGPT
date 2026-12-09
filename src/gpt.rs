@@ -1032,7 +1032,7 @@ impl GPT {
             if architecture == 0 && kv_heads != num_heads {
                 return Err(Error::new("Legacy MHA checkpoint has inconsistent KV head count"));
             }
-            if architecture == 1 && (num_heads % kv_heads != 0 || kv_heads == 0) {
+            if architecture == 1 && (kv_heads == 0 || num_heads % kv_heads != 0) {
                 return Err(Error::new("Invalid GQA checkpoint head configuration"));
             }
             (architecture, kv_heads)
