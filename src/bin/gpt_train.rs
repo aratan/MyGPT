@@ -271,6 +271,11 @@ impl Trainer {
         }
     }
 
+    fn is_muon(&self) -> bool { matches!(self, Self::Muon(_)) }
+    fn is_muon(&self) -> bool {
+        match self { Self::Cpu { optimizer, .. } => optimizer.is_muon(), #[cfg(all(feature = "cuda", target_os = "linux"))] Self::Cuda { .. } => false }
+    }
+
     fn step_count(&self) -> usize {
         match self {
             Self::Cpu { optimizer, .. } => optimizer.step_count(),
@@ -1061,7 +1066,7 @@ fn run() -> Result<()> {
                         let restored_optimizer = TrainOptimizer::from_bytes(bundle.optimizer(), &restored)?;
                         let saved = TrainingState::from_bytes(bundle.state())?;
                         Some((restored, restored_optimizer, Some(saved)))
-                    } else if output.model.exists() && output.optimizer.exists() {
+                    } else if !trainer.is_muon() && output.model.exists() && output.optimizer.exists() {
                         let restored = GPT::load(&output.model)?;
                         let restored_optimizer = TrainOptimizer::AdamW(AdamW::load(&output.optimizer, &restored)?);
                         let saved = load_training_state(&output.state).ok();
@@ -1270,8 +1275,26 @@ fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_looped_topology_args, normalize_resume_path, progress_after_restore};
+    use super::{apply_looped_topology_args, normalize_resume_path, progress_after_restore, TrainOptimizer};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn optimizer_payload_detects_adamw_and_muon_for_resume() {
+        let model = super::GPT::new(16, 8, 2, 4, 16, 8, 7, 1.0e-5).unwrap();
+        let adam = super::AdamW::new(&model, super::AdamWConfig::default()).unwrap();
+        let adam_bytes = adam.to_bytes().unwrap();
+        assert!(matches!(TrainOptimizer::from_bytes(&adam_bytes, &model).unwrap(), TrainOptimizer::AdamW(_)));
+
+        let muon = super::MuonAdamW::new(&model, super::MuonAdamWConfig::default()).unwrap();
+        let muon_bytes = muon.to_bytes().unwrap();
+        assert!(matches!(TrainOptimizer::from_bytes(&muon_bytes, &model).unwrap(), TrainOptimizer::Muon(_)));
+    }
+
+    #[test]
+    fn optimizer_payload_rejects_unknown_type() {
+        let model = super::GPT::new(16, 8, 2, 4, 16, 8, 7, 1.0e-5).unwrap();
+        assert!(TrainOptimizer::from_bytes(b"NOTANOPT", &model).is_err());
+    }
 
     #[test]
     fn resume_accepts_bundle_path_and_normalizes_to_model_path() {
