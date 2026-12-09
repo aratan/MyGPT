@@ -2,6 +2,8 @@
 
 use crate::attention::{AttentionKvCache, CausalSelfAttention};
 use crate::error::{Error, Result};
+use crate::gqa::{GqaAttention, GqaKvCache};
+use crate::swiglu::SwiGlu;
 use crate::layer_norm::LayerNorm;
 use crate::ops::{gelu, linear};
 use crate::serialize::{read_file, BytesWriter};
@@ -21,6 +23,8 @@ pub struct TransformerBlock {
     norm2: LayerNorm,
     fc1_weights: Tensor,
     fc2_weights: Tensor,
+    gqa_attention: Option<GqaAttention>,
+    swiglu: Option<SwiGlu>,
 }
 
 impl TransformerBlock {
@@ -51,8 +55,33 @@ impl TransformerBlock {
                 -INITIALIZATION_SCALE,
                 INITIALIZATION_SCALE,
             )?,
+            gqa_attention: None,
+            swiglu: None,
         })
     }
+
+    /// Construye un bloque con GQA/MQA y SwiGLU. El constructor legacy sigue creando MHA+GELU.
+    pub fn new_gqa_swiglu(
+        embedding_dim: usize,
+        num_query_heads: usize,
+        num_kv_heads: usize,
+        mlp_hidden_dim: usize,
+        seed: u32,
+        epsilon: f32,
+    ) -> Result<Self> {
+        let mut block = Self::new(embedding_dim, num_query_heads, mlp_hidden_dim, seed, epsilon)?;
+        block.gqa_attention = Some(GqaAttention::new(embedding_dim, num_query_heads, num_kv_heads, seed)?);
+        block.swiglu = Some(SwiGlu::new(embedding_dim, mlp_hidden_dim, seed.wrapping_add(8))?);
+        block.validate_parameters()?;
+        Ok(block)
+    }
+
+    pub fn uses_gqa(&self) -> bool { self.gqa_attention.is_some() }
+    pub fn uses_swiglu(&self) -> bool { self.swiglu.is_some() }
+    pub fn gqa_attention(&self) -> Option<&GqaAttention> { self.gqa_attention.as_ref() }
+    pub fn gqa_attention_mut(&mut self) -> Option<&mut GqaAttention> { self.gqa_attention.as_mut() }
+    pub fn swiglu(&self) -> Option<&SwiGlu> { self.swiglu.as_ref() }
+    pub fn swiglu_mut(&mut self) -> Option<&mut SwiGlu> { self.swiglu.as_mut() }
 
     pub fn forward(&self, input: &Tensor) -> Result<Tensor> {
         self.validate_parameters()?;
@@ -63,13 +92,21 @@ impl TransformerBlock {
         }
 
         let normalized_attention = self.norm1.forward(input)?;
-        let attention_output = self.attention.forward(&normalized_attention)?;
+        let attention_output = if let Some(attention) = &self.gqa_attention {
+            attention.forward(&normalized_attention)?.output
+        } else {
+            self.attention.forward(&normalized_attention)?
+        };
         let residual = input.add(&attention_output)?;
 
         let normalized_mlp = self.norm2.forward(&residual)?;
-        let hidden = linear(&normalized_mlp, &self.fc1_weights)?;
-        let activated = gelu(&hidden);
-        let mlp_output = linear(&activated, &self.fc2_weights)?;
+        let mlp_output = if let Some(mlp) = &self.swiglu {
+            mlp.forward(&normalized_mlp)?.output
+        } else {
+            let hidden = linear(&normalized_mlp, &self.fc1_weights)?;
+            let activated = gelu(&hidden);
+            linear(&activated, &self.fc2_weights)?
+        };
         residual.add(&mlp_output)
     }
 
@@ -80,6 +117,9 @@ impl TransformerBlock {
             return Err(Error::new(
                 "Transformer Block input must have shape [batch_size, seq_len, embedding_dim]",
             ));
+        }
+        if self.gqa_attention.is_some() {
+            return Err(Error::new("GQA blocks require forward_cached_gqa and a GQA KV cache"));
         }
         let normalized_attention = self.norm1.forward(input)?;
         let attention_output = self
@@ -93,6 +133,26 @@ impl TransformerBlock {
         residual.add(&mlp_output)
     }
 
+    /// Forward incremental con la caché compacta propia de GQA/MQA.
+    pub fn forward_cached_gqa(&self, input: &Tensor, cache: &mut GqaKvCache) -> Result<Tensor> {
+        self.validate_parameters()?;
+        let attention = self.gqa_attention.as_ref().ok_or_else(|| Error::new("This block is not configured for GQA"))?;
+        if input.rank() != 3 || input.shape()[2] != self.embedding_dim() {
+            return Err(Error::new("Transformer Block input has incompatible shape"));
+        }
+        let normalized_attention = self.norm1.forward(input)?;
+        let attention_output = attention.forward_cached(&normalized_attention, cache)?;
+        let residual = input.add(&attention_output)?;
+        let normalized_mlp = self.norm2.forward(&residual)?;
+        let mlp_output = if let Some(mlp) = &self.swiglu {
+            mlp.forward(&normalized_mlp)?.output
+        } else {
+            let hidden = linear(&normalized_mlp, &self.fc1_weights)?;
+            linear(&gelu(&hidden), &self.fc2_weights)?
+        };
+        residual.add(&mlp_output)
+    }
+
     /// Forward del bloque capturando atención y estadísticas de la MLP.
     pub fn forward_traced(&self, input: &Tensor) -> Result<(Tensor, BlockTrace)> {
         self.validate_parameters()?;
@@ -102,6 +162,9 @@ impl TransformerBlock {
             ));
         }
 
+        if self.gqa_attention.is_some() || self.swiglu.is_some() {
+            return Err(Error::new("Traced forward for GQA/SwiGLU is not implemented yet"));
+        }
         let normalized_attention = self.norm1.forward(input)?;
         let attention = self
             .attention
@@ -176,6 +239,9 @@ impl TransformerBlock {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate_parameters()?;
+        if self.gqa_attention.is_some() || self.swiglu.is_some() {
+            return Err(Error::new("GQA/SwiGLU block serialization is not implemented yet"));
+        }
         let mut writer = BytesWriter::new();
         writer.bytes(FILE_MAGIC);
         writer.u32(FILE_VERSION);
@@ -330,6 +396,8 @@ impl TransformerBlock {
         }
         if self.fc1_weights.shape() != [dimension, self.mlp_hidden_dim]
             || self.fc2_weights.shape() != [self.mlp_hidden_dim, dimension]
+            || self.gqa_attention.as_ref().is_some_and(|a| a.embedding_dim() != dimension || a.num_query_heads() != self.num_heads())
+            || self.swiglu.as_ref().is_some_and(|m| m.input_dim() != dimension || m.hidden_dim() != self.mlp_hidden_dim)
         {
             return Err(Error::new(
                 "Transformer Block parameters have incompatible shapes",
