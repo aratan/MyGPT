@@ -187,7 +187,7 @@ Registro y checkpoints:
   --validation-samples <N>      Secuencias por evaluación (defecto: 16)
   --log-every <N>               Registrar cada N pasos (defecto: 1)
   --output-model <ruta>         Modelo de salida
-  --output-optimizer <ruta>     Estado AdamW de salida
+  --output-optimizer <ruta>     Estado serializado del optimizador
   --output-state <ruta>         Estado de datos de salida
   --optimizer <ruta>             Estado AdamW de entrada (solo checkpoint legacy)
   --optimizer-type <tipo>        adamw (defecto) o muon-adamw
@@ -198,7 +198,7 @@ Registro y checkpoints:
   --help                         Muestra esta ayuda
 
 Los argumentos train/validation deben proporcionarse juntos y no combinarse con --corpus.
-Los checkpoints v2 guardan ambas rutas; los checkpoints v1 mantienen el modo legacy.
+Los bundles guardan modelo, tipo/estado del optimizador y datos; los checkpoints separados legacy siguen siendo compatibles.
 El checkpoint se publica como <model>.ckpt (modelo + AdamW + datos) y luego se
 actualizan los ficheros separados como espejo; al reanudar se prefiere el bundle.
 Los rollbacks restauran el último checkpoint escrito en disco.
@@ -271,7 +271,6 @@ impl Trainer {
         }
     }
 
-    fn is_muon(&self) -> bool { matches!(self, Self::Muon(_)) }
     fn is_muon(&self) -> bool {
         match self { Self::Cpu { optimizer, .. } => optimizer.is_muon(), #[cfg(all(feature = "cuda", target_os = "linux"))] Self::Cuda { .. } => false }
     }
@@ -1257,7 +1256,7 @@ fn run() -> Result<()> {
     let elapsed = start_time.elapsed().as_secs_f64();
     println!("Última training loss: {last_loss:.6}");
     println!("Pasos adicionales completados: {completed}");
-    println!("Paso total de AdamW: {}", trainer.step_count());
+    println!("Paso total del optimizador: {}", trainer.step_count());
     if let Some(monitor) = &monitor {
         println!("Rollbacks del monitor: {}", monitor.rollback_count());
     }
@@ -1268,7 +1267,7 @@ fn run() -> Result<()> {
     );
     println!("Checkpoint final: {}", output.model.display());
     println!("Bundle transaccional: {}", bundle_path(&output.model).display());
-    println!("AdamW: {}", output.optimizer.display());
+    println!("Estado del optimizador: {}", output.optimizer.display());
     println!("Datos: {}", output.state.display());
     Ok(())
 }
