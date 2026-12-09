@@ -1,6 +1,6 @@
 # GQA/SwiGLU integration contract
 
-Status: GPT-level CPU training, parameter inventory, AdamW updates, hybrid Muon+AdamW optimizer API, incremental GQA inference and GPT model checkpoint v3 for uniform GQA+SwiGLU or legacy MHA+GELU are present on PR #40. The command-line trainer still defaults to AdamW; selecting Muon from the training CLI, transactional hybrid resume, trace support and CUDA integration remain pending. The separate TransformerBlock file format remains legacy-only.
+Status: GPT-level CPU training, parameter inventory, AdamW updates, hybrid Muon+AdamW optimizer API, incremental GQA inference and GPT model checkpoint v3 for uniform GQA+SwiGLU or legacy MHA+GELU are present on PR #40. `gpt_train` now exposes `--architecture legacy|gqa-swiglu` and `--num-kv-heads` for new CPU runs; legacy remains the default and resume restores the architecture from the model checkpoint. CUDA explicitly rejects GQA+SwiGLU until its port is complete. Selecting Muon from the training CLI, transactional hybrid resume, architecture-aware traces and CUDA integration remain pending. The separate TransformerBlock file format remains legacy-only.
 
 ## Verified baseline
 
