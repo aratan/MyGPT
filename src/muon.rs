@@ -231,4 +231,20 @@ fn validate_config(c:MuonAdamWConfig)->Result<()> {
         let bytes=opt.to_bytes().unwrap(); let restored=MuonAdamW::from_bytes(&bytes,&model).unwrap();
         assert_eq!(restored.step_count(),1); assert_eq!(restored.muon_parameter_count(),4);
     }
+    #[test] fn rejected_muon_step_leaves_adamw_and_model_unchanged() {
+        let mut model=GPT::new_gqa_swiglu(16,8,4,2,1,12,8,17,1.0e-5).unwrap();
+        let _=model.backward(&[1,2,3],1,3,&[2,3,4],&[1,1,1]).unwrap();
+        let mut opt=MuonAdamW::new(&model,MuonAdamWConfig::default()).unwrap();
+        let before_state=opt.to_bytes().unwrap();
+        let before_parameters:Vec<Vec<f32>>=(0..model.parameter_count_refs())
+            .map(|i|model.parameter(i).unwrap().0.data().to_vec()).collect();
+        model.parameter_mut(8).unwrap().0.data_mut()[0]=f32::NAN;
+        let rejected=opt.step(&mut model);
+        assert!(rejected.is_err());
+        assert_eq!(opt.to_bytes().unwrap(),before_state);
+        for i in 0..model.parameter_count_refs() {
+            if i==8 { assert!(model.parameter(i).unwrap().0.data()[0].is_nan()); }
+            else { assert_eq!(model.parameter(i).unwrap().0.data(),before_parameters[i].as_slice()); }
+        }
+    }
 }
