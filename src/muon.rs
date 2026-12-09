@@ -6,7 +6,7 @@
 use crate::adamw::{AdamW, AdamWConfig};
 use crate::error::{Error, Result};
 use crate::gpt::GPT;
-use crate::serialize::{BytesReader, BytesWriter, read_file, write_atomic};
+use crate::serialize::{BytesReader, BytesWriter, write_atomic};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"MINIMUON";
@@ -152,7 +152,7 @@ impl MuonAdamW {
         let adam_len=r.u64()? as usize; let adam_bytes=r.bytes(adam_len)?.to_vec();
         let mut optimizer=Self::new(model, MuonAdamWConfig { adamw: AdamWConfig::default(), muon_learning_rate, momentum, nesterov:nesterov!=0, ns_steps, epsilon })?;
         optimizer.adamw=AdamW::from_bytes(&adam_bytes,model)?;
-        optimizer.config.adamw=*optimizer.adamw.config();
+        optimizer.config.adamw = *optimizer.adamw.config();
         optimizer.step_count=step_count;
         let count=r.u64()? as usize; if count!=optimizer.states.len() { return Err(Error::new("Muon checkpoint parameter count mismatch")); }
         for i in 0..count {
