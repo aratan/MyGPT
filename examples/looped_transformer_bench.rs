@@ -89,7 +89,27 @@ fn main() {
     measure(
         &model,
         &token_ids,
-        "Prelude/Core/Coda",
+        "Prelude/Core/Coda · legacy MHA+GELU",
+        TestTimeConfig {
+            extra_cycles: 4,
+            halt_tolerance: 0.0,
+        },
+    );
+
+    let mut advanced = GPT::new_gqa_swiglu(256, 64, 4, 2, 4, 128, 64, 42, 1.0e-5)
+        .expect("create GQA+SwiGLU benchmark model");
+    advanced
+        .set_looped_topology(prelude_core_coda)
+        .expect("set GQA+SwiGLU Prelude/Core/Coda topology");
+    println!(
+        "GQA+SwiGLU model: active_trainable_parameters={}, checkpoint_bytes={}",
+        advanced.parameter_count().total(),
+        advanced.to_bytes().expect("serialize GQA+SwiGLU model").len(),
+    );
+    measure(
+        &advanced,
+        &token_ids,
+        "Prelude/Core/Coda · GQA+SwiGLU",
         TestTimeConfig {
             extra_cycles: 4,
             halt_tolerance: 0.0,
