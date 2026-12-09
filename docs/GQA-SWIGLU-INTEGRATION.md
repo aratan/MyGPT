@@ -97,7 +97,7 @@ Do not modify the Prelude/Core/Coda topology as part of this work. Do not start 
 
 - Hasta resolver los puntos 1–4, GQA/SwiGLU y MuonAdamW son APIs CPU experimentales, no una ruta completa de entrenamiento reanudable.
 - Muon reduce el estado persistente del optimizador en las matrices asignadas (un buffer de momentum frente a dos momentos AdamW). No reduce pesos, gradientes ni activaciones; Newton–Schulz requiere temporales. No se afirma reducción de RAM/VRAM pico sin benchmark.
-- El paso híbrido actual aplica AdamW antes de Muon. Si Muon falla después de modificar AdamW, el paso puede quedar parcialmente aplicado. Antes de entrenamientos prolongados debe hacerse atómico/prevalidado o revertible.
+- El paso híbrido prepara y valida los updates Muon antes de mutar el estado; después aplica AdamW (que valida su inventario completo antes de modificarlo) y confirma las matrices Muon sin operaciones fallables. Hay un test de regresión para rechazo limpio. Sigue pendiente integrar esta garantía en el ciclo de entrenamiento CLI.
 - No se cambia el default legacy ni el formato de checkpoints existentes hasta completar pruebas de migración.
 - La validación física RTX 4060 permanece en issue #2 y al final.
 
