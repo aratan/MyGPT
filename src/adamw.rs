@@ -360,7 +360,10 @@ impl AdamW {
             let (name, _) = model
                 .parameter_spec(index)
                 .ok_or_else(|| Error::new("Invalid parameter index in AdamW"))?;
-            if self.parameter_signature.get(index) != Some(&(name.clone(), parameter.shape().to_vec())) {
+            let Some((expected_name, expected_shape)) = self.parameter_signature.get(index) else {
+                return Err(Error::new("AdamW parameter signature is incomplete"));
+            };
+            if expected_name != &name || expected_shape.as_slice() != parameter.shape() {
                 return Err(Error::new("AdamW parameter identity or shape changed after optimizer construction"));
             }
             if parameter.shape() != gradient.shape() {
