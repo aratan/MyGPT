@@ -1003,7 +1003,7 @@ impl GPT {
         let num_layers = reader.dimension()?;
         let mlp_hidden_dim = reader.dimension()?;
         let max_seq_len = reader.dimension()?;
-        if embedding_dim % num_heads != 0 {
+        if num_heads == 0 || embedding_dim % num_heads != 0 {
             return Err(Error::new("Invalid GPT head configuration"));
         }
         let epsilon = reader.f32()?;
