@@ -777,6 +777,9 @@ fn run() -> Result<()> {
     }
 
     let optimizer_type = cli::value(&args, "--optimizer-type", "adamw")?;
+    if is_resume && (cli::has(&args, "--muon-lr") || cli::has(&args, "--muon-momentum") || cli::has(&args, "--muon-ns-steps")) {
+        return Err(Error::new("Los hiperparámetros Muon se fijan al crear el checkpoint; inicia una nueva sesión para cambiarlos"));
+    }
     if !matches!(optimizer_type.as_str(), "adamw" | "muon-adamw") { return Err(Error::new("--optimizer-type debe ser adamw o muon-adamw")); }
     if optimizer_type == "adamw" && (cli::has(&args, "--muon-lr") || cli::has(&args, "--muon-momentum") || cli::has(&args, "--muon-ns-steps")) {
         return Err(Error::new("Los parámetros --muon-* requieren --optimizer-type muon-adamw"));
