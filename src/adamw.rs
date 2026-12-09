@@ -6,7 +6,7 @@ use crate::serialize::{read_file, write_atomic, BytesReader, BytesWriter};
 use std::path::Path;
 
 const FILE_MAGIC: &[u8; 8] = b"MINIADAM";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AdamWConfig {
@@ -40,13 +40,24 @@ pub struct AdamW {
     config: AdamWConfig,
     states: Vec<OptimizerState>,
     weight_decay_flags: Vec<bool>,
+    active_parameters: Vec<bool>,
     step_count: usize,
 }
 
 impl AdamW {
     pub fn new(model: &GPT, config: AdamWConfig) -> Result<Self> {
+        let parameter_count = model.parameter_count_refs();
+        Self::new_with_parameter_mask(model, config, vec![true; parameter_count])
+    }
+
+    /// Construye AdamW para un subconjunto del inventario canónico. Los índices
+    /// inactivos conservan estado de tamaño cero y nunca reciben actualizaciones.
+    pub fn new_with_parameter_mask(model: &GPT, config: AdamWConfig, active_parameters: Vec<bool>) -> Result<Self> {
         let config = validate_config(config)?;
         let parameter_count = model.parameter_count_refs();
+        if active_parameters.len() != parameter_count {
+            return Err(Error::new("AdamW parameter mask does not match model"));
+        }
         if parameter_count == 0 {
             return Err(Error::new("AdamW requires at least one parameter tensor"));
         }
@@ -62,9 +73,10 @@ impl AdamW {
             let (_, decay) = model
                 .parameter_spec(index)
                 .ok_or_else(|| Error::new("Invalid parameter index in AdamW"))?;
+            let active = active_parameters[states.len()];
             states.push(OptimizerState {
-                first_moment: vec![0.0; parameter.size()],
-                second_moment: vec![0.0; parameter.size()],
+                first_moment: if active { vec![0.0; parameter.size()] } else { Vec::new() },
+                second_moment: if active { vec![0.0; parameter.size()] } else { Vec::new() },
             });
             weight_decay_flags.push(decay);
         }
@@ -72,6 +84,7 @@ impl AdamW {
             config,
             states,
             weight_decay_flags,
+            active_parameters,
             step_count: 0,
         })
     }
@@ -93,6 +106,7 @@ impl AdamW {
         let second_correction = 1.0 - beta2.powf(step);
 
         for index in 0..self.states.len() {
+            if !self.active_parameters[index] { continue; }
             let (parameter, gradient) = model
                 .parameter_mut(index)
                 .ok_or_else(|| Error::new("Invalid parameter index in AdamW"))?;
@@ -137,6 +151,7 @@ impl AdamW {
         writer.u64(self.states.len() as u64);
         for (state, &decay) in self.states.iter().zip(&self.weight_decay_flags) {
             writer.u8(u8::from(decay));
+            writer.u8(u8::from(self.active_parameters[self.states.iter().position(|candidate| std::ptr::eq(candidate, state)).unwrap_or(0)]));
             writer.u64(state.first_moment.len() as u64);
             for &value in &state.first_moment {
                 if !value.is_finite() {
@@ -168,7 +183,8 @@ impl AdamW {
 
     fn from_reader(mut reader: BytesReader, model: &GPT) -> Result<Self> {
         reader.magic(FILE_MAGIC)?;
-        if reader.u32()? != FILE_VERSION {
+        let version = reader.u32()?;
+        if version != 1 && version != FILE_VERSION {
             return Err(Error::new("Unsupported AdamW file version"));
         }
         let config = AdamWConfig {
@@ -192,11 +208,15 @@ impl AdamW {
                 return Err(Error::new("Invalid AdamW weight decay flag"));
             }
             optimizer.weight_decay_flags[index] = decay != 0;
+            let active = if version >= 2 { reader.u8()? } else { 1 };
+            if active > 1 { return Err(Error::new("Invalid AdamW active parameter flag")); }
+            optimizer.active_parameters[index] = active != 0;
             let value_count = reader.u64()? as usize;
             let (parameter, _) = model
                 .parameter(index)
                 .ok_or_else(|| Error::new("Invalid parameter index in AdamW"))?;
-            if value_count != parameter.size() {
+            let expected_count = if optimizer.active_parameters[index] { parameter.size() } else { 0 };
+            if value_count != expected_count {
                 return Err(Error::new("AdamW state dimensions do not match the model"));
             }
             optimizer.states[index].first_moment = reader.values(value_count)?;
@@ -231,7 +251,11 @@ impl AdamW {
     }
 
     pub fn state_count(&self) -> usize {
-        self.states.len()
+        self.active_parameters.iter().filter(|&&active| active).count()
+    }
+
+    pub fn is_active(&self, index: usize) -> bool {
+        self.active_parameters.get(index).copied().unwrap_or(false)
     }
 
     /// Momentos del parámetro indicado, para sincronizar con un backend GPU.
@@ -265,7 +289,8 @@ impl AdamW {
             if parameter.shape() != gradient.shape() {
                 return Err(Error::new("Invalid parameter/gradient binding in AdamW"));
             }
-            if self.states[index].first_moment.len() != parameter.size() {
+            let expected = if self.active_parameters[index] { parameter.size() } else { 0 };
+            if self.states[index].first_moment.len() != expected {
                 return Err(Error::new("AdamW state dimensions do not match parameters"));
             }
             if parameter.data().iter().any(|value| !value.is_finite()) {
