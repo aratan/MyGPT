@@ -64,6 +64,7 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon
 - Run #48319455808 (CI #386) passed all checks and executed the initial CPU benchmark for legacy TTC, Prelude/Core/Coda and GQA+SwiGLU.
 - Run #48320420380 (CI #389) passed Clippy, tests, release build and the expanded benchmark. Same-run medians: legacy TTC 3.111 ms/forward (10,285 tokens/s), Prelude/Core/Coda legacy 3.115 ms (10,272 tokens/s), GQA+SwiGLU Prelude/Core/Coda 3.245 ms (9,860 tokens/s). This is synthetic forward throughput on a GitHub runner, not a local RTX or full training benchmark.
 - Footprint for this GQA+SwiGLU fixture (batch=1, 4 physical layers, KV capacity 64): 185,472 active trainable parameters; model checkpoint 741,988 bytes; KV cache capacity 65,536 bytes; serialized AdamW state 1,486,576 bytes; serialized MuonAdamW state 1,028,202 bytes (~30.8% smaller optimizer payload). This compares serialized persistent optimizer state only; it does not measure allocator peak, gradients, activations, Newton–Schulz scratch or total process RAM.
+- CI #391 added synthetic CPU training-step timings on the same GQA+SwiGLU fixture (cycles=5, 15 measured steps): AdamW median 46.888 ms/step (682.5 tokens/s), loss 5.54143→4.75661; MuonAdamW median 118.870 ms/step (269.2 tokens/s), loss 5.54143→4.61582. Muon was ~2.54× slower on this CPU runner while using ~30.8% less serialized optimizer state. The tiny synthetic loss movement is not a quality benchmark; keep Muon opt-in until real-corpus training benchmarks justify it.
 
 ## Implementation log
 
