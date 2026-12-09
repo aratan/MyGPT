@@ -251,6 +251,23 @@ mod tests {
   assert!(GqaAttention::new(15,4,2,1).is_err());
   assert!(GqaAttention::new(16,4,3,1).is_err());
  }
+ #[test] fn input_gradient_matches_finite_difference(){
+  let m=GqaAttention::new(4,2,1,17).unwrap();
+  let x=Tensor::new([1,2,4],vec![0.2,-0.1,0.3,0.4,-0.2,0.15,0.05,-0.3]).unwrap();
+  let grad=Tensor::new([1,2,4],vec![0.3,-0.2,0.1,0.4,-0.1,0.25,-0.3,0.2]).unwrap();
+  let forward=m.forward(&x).unwrap();
+  let backward=m.backward(&x,&grad).unwrap();
+  let objective=|values:Vec<f32>|{
+   let output=m.forward(&Tensor::new([1,2,4],values).unwrap()).unwrap().output;
+   output.data().iter().zip(grad.data()).map(|(a,b)|a*b).sum::<f32>()
+  };
+  let mut plus=x.data().to_vec(); let mut minus=plus.clone();
+  let epsilon=1.0e-3; plus[2]+=epsilon; minus[2]-=epsilon;
+  let numeric=(objective(plus)-objective(minus))/(2.0*epsilon);
+  let analytic=backward.input_gradient.data()[2];
+  assert!((numeric-analytic).abs()<2.0e-4,"numeric {numeric}, analytic {analytic}");
+  assert!(forward.output.data().iter().all(|value|value.is_finite()));
+ }
  #[test] fn forward_backward_and_compact_cache_work(){
   let m=GqaAttention::new(16,4,2,3).unwrap(); let x=Tensor::random([1,5,16],9,-0.5,0.5).unwrap();
   let f=m.forward(&x).unwrap(); assert_eq!(f.output.shape(),[1,5,16]); assert_eq!(f.keys.shape(),[1,2,5,4]);
