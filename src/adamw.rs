@@ -6,7 +6,7 @@ use crate::serialize::{read_file, write_atomic, BytesReader, BytesWriter};
 use std::path::Path;
 
 const FILE_MAGIC: &[u8; 8] = b"MINIADAM";
-const FILE_VERSION: u32 = 2;
+const FILE_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AdamWConfig {
@@ -41,6 +41,7 @@ pub struct AdamW {
     states: Vec<OptimizerState>,
     weight_decay_flags: Vec<bool>,
     active_parameters: Vec<bool>,
+    parameter_signature: Vec<(String, Vec<usize>)>,
     step_count: usize,
 }
 
@@ -63,6 +64,7 @@ impl AdamW {
         }
         let mut states = Vec::with_capacity(parameter_count);
         let mut weight_decay_flags = Vec::with_capacity(parameter_count);
+        let mut parameter_signature = Vec::with_capacity(parameter_count);
         for index in 0..parameter_count {
             let (parameter, gradient) = model
                 .parameter(index)
@@ -70,9 +72,10 @@ impl AdamW {
             if parameter.shape() != gradient.shape() {
                 return Err(Error::new("Invalid parameter/gradient binding in AdamW"));
             }
-            let (_, decay) = model
+            let (name, decay) = model
                 .parameter_spec(index)
                 .ok_or_else(|| Error::new("Invalid parameter index in AdamW"))?;
+            parameter_signature.push((name, parameter.shape().to_vec()));
             let active = active_parameters[states.len()];
             states.push(OptimizerState {
                 first_moment: if active { vec![0.0; parameter.size()] } else { Vec::new() },
@@ -85,6 +88,7 @@ impl AdamW {
             states,
             weight_decay_flags,
             active_parameters,
+            parameter_signature,
             step_count: 0,
         })
     }
@@ -190,6 +194,11 @@ impl AdamW {
         for (index, (state, &decay)) in self.states.iter().zip(&self.weight_decay_flags).enumerate() {
             writer.u8(u8::from(decay));
             writer.u8(u8::from(self.active_parameters[index]));
+            let (name, shape) = &self.parameter_signature[index];
+            writer.u64(name.len() as u64);
+            writer.bytes(name.as_bytes());
+            writer.u64(shape.len() as u64);
+            for &dimension in shape { writer.u64(dimension as u64); }
             writer.u64(state.first_moment.len() as u64);
             for &value in &state.first_moment {
                 if !value.is_finite() {
@@ -222,7 +231,7 @@ impl AdamW {
     fn from_reader(mut reader: BytesReader, model: &GPT) -> Result<Self> {
         reader.magic(FILE_MAGIC)?;
         let version = reader.u32()?;
-        if version != 1 && version != FILE_VERSION {
+        if version != 1 && version != 2 && version != FILE_VERSION {
             return Err(Error::new("Unsupported AdamW file version"));
         }
         let config = AdamWConfig {
@@ -249,10 +258,37 @@ impl AdamW {
             let active = if version >= 2 { reader.u8()? } else { 1 };
             if active > 1 { return Err(Error::new("Invalid AdamW active parameter flag")); }
             optimizer.active_parameters[index] = active != 0;
-            let value_count = reader.u64()? as usize;
             let (parameter, _) = model
                 .parameter(index)
                 .ok_or_else(|| Error::new("Invalid parameter index in AdamW"))?;
+            if version >= 3 {
+                let name_len = usize::try_from(reader.u64()?)
+                    .map_err(|_| Error::new("AdamW parameter name length exceeds usize"))?;
+                if name_len == 0 || name_len > 1024 {
+                    return Err(Error::new("Invalid AdamW parameter name length"));
+                }
+                let name = std::str::from_utf8(reader.bytes(name_len)?)
+                    .map_err(|_| Error::new("AdamW parameter name is not UTF-8"))?;
+                let rank = usize::try_from(reader.u64()?)
+                    .map_err(|_| Error::new("AdamW parameter rank exceeds usize"))?;
+                if rank == 0 || rank > 8 {
+                    return Err(Error::new("Invalid AdamW parameter rank"));
+                }
+                let mut shape = Vec::with_capacity(rank);
+                for _ in 0..rank {
+                    shape.push(usize::try_from(reader.u64()?)
+                        .map_err(|_| Error::new("AdamW parameter dimension exceeds usize"))?);
+                }
+                let (expected_name, _) = model.parameter_spec(index)
+                    .ok_or_else(|| Error::new("Invalid parameter specification in AdamW"))?;
+                if name != expected_name || shape != parameter.shape() {
+                    return Err(Error::new(format!(
+                        "AdamW parameter identity mismatch at index {index}: checkpoint {name} {shape:?}, model {expected_name} {:?}",
+                        parameter.shape()
+                    )));
+                }
+            }
+            let value_count = reader.u64()? as usize;
             let expected_count = if optimizer.active_parameters[index] { parameter.size() } else { 0 };
             if value_count != expected_count {
                 return Err(Error::new("AdamW state dimensions do not match the model"));
@@ -324,6 +360,9 @@ impl AdamW {
             let (name, _) = model
                 .parameter_spec(index)
                 .ok_or_else(|| Error::new("Invalid parameter index in AdamW"))?;
+            if self.parameter_signature.get(index) != Some(&(name.clone(), parameter.shape().to_vec())) {
+                return Err(Error::new("AdamW parameter identity or shape changed after optimizer construction"));
+            }
             if parameter.shape() != gradient.shape() {
                 return Err(Error::new("Invalid parameter/gradient binding in AdamW"));
             }
