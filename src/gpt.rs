@@ -22,7 +22,7 @@ use std::path::Path;
 
 const INITIALIZATION_SCALE: f32 = 0.02;
 const FILE_MAGIC: &[u8; 8] = b"MINIGPTM";
-const FILE_VERSION: u32 = 2;
+const FILE_VERSION: u32 = 3;
 const BLOCK_PARAMETERS: usize = 10;
 
 /// Cómputo adicional en inferencia sin aumentar los pesos.
@@ -925,9 +925,6 @@ impl GPT {
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.validate_parameters()?;
-        if self.blocks.iter().any(|block| block.uses_gqa() || block.uses_swiglu()) {
-            return Err(Error::new("GQA/SwiGLU GPT checkpoint format is not implemented; refusing to serialize as legacy MHA/GELU"));
-        }
         let mut writer = BytesWriter::new();
         writer.bytes(FILE_MAGIC);
         writer.u32(FILE_VERSION);
@@ -941,6 +938,16 @@ impl GPT {
         writer.u64(self.topology.prelude_layers() as u64);
         writer.u64(self.topology.core_layers() as u64);
         writer.u64(self.topology.coda_layers() as u64);
+        let advanced = self.blocks.iter().all(|block| block.uses_gqa() && block.uses_swiglu());
+        let legacy = self.blocks.iter().all(|block| !block.uses_gqa() && !block.uses_swiglu());
+        if !advanced && !legacy {
+            return Err(Error::new("Mixed Transformer block architectures cannot be serialized"));
+        }
+        writer.u32(if advanced { 1 } else { 0 });
+        let num_kv_heads = if advanced {
+            self.blocks[0].gqa_attention().ok_or_else(|| Error::new("Missing GQA attention"))?.num_kv_heads()
+        } else { self.num_heads() };
+        writer.u64(num_kv_heads as u64);
         writer.tensor(self.embedding.token_embeddings());
         writer.tensor(self.embedding.positional_embeddings());
         for block in &self.blocks {
@@ -948,12 +955,23 @@ impl GPT {
             writer.tensor(block.norm1().beta());
             writer.tensor(block.norm2().gamma());
             writer.tensor(block.norm2().beta());
-            writer.tensor(block.attention().q_weights());
-            writer.tensor(block.attention().k_weights());
-            writer.tensor(block.attention().v_weights());
-            writer.tensor(block.attention().output_weights());
-            writer.tensor(block.fc1_weights());
-            writer.tensor(block.fc2_weights());
+            if let Some(attention) = block.gqa_attention() {
+                writer.tensor(attention.q_weights());
+                writer.tensor(attention.k_weights());
+                writer.tensor(attention.v_weights());
+                writer.tensor(attention.output_weights());
+                let mlp = block.swiglu().ok_or_else(|| Error::new("Missing SwiGLU MLP"))?;
+                writer.tensor(mlp.gate_weights());
+                writer.tensor(mlp.up_weights());
+                writer.tensor(mlp.down_weights());
+            } else {
+                writer.tensor(block.attention().q_weights());
+                writer.tensor(block.attention().k_weights());
+                writer.tensor(block.attention().v_weights());
+                writer.tensor(block.attention().output_weights());
+                writer.tensor(block.fc1_weights());
+                writer.tensor(block.fc2_weights());
+            }
         }
         writer.tensor(self.final_norm.gamma());
         writer.tensor(self.final_norm.beta());
@@ -976,7 +994,7 @@ impl GPT {
     fn from_reader(mut reader: BytesReader) -> Result<Self> {
         reader.magic(FILE_MAGIC)?;
         let file_version = reader.u32()?;
-        if file_version != 1 && file_version != FILE_VERSION {
+        if file_version != 1 && file_version != 2 && file_version != FILE_VERSION {
             return Err(Error::new("Unsupported GPT file version"));
         }
         let vocab_size = reader.dimension()?;
@@ -1005,6 +1023,20 @@ impl GPT {
                 num_layers,
             )?
         };
+        let (architecture, num_kv_heads) = if file_version >= 3 {
+            let architecture = reader.u32()?;
+            if architecture > 1 {
+                return Err(Error::new("Unsupported GPT Transformer architecture"));
+            }
+            let kv_heads = reader.dimension()?;
+            if architecture == 0 && kv_heads != num_heads {
+                return Err(Error::new("Legacy MHA checkpoint has inconsistent KV head count"));
+            }
+            if architecture == 1 && (num_heads % kv_heads != 0 || kv_heads == 0) {
+                return Err(Error::new("Invalid GQA checkpoint head configuration"));
+            }
+            (architecture, kv_heads)
+        } else { (0, num_heads) };
 
         let token_values = vocab_size
             .checked_mul(embedding_dim)
@@ -1018,13 +1050,24 @@ impl GPT {
         let mlp_values = embedding_dim
             .checked_mul(mlp_hidden_dim)
             .ok_or_else(|| Error::new("GPT dimensions exceed usize range"))?;
+        let kv_head_dim = embedding_dim / num_heads;
+        let kv_width = num_kv_heads.checked_mul(kv_head_dim)
+            .ok_or_else(|| Error::new("GPT KV dimensions exceed usize range"))?;
+        let kv_values = embedding_dim.checked_mul(kv_width)
+            .ok_or_else(|| Error::new("GPT KV matrix dimensions exceed usize range"))?;
         let output_values = embedding_dim
             .checked_mul(vocab_size)
             .ok_or_else(|| Error::new("GPT dimensions exceed usize range"))?;
         let block_values = (|| -> Option<usize> {
             let mut value = 4usize.checked_mul(embedding_dim)?;
-            value = value.checked_add(matrix_values.checked_mul(4)?)?;
-            value = value.checked_add(mlp_values.checked_mul(2)?)?;
+            if architecture == 1 {
+                value = value.checked_add(matrix_values.checked_mul(2)?)?;
+                value = value.checked_add(kv_values.checked_mul(2)?)?;
+                value = value.checked_add(mlp_values.checked_mul(3)?)?;
+            } else {
+                value = value.checked_add(matrix_values.checked_mul(4)?)?;
+                value = value.checked_add(mlp_values.checked_mul(2)?)?;
+            }
             Some(value)
         })()
         .ok_or_else(|| Error::new("GPT parameter count exceeds usize range"))?;
@@ -1040,16 +1083,17 @@ impl GPT {
             return Err(Error::new("GPT dimensions do not match file size"));
         }
 
-        let mut model = Self::new(
-            vocab_size,
-            embedding_dim,
-            num_heads,
-            num_layers,
-            mlp_hidden_dim,
-            max_seq_len,
-            0,
-            epsilon,
-        )?;
+        let mut model = if architecture == 1 {
+            Self::new_gqa_swiglu(
+                vocab_size, embedding_dim, num_heads, num_kv_heads,
+                num_layers, mlp_hidden_dim, max_seq_len, 0, epsilon,
+            )?
+        } else {
+            Self::new(
+                vocab_size, embedding_dim, num_heads, num_layers,
+                mlp_hidden_dim, max_seq_len, 0, epsilon,
+            )?
+        };
         model.topology = topology;
         model
             .embedding
@@ -1072,34 +1116,48 @@ impl GPT {
             let beta2 = Tensor::new([embedding_dim], reader.values(embedding_dim)?)?;
             block.norm1_mut().set_parameters(gamma1, beta1)?;
             block.norm2_mut().set_parameters(gamma2, beta2)?;
-            let attention = crate::attention::CausalSelfAttention::from_tensors(
-                num_heads,
-                Tensor::new(
-                    [embedding_dim, embedding_dim],
-                    reader.values(matrix_values)?,
-                )?,
-                Tensor::new(
-                    [embedding_dim, embedding_dim],
-                    reader.values(matrix_values)?,
-                )?,
-                Tensor::new(
-                    [embedding_dim, embedding_dim],
-                    reader.values(matrix_values)?,
-                )?,
-                Tensor::new(
-                    [embedding_dim, embedding_dim],
-                    reader.values(matrix_values)?,
-                )?,
-            )?;
-            block.set_attention(attention);
-            block.fc1_weights_mut().clone_from(&Tensor::new(
-                [embedding_dim, mlp_hidden_dim],
-                reader.values(mlp_values)?,
-            )?);
-            block.fc2_weights_mut().clone_from(&Tensor::new(
-                [mlp_hidden_dim, embedding_dim],
-                reader.values(mlp_values)?,
-            )?);
+            if architecture == 1 {
+                let attention = block.gqa_attention_mut()
+                    .ok_or_else(|| Error::new("Missing GQA attention in restored model"))?;
+                attention.q_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, embedding_dim], reader.values(matrix_values)?,
+                )?);
+                attention.k_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, kv_width], reader.values(kv_values)?,
+                )?);
+                attention.v_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, kv_width], reader.values(kv_values)?,
+                )?);
+                attention.output_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, embedding_dim], reader.values(matrix_values)?,
+                )?);
+                let mlp = block.swiglu_mut()
+                    .ok_or_else(|| Error::new("Missing SwiGLU MLP in restored model"))?;
+                mlp.gate_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, mlp_hidden_dim], reader.values(mlp_values)?,
+                )?);
+                mlp.up_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, mlp_hidden_dim], reader.values(mlp_values)?,
+                )?);
+                mlp.down_weights_mut().clone_from(&Tensor::new(
+                    [mlp_hidden_dim, embedding_dim], reader.values(mlp_values)?,
+                )?);
+            } else {
+                let attention = crate::attention::CausalSelfAttention::from_tensors(
+                    num_heads,
+                    Tensor::new([embedding_dim, embedding_dim], reader.values(matrix_values)?)?,
+                    Tensor::new([embedding_dim, embedding_dim], reader.values(matrix_values)?)?,
+                    Tensor::new([embedding_dim, embedding_dim], reader.values(matrix_values)?)?,
+                    Tensor::new([embedding_dim, embedding_dim], reader.values(matrix_values)?)?,
+                )?;
+                block.set_attention(attention);
+                block.fc1_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, mlp_hidden_dim], reader.values(mlp_values)?,
+                )?);
+                block.fc2_weights_mut().clone_from(&Tensor::new(
+                    [mlp_hidden_dim, embedding_dim], reader.values(mlp_values)?,
+                )?);
+            }
         }
         let final_gamma = Tensor::new([embedding_dim], reader.values(embedding_dim)?)?;
         let final_beta = Tensor::new([embedding_dim], reader.values(embedding_dim)?)?;
