@@ -467,6 +467,21 @@ mod atomic_step_tests {
     use crate::gpt::GPT;
 
     #[test]
+    fn version_three_checkpoint_binds_state_to_parameter_names_and_shapes() {
+        let model = GPT::new(16, 8, 2, 1, 12, 8, 41, 1.0e-5).unwrap();
+        let optimizer = AdamW::new(&model, AdamWConfig::default()).unwrap();
+        let bytes = optimizer.to_bytes().unwrap();
+
+        let restored = AdamW::from_bytes(&bytes, &model).unwrap();
+        assert_eq!(restored.to_bytes().unwrap(), bytes);
+
+        // Same tensor count and parameter names, but a different MLP shape:
+        // positional-only checkpoint restoration would silently accept it.
+        let incompatible = GPT::new(16, 8, 2, 1, 16, 8, 41, 1.0e-5).unwrap();
+        assert!(AdamW::from_bytes(&bytes, &incompatible).is_err());
+    }
+
+    #[test]
     fn overflow_rejects_adamw_step_without_mutating_parameters_or_moments() {
         let mut model = GPT::new(16, 8, 2, 1, 12, 8, 41, 1.0e-5).unwrap();
         model.backward(&[1, 2, 3], 1, 3, &[2, 3, 4], &[1, 1, 1]).unwrap();
