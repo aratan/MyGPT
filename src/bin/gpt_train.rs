@@ -150,6 +150,8 @@ Datos:
   --device <modo>              auto, cpu o cuda (defecto: cpu)
 
 Arquitectura, solo desde cero:
+  --architecture <modo>        legacy (MHA+GELU, defecto) o gqa-swiglu (CPU)
+  --num-kv-heads <N>           Cabezas KV GQA; defecto: --num-heads
   --embedding-dim <N>          Defecto: 256
   --num-heads <N>              Defecto: 4
   --num-layers <N>             Defecto: 4
@@ -506,6 +508,8 @@ fn run() -> Result<()> {
         &["--help", "--overwrite", "--no-monitor"],
         &[
             "--device",
+            "--architecture",
+            "--num-kv-heads",
             "--loss-sigma",
             "--grad-limit",
             "--min-entropy-ratio",
@@ -684,22 +688,41 @@ fn run() -> Result<()> {
     };
 
     let tokenizer = mini_gpt::BpeTokenizer::load(Path::new(&tokenizer_path))?;
+    let architecture = cli::value(&args, "--architecture", "legacy")?;
+    if !matches!(architecture.as_str(), "legacy" | "gqa-swiglu") {
+        return Err(Error::new("--architecture debe ser legacy o gqa-swiglu"));
+    }
+    if is_resume && (cli::has(&args, "--architecture") || cli::has(&args, "--num-kv-heads")) {
+        return Err(Error::new("La arquitectura y num-kv-heads al reanudar proceden del checkpoint; no se pueden sobrescribir"));
+    }
     let mut model = if is_resume {
         match &resume_bundle {
             Some(bundle) => GPT::from_bytes(bundle.model())?,
             None => GPT::load(&resume_path)?,
         }
     } else {
-        GPT::new(
-            tokenizer.vocab_size(),
-            cli::size_value(&args, "--embedding-dim", 256, 1)?,
-            cli::size_value(&args, "--num-heads", 4, 1)?,
-            cli::size_value(&args, "--num-layers", 4, 1)?,
-            cli::size_value(&args, "--mlp-hidden-dim", 1024, 1)?,
-            cli::size_value(&args, "--max-seq-len", 128, 1)?,
-            seed,
-            1.0e-5,
-        )?
+        let vocab = tokenizer.vocab_size();
+        let embedding = cli::size_value(&args, "--embedding-dim", 256, 1)?;
+        let heads = cli::size_value(&args, "--num-heads", 4, 1)?;
+        let layers = cli::size_value(&args, "--num-layers", 4, 1)?;
+        let mlp = cli::size_value(&args, "--mlp-hidden-dim", 1024, 1)?;
+        let max_seq = cli::size_value(&args, "--max-seq-len", 128, 1)?;
+        match architecture.as_str() {
+            "legacy" => {
+                if cli::has(&args, "--num-kv-heads") {
+                    return Err(Error::new("--num-kv-heads solo se usa con --architecture gqa-swiglu"));
+                }
+                GPT::new(vocab, embedding, heads, layers, mlp, max_seq, seed, 1.0e-5)?
+            }
+            "gqa-swiglu" => {
+                let kv_heads = cli::size_value(&args, "--num-kv-heads", heads, 1)?;
+                if device != Device::Cpu {
+                    return Err(Error::new("GQA+SwiGLU solo está disponible en CPU; CUDA queda bloqueado hasta completar su port"));
+                }
+                GPT::new_gqa_swiglu(vocab, embedding, heads, kv_heads, layers, mlp, max_seq, seed, 1.0e-5)?
+            }
+            _ => unreachable!(),
+        }
     };
     apply_looped_topology_args(&mut model, &args)?;
     if tokenizer.vocab_size() != model.vocab_size() {
