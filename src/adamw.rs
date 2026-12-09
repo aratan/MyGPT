@@ -149,9 +149,9 @@ impl AdamW {
         writer.f32(self.config.weight_decay);
         writer.u64(self.step_count as u64);
         writer.u64(self.states.len() as u64);
-        for (state, &decay) in self.states.iter().zip(&self.weight_decay_flags) {
+        for (index, (state, &decay)) in self.states.iter().zip(&self.weight_decay_flags).enumerate() {
             writer.u8(u8::from(decay));
-            writer.u8(u8::from(self.active_parameters[self.states.iter().position(|candidate| std::ptr::eq(candidate, state)).unwrap_or(0)]));
+            writer.u8(u8::from(self.active_parameters[index]));
             writer.u64(state.first_moment.len() as u64);
             for &value in &state.first_moment {
                 if !value.is_finite() {
