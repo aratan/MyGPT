@@ -268,6 +268,32 @@ mod tests {
   assert!((numeric-analytic).abs()<2.0e-4,"numeric {numeric}, analytic {analytic}");
   assert!(forward.output.data().iter().all(|value|value.is_finite()));
  }
+ #[test] fn parameter_gradients_match_finite_difference(){
+  let m=GqaAttention::new(4,2,1,29).unwrap();
+  let x=Tensor::new([1,2,4],vec![0.2,-0.1,0.3,0.4,-0.2,0.15,0.05,-0.3]).unwrap();
+  let grad=Tensor::new([1,2,4],vec![0.3,-0.2,0.1,0.4,-0.1,0.25,-0.3,0.2]).unwrap();
+  let f=m.forward(&x).unwrap();let b=m.backward(&x,&grad).unwrap();
+  let objective=|model:&GqaAttention|{let y=model.forward(&x).unwrap().output;
+   y.data().iter().zip(grad.data()).map(|(a,b)|a*b).sum::<f32>()};
+  let eps=1.0e-3;
+  let mut plus=m.clone();plus.q_weights_mut().data_mut()[3]+=eps;
+  let mut minus=m.clone();minus.q_weights_mut().data_mut()[3]-=eps;
+  let numeric=(objective(&plus)-objective(&minus))/(2.0*eps);
+  assert!((numeric-b.parameters.q_weights.data()[3]).abs()<3.0e-4,"q {numeric} != {}",b.parameters.q_weights.data()[3]);
+  let mut plus=m.clone();plus.k_weights_mut().data_mut()[5]+=eps;
+  let mut minus=m.clone();minus.k_weights_mut().data_mut()[5]-=eps;
+  let numeric=(objective(&plus)-objective(&minus))/(2.0*eps);
+  assert!((numeric-b.parameters.k_weights.data()[5]).abs()<3.0e-4,"k {numeric} != {}",b.parameters.k_weights.data()[5]);
+  let mut plus=m.clone();plus.v_weights_mut().data_mut()[2]+=eps;
+  let mut minus=m.clone();minus.v_weights_mut().data_mut()[2]-=eps;
+  let numeric=(objective(&plus)-objective(&minus))/(2.0*eps);
+  assert!((numeric-b.parameters.v_weights.data()[2]).abs()<3.0e-4,"v {numeric} != {}",b.parameters.v_weights.data()[2]);
+  let mut plus=m.clone();plus.output_weights_mut().data_mut()[6]+=eps;
+  let mut minus=m.clone();minus.output_weights_mut().data_mut()[6]-=eps;
+  let numeric=(objective(&plus)-objective(&minus))/(2.0*eps);
+  assert!((numeric-b.parameters.output_weights.data()[6]).abs()<3.0e-4,"o {numeric} != {}",b.parameters.output_weights.data()[6]);
+  assert!(f.output.data().iter().all(|v|v.is_finite()));
+ }
  #[test] fn forward_backward_and_compact_cache_work(){
   let m=GqaAttention::new(16,4,2,3).unwrap(); let x=Tensor::random([1,5,16],9,-0.5,0.5).unwrap();
   let f=m.forward(&x).unwrap(); assert_eq!(f.output.shape(),[1,5,16]); assert_eq!(f.keys.shape(),[1,2,5,4]);
