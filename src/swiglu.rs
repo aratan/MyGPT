@@ -59,5 +59,21 @@ impl SwiGlu {
  let f=m.forward(&x).unwrap();assert_eq!(f.output.shape(),[2,3,8]);let g=Tensor::random([2,3,8],9,-0.2,0.2).unwrap();
  let b=m.backward(&x,&f,&g).unwrap();assert!(b.input_gradient.data().iter().all(|v|v.is_finite()));
  assert!(b.parameters.gate_weights.data().iter().any(|v|*v!=0.0));assert!(b.parameters.up_weights.data().iter().any(|v|*v!=0.0));}
+ #[test]fn input_gradient_matches_finite_difference(){
+  let m=SwiGlu::new(4,6,13).unwrap();
+  let x=Tensor::new([1,2,4],vec![0.2,-0.1,0.3,0.4,-0.2,0.15,0.05,-0.3]).unwrap();
+  let grad=Tensor::new([1,2,4],vec![0.3,-0.2,0.1,0.4,-0.1,0.25,-0.3,0.2]).unwrap();
+  let forward=m.forward(&x).unwrap();
+  let backward=m.backward(&x,&forward,&grad).unwrap();
+  let objective=|values:Vec<f32>|{
+   let output=m.forward(&Tensor::new([1,2,4],values).unwrap()).unwrap().output;
+   output.data().iter().zip(grad.data()).map(|(a,b)|a*b).sum::<f32>()
+  };
+  let mut plus=x.data().to_vec(); let mut minus=plus.clone();
+  let epsilon=1.0e-3; plus[2]+=epsilon; minus[2]-=epsilon;
+  let numeric=(objective(plus)-objective(minus))/(2.0*epsilon);
+  let analytic=backward.input_gradient.data()[2];
+  assert!((numeric-analytic).abs()<2.0e-4,"numeric {numeric}, analytic {analytic}");
+ }
  #[test]fn rejects_zero_dimensions(){assert!(SwiGlu::new(0,8,1).is_err());assert!(SwiGlu::new(8,0,1).is_err());}
 }
