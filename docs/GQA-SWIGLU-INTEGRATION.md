@@ -1,6 +1,6 @@
 # GQA/SwiGLU integration contract
 
-Status: GPT-level CPU training, parameter inventory, AdamW updates and incremental GQA inference are now wired on PR #40. Versioned GQA/SwiGLU checkpoint persistence and trace support remain pending; legacy checkpoints are preserved and lossy serialization is rejected.
+Status: GPT-level CPU training, parameter inventory, AdamW updates, hybrid Muon+AdamW optimizer API and incremental GQA inference are present on PR #40. The command-line trainer still defaults to AdamW; selecting Muon from the training CLI, versioned GQA/SwiGLU model checkpoints, trace support and CUDA integration remain pending.
 
 ## Verified baseline
 
@@ -12,7 +12,7 @@ At the current PR head:
 - `src/backprop.rs` now has block-level GQA+SwiGLU backward and a recurrent-gradient accumulation helper. The legacy `TransformerBlockGradients` and `GPTGradients::tensors{,_mut}` still assume ten legacy parameter tensors per block.
 - `src/gpt.rs` now exposes `GPT::new_gqa_swiglu`, routes forward/backward through the block architecture, enumerates 11 tensors for GQA+SwiGLU blocks and 10 for legacy blocks, and uses compact GQA KV caches for incremental inference. The legacy checkpoint writer explicitly rejects GQA/SwiGLU until the new format is implemented.
 - `src/gpt.rs` has `BLOCK_PARAMETERS = 10`; parameter enumeration, mutable access, specs, and validation rely on fixed slot indices. Loop-topology tests also refer to those indices.
-- `src/adamw.rs` is already tensor-list driven through GPT's parameter accessors. It should not need a second optimizer; it needs a stable, architecture-aware parameter enumeration.
+- `src/adamw.rs` is tensor-list driven through GPT's parameter accessors. It now supports an active-parameter mask, so a hybrid optimizer can delegate disjoint parameter groups without applying two updates to the same tensor.
 - Block serialization in `src/transformer.rs` is version 1 and stores fixed MHA/GELU tensors. GPT serialization is also versioned separately in `src/gpt.rs`.
 
 ## Required integration shape
@@ -59,3 +59,13 @@ Do not modify the Prelude/Core/Coda topology as part of this work. Do not start 
 - GPT incremental generation now uses a per-layer cache enum and compact KV storage for GQA.
 - Tests cover forward, backward, finite gradients, all-parameter AdamW updates, full-vs-incremental cache parity, and explicit refusal to serialize a new architecture using the legacy checkpoint layout.
 - Remaining: versioned model/checkpoint format for GQA/SwiGLU, optimizer-state inventory fingerprinting, architecture-aware traces, and CPU benchmark coverage. CUDA remains deferred.
+
+
+## Muon + AdamW hybrid optimizer
+
+- Added `src/muon.rs` with a CPU Muon implementation using momentum, optional Nesterov, Newton–Schulz orthogonalization and shape-aware RMS scaling.
+- Added `MuonAdamW`: Muon receives only 2D matrices inside Transformer blocks for attention output projection and MLP projections (legacy `fc1/fc2` or SwiGLU `gate/up/down`). Q/K/V projections, embeddings, final norm and vocabulary output remain on AdamW. This follows the conservative Qwen3-style partition: not every 2D tensor is automatically assigned to Muon.
+- AdamW now accepts an active-parameter mask and persists it in state format v2; its loader remains compatible with v1 AdamW states. The hybrid checkpoint stores both AdamW moments and Muon momentum, and validates the parameter assignment and matrix dimensions on restore.
+- Unit tests cover parameter routing, rectangular/square Newton–Schulz matrices, a hybrid training step and optimizer-state round-trip.
+- Important limitation: this is an optimizer API, not yet wired to `gpt_train`'s `--optimizer` selection or the CUDA trainer. Existing CLI training continues to use AdamW. CPU CI must pass before integrating the CLI; CUDA remains last.
+- Memory accounting: Muon retains one momentum buffer per selected matrix instead of AdamW's two moment buffers. This reduces persistent optimizer-state memory for those matrices, not model/gradient/activation memory. Newton–Schulz uses temporary matrix buffers, so peak step memory and runtime must be benchmarked before claiming an end-to-end memory reduction.
