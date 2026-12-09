@@ -623,6 +623,51 @@ impl CudaKernelModule {
         unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
     }
 
+    /// SiLU(x) = x * sigmoid(x).
+    pub fn silu(
+        &self,
+        input: &CudaBuffer,
+        output: &mut CudaBuffer,
+        len: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        self.validate_buffers(&[input, output], stream, len, false)?;
+        let mut input_arg = input.pointer;
+        let mut output_arg = output.pointer;
+        let mut n_arg = u64::try_from(len).map_err(|_| Error::new("Longitud SiLU fuera de rango"))?;
+        let mut args = [
+            (&mut input_arg as *mut u64).cast::<c_void>(),
+            (&mut output_arg as *mut u64).cast::<c_void>(),
+            (&mut n_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("silu_f32")?;
+        unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
+    /// Backward SiLU desde la preactivación.
+    pub fn silu_backward(
+        &self,
+        input: &CudaBuffer,
+        gradient: &CudaBuffer,
+        output: &mut CudaBuffer,
+        len: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        self.validate_buffers(&[input, gradient, output], stream, len, false)?;
+        let mut input_arg = input.pointer;
+        let mut gradient_arg = gradient.pointer;
+        let mut output_arg = output.pointer;
+        let mut n_arg = u64::try_from(len).map_err(|_| Error::new("Longitud SiLU backward fuera de rango"))?;
+        let mut args = [
+            (&mut input_arg as *mut u64).cast::<c_void>(),
+            (&mut gradient_arg as *mut u64).cast::<c_void>(),
+            (&mut output_arg as *mut u64).cast::<c_void>(),
+            (&mut n_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("silu_backward_f32")?;
+        unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
     /// Suma dos vectores residentes en VRAM: output[i] = a[i] + b[i].
     pub fn elementwise_add(
         &self,
@@ -699,8 +744,58 @@ impl CudaKernelModule {
         unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
     }
 
-    /// Softmax estable por fila para una matriz row-major [rows, columns].
-    /// Atención causal sobre Q/K/V [batch, heads, seq, head_dim].
+    /// Expande K/V desde kv_heads a query_heads, repitiendo cada KV por grupo.
+    pub fn expand_kv_heads(
+        &self, input: &CudaBuffer, output: &mut CudaBuffer, batch: usize, seq: usize,
+        query_heads: usize, kv_heads: usize, head_dim: usize, stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let input_len = batch.checked_mul(kv_heads).and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim)).ok_or_else(|| Error::new("KV expand input size overflow"))?;
+        let output_len = batch.checked_mul(query_heads).and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim)).ok_or_else(|| Error::new("KV expand output size overflow"))?;
+        if batch == 0 || seq == 0 || query_heads == 0 || kv_heads == 0 || head_dim == 0
+            || query_heads % kv_heads != 0 || input.len < input_len || output.len < output_len
+        { return Err(Error::new("Buffers o dimensiones incompatibles en expand_kv_heads CUDA")); }
+        self.validate_contexts(&[input, output], stream)?;
+        let mut src=input.pointer; let mut dst=output.pointer;
+        let mut b=batch as u64; let mut s=seq as u64; let mut qh=query_heads as u64;
+        let mut kh=kv_heads as u64; let mut d=head_dim as u64;
+        let mut args=[
+            (&mut src as *mut u64).cast::<c_void>(), (&mut dst as *mut u64).cast::<c_void>(),
+            (&mut b as *mut u64).cast::<c_void>(), (&mut s as *mut u64).cast::<c_void>(),
+            (&mut qh as *mut u64).cast::<c_void>(), (&mut kh as *mut u64).cast::<c_void>(),
+            (&mut d as *mut u64).cast::<c_void>(),
+        ];
+        let kernel=self.function("expand_kv_heads_f32")?;
+        unsafe { kernel.launch([blocks_for(output_len)?,1,1],[256,1,1],0,stream,&mut args) }
+    }
+
+    /// Suma gradientes de query heads dentro de cada grupo KV.
+    pub fn reduce_kv_heads(
+        &self, input: &CudaBuffer, output: &mut CudaBuffer, batch: usize, seq: usize,
+        query_heads: usize, kv_heads: usize, head_dim: usize, stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let input_len = batch.checked_mul(query_heads).and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim)).ok_or_else(|| Error::new("KV reduce input size overflow"))?;
+        let output_len = batch.checked_mul(kv_heads).and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim)).ok_or_else(|| Error::new("KV reduce output size overflow"))?;
+        if batch == 0 || seq == 0 || query_heads == 0 || kv_heads == 0 || head_dim == 0
+            || query_heads % kv_heads != 0 || input.len < input_len || output.len < output_len
+        { return Err(Error::new("Buffers o dimensiones incompatibles en reduce_kv_heads CUDA")); }
+        self.validate_contexts(&[input, output], stream)?;
+        let mut src=input.pointer; let mut dst=output.pointer;
+        let mut b=batch as u64; let mut s=seq as u64; let mut qh=query_heads as u64;
+        let mut kh=kv_heads as u64; let mut d=head_dim as u64;
+        let mut args=[
+            (&mut src as *mut u64).cast::<c_void>(), (&mut dst as *mut u64).cast::<c_void>(),
+            (&mut b as *mut u64).cast::<c_void>(), (&mut s as *mut u64).cast::<c_void>(),
+            (&mut qh as *mut u64).cast::<c_void>(), (&mut kh as *mut u64).cast::<c_void>(),
+            (&mut d as *mut u64).cast::<c_void>(),
+        ];
+        let kernel=self.function("reduce_kv_heads_f32")?;
+        unsafe { kernel.launch([blocks_for(output_len)?,1,1],[256,1,1],0,stream,&mut args) }
+    }
+
     /// Reordena [batch, seq, heads, head_dim] <-> [batch, heads, seq, head_dim].
     pub fn reorder_heads(
         &self,
@@ -1876,6 +1971,24 @@ extern "C" __global__ void gelu_erf_f32(
     const float erf_value = x < 0.0f ? -erf_abs : erf_abs;
     output[i] = 0.5f * x * (1.0f + erf_value);
 }
+extern "C" __global__ void silu_f32(
+    const float* input, float* output, unsigned long long n
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float x = input[i];
+    float sigmoid = 1.0f / (1.0f + expf(-x));
+    output[i] = x * sigmoid;
+}
+extern "C" __global__ void silu_backward_f32(
+    const float* input, const float* gradient, float* output, unsigned long long n
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float x = input[i];
+    float sigmoid = 1.0f / (1.0f + expf(-x));
+    output[i] = gradient[i] * sigmoid * (1.0f + x * (1.0f - sigmoid));
+}
 extern "C" __global__ void elementwise_add_f32(
     const float* a, const float* b, float* output, unsigned long long n
 ) {
@@ -1893,6 +2006,45 @@ extern "C" __global__ void scale_f32(
 ) {
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) output[i] = input[i] * factor;
+}
+extern "C" __global__ void expand_kv_heads_f32(
+    const float* input, float* output,
+    unsigned long long batch, unsigned long long seq,
+    unsigned long long query_heads, unsigned long long kv_heads,
+    unsigned long long head_dim
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total = batch * query_heads * seq * head_dim;
+    if (i >= total) return;
+    unsigned long long d = i % head_dim;
+    unsigned long long token = (i / head_dim) % seq;
+    unsigned long long query_head = (i / (head_dim * seq)) % query_heads;
+    unsigned long long b = i / (head_dim * seq * query_heads);
+    unsigned long long kv_head = query_head / (query_heads / kv_heads);
+    unsigned long long source = ((b * kv_heads + kv_head) * seq + token) * head_dim + d;
+    output[i] = input[source];
+}
+extern "C" __global__ void reduce_kv_heads_f32(
+    const float* input, float* output,
+    unsigned long long batch, unsigned long long seq,
+    unsigned long long query_heads, unsigned long long kv_heads,
+    unsigned long long head_dim
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total = batch * kv_heads * seq * head_dim;
+    if (i >= total) return;
+    unsigned long long d = i % head_dim;
+    unsigned long long token = (i / head_dim) % seq;
+    unsigned long long kv_head = (i / (head_dim * seq)) % kv_heads;
+    unsigned long long b = i / (head_dim * seq * kv_heads);
+    unsigned long long group_size = query_heads / kv_heads;
+    float sum = 0.0f;
+    for (unsigned long long group = 0; group < group_size; ++group) {
+        unsigned long long query_head = kv_head * group_size + group;
+        unsigned long long source = ((b * query_heads + query_head) * seq + token) * head_dim + d;
+        sum += input[source];
+    }
+    output[i] = sum;
 }
 extern "C" __global__ void reorder_heads_f32(
  const float* input,float* output,unsigned long long batch,unsigned long long seq,

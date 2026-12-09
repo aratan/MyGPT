@@ -526,6 +526,27 @@ impl CudaBackend {
         Ok(output)
     }
 
+    /// SiLU(x) = x * sigmoid(x).
+    pub fn silu(&self, input: &CudaTensor) -> Result<CudaTensor> {
+        let mut output = self.allocate_like(input)?;
+        self.kernels.silu(&input.buffer, &mut output.buffer, input.len(), None)?;
+        Ok(output)
+    }
+
+    /// Backward SiLU desde la preactivación.
+    pub fn silu_backward(&self, input: &CudaTensor, gradient: &CudaTensor) -> Result<CudaTensor> {
+        self.require_same_shape(input, gradient)?;
+        let mut output = self.allocate_like(input)?;
+        self.kernels.silu_backward(
+            &input.buffer,
+            &gradient.buffer,
+            &mut output.buffer,
+            input.len(),
+            None,
+        )?;
+        Ok(output)
+    }
+
     pub fn add(&self, lhs: &CudaTensor, rhs: &CudaTensor) -> Result<CudaTensor> {
         self.require_same_shape(lhs, rhs)?;
         let mut output = self.allocate_like(lhs)?;
@@ -567,6 +588,56 @@ impl CudaBackend {
             shape: vec![1],
             buffer: output,
         })
+    }
+
+    /// Expande una caché/proyección KV [B,kv_heads,S,D] a [B,query_heads,S,D].
+    pub fn expand_kv_heads(&self, input: &CudaTensor, query_heads: usize) -> Result<CudaTensor> {
+        if input.shape.len() != 4 {
+            return Err(Error::new("expand_kv_heads requiere [batch,kv_heads,seq,head_dim]"));
+        }
+        let (batch, kv_heads, seq, head_dim) =
+            (input.shape[0], input.shape[1], input.shape[2], input.shape[3]);
+        if batch == 0 || kv_heads == 0 || seq == 0 || head_dim == 0
+            || query_heads == 0 || query_heads % kv_heads != 0
+        {
+            return Err(Error::new("Dimensiones incompatibles en expand_kv_heads"));
+        }
+        let total = batch.checked_mul(query_heads).and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::new("Tamaño expand_kv_heads fuera de rango"))?;
+        let mut output = CudaTensor {
+            shape: vec![batch, query_heads, seq, head_dim],
+            buffer: self.context.allocate_f32(total)?,
+        };
+        self.kernels.expand_kv_heads(
+            &input.buffer, &mut output.buffer, batch, seq, query_heads, kv_heads, head_dim, None,
+        )?;
+        Ok(output)
+    }
+
+    /// Reduce gradientes [B,query_heads,S,D] a [B,kv_heads,S,D] sumando cada grupo.
+    pub fn reduce_kv_heads(&self, input: &CudaTensor, kv_heads: usize) -> Result<CudaTensor> {
+        if input.shape.len() != 4 {
+            return Err(Error::new("reduce_kv_heads requiere [batch,query_heads,seq,head_dim]"));
+        }
+        let (batch, query_heads, seq, head_dim) =
+            (input.shape[0], input.shape[1], input.shape[2], input.shape[3]);
+        if batch == 0 || query_heads == 0 || seq == 0 || head_dim == 0
+            || kv_heads == 0 || query_heads % kv_heads != 0
+        {
+            return Err(Error::new("Dimensiones incompatibles en reduce_kv_heads"));
+        }
+        let total = batch.checked_mul(kv_heads).and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::new("Tamaño reduce_kv_heads fuera de rango"))?;
+        let mut output = CudaTensor {
+            shape: vec![batch, kv_heads, seq, head_dim],
+            buffer: self.context.allocate_f32(total)?,
+        };
+        self.kernels.reduce_kv_heads(
+            &input.buffer, &mut output.buffer, batch, seq, query_heads, kv_heads, head_dim, None,
+        )?;
+        Ok(output)
     }
 
     /// Convierte proyecciones [batch, seq, embedding] a [batch, heads, seq, head_dim].
@@ -1348,6 +1419,67 @@ mod attention_tests {
         }
         for (got, want) in actual.data().iter().zip(expected.iter()) {
             assert!((got - want).abs() < 2.0e-4, "CUDA {got} != CPU {want}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod gqa_activation_tests {
+    use super::*;
+    use crate::tensor::Tensor;
+
+    #[test]
+    fn gqa_head_expansion_and_gradient_reduction_match_cpu_mapping_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).unwrap();
+        let data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let input = backend
+            .upload(&Tensor::new([1, 2, 2, 2], data.clone()).unwrap())
+            .unwrap();
+        let expanded = backend.expand_kv_heads(&input, 4).unwrap();
+        assert_eq!(expanded.shape(), [1, 4, 2, 2]);
+        let expanded_host = backend.to_host(&expanded).unwrap();
+        backend.synchronize().unwrap();
+        let expected = vec![
+            1.0, 2.0, 3.0, 4.0,
+            1.0, 2.0, 3.0, 4.0,
+            5.0, 6.0, 7.0, 8.0,
+            5.0, 6.0, 7.0, 8.0,
+        ];
+        assert_eq!(expanded_host.data(), expected);
+
+        let reduced = backend.reduce_kv_heads(&expanded, 2).unwrap();
+        let reduced_host = backend.to_host(&reduced).unwrap();
+        backend.synchronize().unwrap();
+        for (got, original) in reduced_host.data().iter().zip(data.iter()) {
+            assert!((got - original * 2.0).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn silu_and_backward_match_cpu_reference_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).unwrap();
+        let values = vec![-3.0, -1.0, 0.0, 0.5, 2.0];
+        let gradients = vec![0.5, 1.0, -0.5, 2.0, 1.5];
+        let input = backend.upload(&Tensor::new([5], values.clone()).unwrap()).unwrap();
+        let gradient = backend.upload(&Tensor::new([5], gradients.clone()).unwrap()).unwrap();
+        let actual = backend.to_host(&backend.silu(&input).unwrap()).unwrap();
+        let backward = backend.to_host(&backend.silu_backward(&input, &gradient).unwrap()).unwrap();
+        backend.synchronize().unwrap();
+
+        for i in 0..values.len() {
+            let sigmoid = 1.0 / (1.0 + (-values[i]).exp());
+            let expected = values[i] * sigmoid;
+            let expected_gradient = gradients[i] * sigmoid * (1.0 + values[i] * (1.0 - sigmoid));
+            assert!((actual.data()[i] - expected).abs() < 1.0e-5);
+            assert!((backward.data()[i] - expected_gradient).abs() < 1.0e-5);
         }
     }
 }
