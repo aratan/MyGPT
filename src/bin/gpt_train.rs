@@ -114,6 +114,16 @@ fn validate_device_architecture(device: Device, model: &GPT) -> Result<()> {
     Ok(())
 }
 
+fn default_gqa_kv_heads(query_heads: usize) -> usize {
+    if query_heads <= 1 {
+        return 1;
+    }
+    (1..query_heads)
+        .rev()
+        .find(|kv_heads| query_heads % kv_heads == 0)
+        .unwrap_or(1)
+}
+
 fn apply_looped_topology_args(model: &mut GPT, args: &[String]) -> Result<()> {
     let flags = ["--prelude-layers", "--core-layers", "--coda-layers"];
     let supplied = flags.iter().filter(|flag| cli::has(args, flag)).count();
@@ -162,8 +172,8 @@ Datos:
   --device <modo>              auto, cpu o cuda (defecto: cpu)
 
 Arquitectura, solo desde cero:
-  --architecture <modo>        legacy (MHA+GELU, defecto) o gqa-swiglu (CPU)
-  --num-kv-heads <N>           Cabezas KV GQA; defecto: --num-heads
+  --architecture <modo>        gqa-swiglu (defecto en modelos nuevos) o legacy
+  --num-kv-heads <N>           Cabezas KV GQA; defecto: mayor divisor propio de --num-heads
   --embedding-dim <N>          Defecto: 256
   --num-heads <N>              Defecto: 4
   --num-layers <N>             Defecto: 4
@@ -741,7 +751,7 @@ fn run() -> Result<()> {
     };
 
     let tokenizer = mini_gpt::BpeTokenizer::load(Path::new(&tokenizer_path))?;
-    let architecture = cli::value(&args, "--architecture", "legacy")?;
+    let architecture = cli::value(&args, "--architecture", "gqa-swiglu")?;
     if !matches!(architecture.as_str(), "legacy" | "gqa-swiglu") {
         return Err(Error::new("--architecture debe ser legacy o gqa-swiglu"));
     }
@@ -768,7 +778,7 @@ fn run() -> Result<()> {
                 GPT::new(vocab, embedding, heads, layers, mlp, max_seq, seed, 1.0e-5)?
             }
             "gqa-swiglu" => {
-                let kv_heads = cli::size_value(&args, "--num-kv-heads", heads, 1)?;
+                let kv_heads = cli::size_value(&args, "--num-kv-heads", default_gqa_kv_heads(heads), 1)?;
                 if device != Device::Cpu {
                     return Err(Error::new("GQA+SwiGLU solo está disponible en CPU; CUDA queda bloqueado hasta completar su port"));
                 }
@@ -1337,6 +1347,16 @@ mod tests {
             normalize_resume_path(Path::new("/tmp/model.bin")),
             PathBuf::from("/tmp/model.bin")
         );
+    }
+
+    #[test]
+    fn new_gqa_models_default_to_a_valid_reduced_kv_head_count() {
+        assert_eq!(super::default_gqa_kv_heads(1), 1);
+        assert_eq!(super::default_gqa_kv_heads(2), 1);
+        assert_eq!(super::default_gqa_kv_heads(3), 1);
+        assert_eq!(super::default_gqa_kv_heads(4), 2);
+        assert_eq!(super::default_gqa_kv_heads(6), 3);
+        assert_eq!(super::default_gqa_kv_heads(8), 4);
     }
 
     #[test]
