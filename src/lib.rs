@@ -26,6 +26,7 @@ pub mod loss;
 pub mod looped;
 pub mod checkpoint;
 pub mod monitor;
+pub mod muon;
 pub mod ops;
 pub mod rng;
 pub mod serialize;
@@ -60,6 +61,7 @@ pub use transformer::TransformerBlock;
 
 pub mod optim {
     pub use crate::adamw::{clip_gradients, gradient_global_norm, AdamW, AdamWConfig};
+    pub use crate::muon::{MuonAdamW, MuonAdamWConfig};
 }
 
 pub mod adamw;
