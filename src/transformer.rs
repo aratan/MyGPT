@@ -424,8 +424,8 @@ impl TransformerBlock {
                     || attention.num_query_heads() != self.num_heads()
                     || mlp.input_dim() != dimension
                     || mlp.hidden_dim() != self.mlp_hidden_dim
-                    || !self.fc1_weights.is_empty()
-                    || !self.fc2_weights.is_empty()
+                    || self.fc1_weights.size() != 0
+                    || self.fc2_weights.size() != 0
                 {
                     return Err(Error::new(
                         "GQA/SwiGLU Transformer Block parameters have incompatible shapes",
