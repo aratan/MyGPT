@@ -256,7 +256,25 @@ mod tests {
   let f=m.forward(&x).unwrap(); assert_eq!(f.output.shape(),[1,5,16]); assert_eq!(f.keys.shape(),[1,2,5,4]);
   let g=Tensor::random([1,5,16],11,-0.2,0.2).unwrap(); let b=m.backward(&x,&g).unwrap();
   assert!(b.input_gradient.data().iter().all(|v|v.is_finite()));
-  let mut c=m.new_kv_cache(1,5).unwrap(); let y=m.forward_cached(&x,&mut c).unwrap();
-  assert_eq!(y.shape(),f.output.shape()); assert_eq!(c.len(),5);
+  let close = |left: &Tensor, right: &Tensor| {
+   assert_eq!(left.shape(), right.shape());
+   for (a, b) in left.data().iter().zip(right.data()) {
+    assert!((a-b).abs() < 1.0e-5, "cached/full mismatch: {a} != {b}");
+   }
+  };
+  let mut prefill = m.new_kv_cache(1,5).unwrap();
+  let y = m.forward_cached(&x,&mut prefill).unwrap();
+  close(&y, &f.output);
+  assert_eq!(prefill.len(),5);
+
+  let mut incremental = m.new_kv_cache(1,5).unwrap();
+  let mut pieces = Vec::new();
+  for position in 0..5 {
+   let token = Tensor::new([1,1,16], x.data()[position*16..(position+1)*16].to_vec()).unwrap();
+   let output = m.forward_cached(&token, &mut incremental).unwrap();
+   pieces.extend_from_slice(output.data());
+  }
+  let incremental_output = Tensor::new([1,5,16], pieces).unwrap();
+  close(&incremental_output, &f.output);
  }
 }
