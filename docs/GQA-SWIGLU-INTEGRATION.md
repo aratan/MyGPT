@@ -1,6 +1,6 @@
 # GQA/SwiGLU integration contract
 
-Status: CPU GQA/MQA + SwiGLU, MuonAdamW selection, architecture-aware traces, GPT checkpoint v3 and exact transactional resume are implemented and CI-validated. PR #40 was squash-merged into `feature/looped-transformer-architecture` (commit `ac88fca`). New `gpt_train` models now default to GQA+SwiGLU; `--architecture legacy` and old checkpoints preserve MHA+GELU. The default KV-head count is the largest proper divisor of query heads (MQA for prime head counts). MuonAdamW remains opt-in because the synthetic CPU benchmark shows a significant step-time cost. CUDA explicitly rejects advanced models until issue #39 is completed. The standalone TransformerBlock file format remains legacy-only.
+Status: CPU GQA/MQA + SwiGLU, MuonAdamW selection, architecture-aware traces, GPT checkpoint v3 and exact transactional resume are implemented and CI-validated. PR #40 was squash-merged into `feature/looped-transformer-architecture` (commit `ac88fca`). New `gpt_train` models default to GQA+SwiGLU; `--architecture legacy` and old checkpoints preserve MHA+GELU. The default KV-head count is the largest proper divisor of query heads (MQA for prime head counts). MuonAdamW remains opt-in because the synthetic CPU benchmark shows a significant step-time cost. CUDA explicitly rejects advanced models until issue #39 is completed. The standalone TransformerBlock file format remains legacy-only.
 
 ## Verified baseline
 
@@ -57,8 +57,6 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU on new r
 
 - Baseline code snapshot `a0ba87d507fbf1845fb57e83390d5ae1e6ea6bfb`: CI run #351 **success**.
 - Documentation follow-up `cb6f6a2a4a334da01375ab3fe8ab03c308705b3d`: CI run #352 **success** for format, Clippy, tests and Release; the optional benchmark step was skipped.
-- AdamW v3 implementation and parameter-count corrections, followed by GPT model checkpoint v3 and GQA/SwiGLU + legacy round-trip tests, are newer than run #352; CI for these changes has not yet been confirmed.
-- The workflow's “Benchmark CPU Looped Transformer” step was **skipped**. It is not counted as a benchmark result for this PR.
 - GPT checkpoint v3, CPU CLI integration for GQA/SwiGLU and MuonAdamW, architecture-aware traces and exact resume are implemented. PR #40 was merged into the parent feature branch by squash commit `ac88fca`.
 - Run #48318819415 (CI #383) passed: 100 library tests, 9 `gpt_train` unit tests, CLI train/resume test, Clippy and release build. The exact interrupted-vs-continuous comparison was added and passed in CI #385.
 - Run #48319455808 (CI #386) passed all checks and executed the initial CPU benchmark for legacy TTC, Prelude/Core/Coda and GQA+SwiGLU.
@@ -66,6 +64,7 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU on new r
 - Footprint for this GQA+SwiGLU fixture (batch=1, 4 physical layers, KV capacity 64): 185,472 active trainable parameters; model checkpoint 741,988 bytes; KV cache capacity 65,536 bytes; serialized AdamW state 1,486,576 bytes; serialized MuonAdamW state 1,028,202 bytes (~30.8% smaller optimizer payload). This compares serialized persistent optimizer state only; it does not measure allocator peak, gradients, activations, Newton–Schulz scratch or total process RAM.
 - CI #391 added synthetic CPU training-step timings on the same GQA+SwiGLU fixture (cycles=5, 15 measured steps): AdamW median 46.888 ms/step (682.5 tokens/s), loss 5.54143→4.75661; MuonAdamW median 118.870 ms/step (269.2 tokens/s), loss 5.54143→4.61582. Muon was ~2.54× slower on this CPU runner while using ~30.8% less serialized optimizer state. The tiny synthetic loss movement is not a quality benchmark; keep Muon opt-in until real-corpus training benchmarks justify it.
 - CI #398 repeated the expanded benchmark after eliminating duplicate legacy tensors: forward medians 1.654 ms (legacy TTC), 1.717 ms (P/C/C legacy), 1.777 ms (GQA+SwiGLU P/C/C); synthetic training medians 34.899 ms/step (AdamW) and 81.846 ms/step (MuonAdamW), ~2.35× slower for Muon on that runner. Loss changed 5.54143→4.75661 (AdamW) and 5.54143→4.61582 (Muon); these are tiny synthetic batches, not quality evidence.
+- CI #403 on the parent PR branch passed Clippy, 100 library tests, 11 `gpt_train` tests, integration tests, Release and benchmark after changing the default for new models to GQA+SwiGLU. Same-run forward medians: legacy TTC 2.491 ms, P/C/C legacy 2.487 ms, GQA+SwiGLU P/C/C 2.578 ms. Synthetic training: AdamW 58.785 ms/step; MuonAdamW 144.241 ms/step (~2.45× slower). The benchmark loss movement is not real-corpus quality evidence.
 
 ## Implementation log
 
