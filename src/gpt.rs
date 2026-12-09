@@ -3,7 +3,8 @@
 use crate::attention::AttentionKvCache;
 use crate::backprop::{
     accumulate_block, accumulate_layer_norm, embedding_backward, layer_norm_backward,
-    linear_backward, transformer_block_backward, GPTGradients,
+    linear_backward, transformer_block_backward, transformer_block_gqa_swiglu_backward,
+    accumulate_gqa_swiglu_block, GPTGradients,
 };
 use crate::embedding::Embedding;
 use crate::error::{Error, Result};
@@ -1218,147 +1219,133 @@ impl GPT {
     }
 
     /// Número total de tensores de parámetros (y de gradientes).
+    /// Número de tensores entrenables según la arquitectura de cada bloque.
     pub fn parameter_count_refs(&self) -> usize {
-        2 + self.blocks.len() * BLOCK_PARAMETERS + 3
+        5 + self.blocks.iter().map(|block| if block.uses_gqa() && block.uses_swiglu() { 11 } else { BLOCK_PARAMETERS }).sum::<usize>()
     }
 
-    /// `(parámetro, gradiente)` del índice indicado.
-    pub fn parameter(&self, index: usize) -> Option<(&Tensor, &Tensor)> {
-        if index == 0 {
-            return Some((
-                self.embedding.token_embeddings(),
-                &self.gradients.embedding.token_embeddings,
-            ));
-        }
-        if index == 1 {
-            return Some((
-                self.embedding.positional_embeddings(),
-                &self.gradients.embedding.positional_embeddings,
-            ));
-        }
-        let final_base = 2 + self.blocks.len() * BLOCK_PARAMETERS;
-        if index < final_base {
-            let relative = index - 2;
-            let block = &self.blocks[relative / BLOCK_PARAMETERS];
-            let gradient = &self.gradients.blocks[relative / BLOCK_PARAMETERS];
-            return Some(match relative % BLOCK_PARAMETERS {
-                0 => (block.norm1().gamma(), &gradient.norm1.gamma),
-                1 => (block.norm1().beta(), &gradient.norm1.beta),
-                2 => (block.norm2().gamma(), &gradient.norm2.gamma),
-                3 => (block.norm2().beta(), &gradient.norm2.beta),
-                4 => (block.attention().q_weights(), &gradient.attention.q_weights),
-                5 => (block.attention().k_weights(), &gradient.attention.k_weights),
-                6 => (block.attention().v_weights(), &gradient.attention.v_weights),
-                7 => (
-                    block.attention().output_weights(),
-                    &gradient.attention.output_weights,
-                ),
-                8 => (block.fc1_weights(), &gradient.fc1_weights),
-                _ => (block.fc2_weights(), &gradient.fc2_weights),
+    /// Inventario canónico: embeddings, tensores por bloque y cabeza final.
+    pub fn parameter(&self, mut index: usize) -> Option<(&Tensor, &Tensor)> {
+        if index == 0 { return Some((self.embedding.token_embeddings(), &self.gradients.embedding.token_embeddings)); }
+        if index == 1 { return Some((self.embedding.positional_embeddings(), &self.gradients.embedding.positional_embeddings)); }
+        index -= 2;
+        for (block, legacy, advanced) in self.blocks.iter().zip(&self.gradients.blocks).zip(&self.gradients.gqa_swiglu_blocks).map(|((b,l),a)|(b,l,a)) {
+            let count = if block.uses_gqa() && block.uses_swiglu() { 11 } else { BLOCK_PARAMETERS };
+            if index >= count { index -= count; continue; }
+            if count == 11 {
+                let g = advanced.as_ref()?;
+                let a = block.gqa_attention()?;
+                let m = block.swiglu()?;
+                return Some(match index {
+                    0 => (block.norm1().gamma(), &g.norm1.gamma),
+                    1 => (block.norm1().beta(), &g.norm1.beta),
+                    2 => (block.norm2().gamma(), &g.norm2.gamma),
+                    3 => (block.norm2().beta(), &g.norm2.beta),
+                    4 => (a.q_weights(), &g.attention.q_weights),
+                    5 => (a.k_weights(), &g.attention.k_weights),
+                    6 => (a.v_weights(), &g.attention.v_weights),
+                    7 => (a.output_weights(), &g.attention.output_weights),
+                    8 => (m.gate_weights(), &g.mlp.gate_weights),
+                    9 => (m.up_weights(), &g.mlp.up_weights),
+                    _ => (m.down_weights(), &g.mlp.down_weights),
+                });
+            }
+            return Some(match index {
+                0 => (block.norm1().gamma(), &legacy.norm1.gamma),
+                1 => (block.norm1().beta(), &legacy.norm1.beta),
+                2 => (block.norm2().gamma(), &legacy.norm2.gamma),
+                3 => (block.norm2().beta(), &legacy.norm2.beta),
+                4 => (block.attention().q_weights(), &legacy.attention.q_weights),
+                5 => (block.attention().k_weights(), &legacy.attention.k_weights),
+                6 => (block.attention().v_weights(), &legacy.attention.v_weights),
+                7 => (block.attention().output_weights(), &legacy.attention.output_weights),
+                8 => (block.fc1_weights(), &legacy.fc1_weights),
+                _ => (block.fc2_weights(), &legacy.fc2_weights),
             });
         }
-        Some(match index - final_base {
-            0 => (self.final_norm.gamma(), &self.gradients.final_norm.gamma),
-            1 => (self.final_norm.beta(), &self.gradients.final_norm.beta),
-            2 => (&self.output_weights, &self.gradients.output_weights),
-            _ => return None,
-        })
+        index -= 0;
+        match index {
+            0 => Some((self.final_norm.gamma(), &self.gradients.final_norm.gamma)),
+            1 => Some((self.final_norm.beta(), &self.gradients.final_norm.beta)),
+            2 => Some((&self.output_weights, &self.gradients.output_weights)),
+            _ => None,
+        }
     }
 
-    /// `(parámetro mutable, gradiente)` del índice indicado.
-    pub fn parameter_mut(&mut self, index: usize) -> Option<(&mut Tensor, &Tensor)> {
-        let Self {
-            embedding,
-            blocks,
-            final_norm,
-            output_weights,
-            gradients,
-            ..
-        } = self;
-        if index == 0 {
-            return Some((
-                embedding.token_embeddings_mut(),
-                &gradients.embedding.token_embeddings,
-            ));
-        }
-        if index == 1 {
-            return Some((
-                embedding.positional_embeddings_mut(),
-                &gradients.embedding.positional_embeddings,
-            ));
-        }
-        let final_base = 2 + blocks.len() * BLOCK_PARAMETERS;
-        if index < final_base {
-            let relative = index - 2;
-            let block = &mut blocks[relative / BLOCK_PARAMETERS];
-            let gradient = &gradients.blocks[relative / BLOCK_PARAMETERS];
-            return Some(match relative % BLOCK_PARAMETERS {
-                0 => (block.norm1_mut().gamma_mut(), &gradient.norm1.gamma),
-                1 => (block.norm1_mut().beta_mut(), &gradient.norm1.beta),
-                2 => (block.norm2_mut().gamma_mut(), &gradient.norm2.gamma),
-                3 => (block.norm2_mut().beta_mut(), &gradient.norm2.beta),
-                4 => (
-                    block.attention_mut().q_weights_mut(),
-                    &gradient.attention.q_weights,
-                ),
-                5 => (
-                    block.attention_mut().k_weights_mut(),
-                    &gradient.attention.k_weights,
-                ),
-                6 => (
-                    block.attention_mut().v_weights_mut(),
-                    &gradient.attention.v_weights,
-                ),
-                7 => (
-                    block.attention_mut().output_weights_mut(),
-                    &gradient.attention.output_weights,
-                ),
-                8 => (block.fc1_weights_mut(), &gradient.fc1_weights),
-                _ => (block.fc2_weights_mut(), &gradient.fc2_weights),
+    pub fn parameter_mut(&mut self, mut index: usize) -> Option<(&mut Tensor, &Tensor)> {
+        let Self { embedding, blocks, final_norm, output_weights, gradients, .. } = self;
+        if index == 0 { return Some((embedding.token_embeddings_mut(), &gradients.embedding.token_embeddings)); }
+        if index == 1 { return Some((embedding.positional_embeddings_mut(), &gradients.embedding.positional_embeddings)); }
+        index -= 2;
+        for i in 0..blocks.len() {
+            let count = if blocks[i].uses_gqa() && blocks[i].uses_swiglu() { 11 } else { BLOCK_PARAMETERS };
+            if index >= count { index -= count; continue; }
+            let block = &mut blocks[i];
+            if count == 11 {
+                let g = gradients.gqa_swiglu_blocks[i].as_ref()?;
+                let a = block.gqa_attention_mut()?;
+                let m = block.swiglu_mut()?;
+                return Some(match index {
+                    0 => (block.norm1_mut().gamma_mut(), &g.norm1.gamma),
+                    1 => (block.norm1_mut().beta_mut(), &g.norm1.beta),
+                    2 => (block.norm2_mut().gamma_mut(), &g.norm2.gamma),
+                    3 => (block.norm2_mut().beta_mut(), &g.norm2.beta),
+                    4 => (a.q_weights_mut(), &g.attention.q_weights),
+                    5 => (a.k_weights_mut(), &g.attention.k_weights),
+                    6 => (a.v_weights_mut(), &g.attention.v_weights),
+                    7 => (a.output_weights_mut(), &g.attention.output_weights),
+                    8 => (m.gate_weights_mut(), &g.mlp.gate_weights),
+                    9 => (m.up_weights_mut(), &g.mlp.up_weights),
+                    _ => (m.down_weights_mut(), &g.mlp.down_weights),
+                });
+            }
+            let g = &gradients.blocks[i];
+            return Some(match index {
+                0 => (block.norm1_mut().gamma_mut(), &g.norm1.gamma),
+                1 => (block.norm1_mut().beta_mut(), &g.norm1.beta),
+                2 => (block.norm2_mut().gamma_mut(), &g.norm2.gamma),
+                3 => (block.norm2_mut().beta_mut(), &g.norm2.beta),
+                4 => (block.attention_mut().q_weights_mut(), &g.attention.q_weights),
+                5 => (block.attention_mut().k_weights_mut(), &g.attention.k_weights),
+                6 => (block.attention_mut().v_weights_mut(), &g.attention.v_weights),
+                7 => (block.attention_mut().output_weights_mut(), &g.attention.output_weights),
+                8 => (block.fc1_weights_mut(), &g.fc1_weights),
+                _ => (block.fc2_weights_mut(), &g.fc2_weights),
             });
         }
-        Some(match index - final_base {
-            0 => (final_norm.gamma_mut(), &gradients.final_norm.gamma),
-            1 => (final_norm.beta_mut(), &gradients.final_norm.beta),
-            2 => (output_weights, &gradients.output_weights),
-            _ => return None,
-        })
+        match index {
+            0 => Some((final_norm.gamma_mut(), &gradients.final_norm.gamma)),
+            1 => Some((final_norm.beta_mut(), &gradients.final_norm.beta)),
+            2 => Some((output_weights, &gradients.output_weights)),
+            _ => None,
+        }
     }
 
-    /// `(nombre, weight_decay)` del parámetro indicado.
-    pub fn parameter_spec(&self, index: usize) -> Option<(String, bool)> {
-        if index == 0 {
-            return Some(("embedding.token".to_string(), true));
-        }
-        if index == 1 {
-            return Some(("embedding.position".to_string(), true));
-        }
-        let final_base = 2 + self.blocks.len() * BLOCK_PARAMETERS;
-        if index < final_base {
-            let relative = index - 2;
-            let block_index = relative / BLOCK_PARAMETERS;
-            let slot = relative % BLOCK_PARAMETERS;
-            let name = match slot {
-                0 => "norm1.gamma",
-                1 => "norm1.beta",
-                2 => "norm2.gamma",
-                3 => "norm2.beta",
-                4 => "q",
-                5 => "k",
-                6 => "v",
-                7 => "attention.output",
-                8 => "fc1",
-                _ => "fc2",
+    pub fn parameter_spec(&self, mut index: usize) -> Option<(String, bool)> {
+        if index == 0 { return Some(("embedding.token".into(), true)); }
+        if index == 1 { return Some(("embedding.position".into(), true)); }
+        index -= 2;
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            let names: &[(&str, bool)] = if block.uses_gqa() && block.uses_swiglu() {
+                &[("norm1.gamma",false),("norm1.beta",false),("norm2.gamma",false),("norm2.beta",false),
+                  ("attention.q",true),("attention.k",true),("attention.v",true),("attention.output",true),
+                  ("mlp.gate",true),("mlp.up",true),("mlp.down",true)]
+            } else {
+                &[("norm1.gamma",false),("norm1.beta",false),("norm2.gamma",false),("norm2.beta",false),
+                  ("attention.q",true),("attention.k",true),("attention.v",true),("attention.output",true),
+                  ("mlp.fc1",true),("mlp.fc2",true)]
             };
-            return Some((format!("block{block_index}.{name}"), slot >= 4));
+            if index < names.len() { return Some((format!("block{block_index}.{}", names[index].0), names[index].1)); }
+            index -= names.len();
         }
-        Some(match index - final_base {
-            0 => ("final_norm.gamma".to_string(), false),
-            1 => ("final_norm.beta".to_string(), false),
-            2 => ("output_weights".to_string(), true),
+        Some(match index {
+            0 => ("final_norm.gamma".into(),false),
+            1 => ("final_norm.beta".into(),false),
+            2 => ("output_weights".into(),true),
             _ => return None,
         })
     }
+
     fn validate_parameters(&self) -> Result<()> {
         if self.blocks.iter().any(|block| block.uses_gqa() || block.uses_swiglu()) {
             return Err(Error::new("GPT-level GQA/SwiGLU is not enabled until the dynamic gradient, optimizer and checkpoint inventories are integrated"));
