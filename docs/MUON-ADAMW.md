@@ -25,7 +25,7 @@ Esta partición es conservadora. La referencia a una partición tipo Qwen es ori
 - El bundle transaccional de entrenamiento aún no distingue AdamW frente a MuonAdamW. No reanudar un entrenamiento híbrido mediante el espejo AdamW: se perdería el momentum Muon.
 - gpt_train todavía instancia AdamW directamente. --optimizer muon-adamw no está disponible.
 - CUDA no tiene una implementación Muon equivalente ni una ruta híbrida.
-- El paso híbrido prepara primero todos los updates Muon (momentum siguiente, ortogonalización y pesos resultantes), valida finitud/dimensiones y solo entonces ejecuta AdamW y confirma los buffers Muon. Los errores detectables antes del commit no modifican pesos ni estados. Se añadió una prueba de regresión que verifica que un paso rechazado deja intactos el estado del optimizador y los parámetros válidos.
+- El paso híbrido prepara primero todos los updates Muon (momentum siguiente, ortogonalización y pesos resultantes). AdamW también prepara parámetros y momentos completos, valida conversiones f32 y rechaza overflow antes de mutar. Solo entonces se confirman ambos grupos. Se añadieron pruebas de regresión para rechazo limpio por NaN y overflow.
 
 ## Secuencia de integración
 
