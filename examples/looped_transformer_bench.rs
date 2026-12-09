@@ -2,6 +2,8 @@
 //!
 //! Ejecutar con: cargo run --release --example looped_transformer_bench
 
+use mini_gpt::adamw::{AdamW, AdamWConfig};
+use mini_gpt::muon::{MuonAdamW, MuonAdamWConfig};
 use mini_gpt::{GPT, LoopedTopology, TestTimeConfig};
 use std::hint::black_box;
 use std::time::Instant;
@@ -101,10 +103,32 @@ fn main() {
     advanced
         .set_looped_topology(prelude_core_coda)
         .expect("set GQA+SwiGLU Prelude/Core/Coda topology");
+    let attention = advanced.blocks()[0]
+        .gqa_attention()
+        .expect("GQA attention should be present");
+    let kv_cache_bytes = advanced.blocks().len()
+        * attention.num_kv_heads()
+        * attention.head_dim()
+        * advanced.max_seq_len()
+        * 2
+        * std::mem::size_of::<f32>();
+    let adamw_state_bytes = AdamW::new(&advanced, AdamWConfig::default())
+        .expect("create AdamW state")
+        .to_bytes()
+        .expect("serialize AdamW state")
+        .len();
+    let muon_state_bytes = MuonAdamW::new(&advanced, MuonAdamWConfig::default())
+        .expect("create MuonAdamW state")
+        .to_bytes()
+        .expect("serialize MuonAdamW state")
+        .len();
     println!(
-        "GQA+SwiGLU model: active_trainable_parameters={}, checkpoint_bytes={}",
+        "GQA+SwiGLU footprint: active_trainable_parameters={}, model_checkpoint_bytes={}, kv_cache_capacity_bytes={}, AdamW_state_bytes={}, MuonAdamW_state_bytes={}",
         advanced.parameter_count().total(),
         advanced.to_bytes().expect("serialize GQA+SwiGLU model").len(),
+        kv_cache_bytes,
+        adamw_state_bytes,
+        muon_state_bytes,
     );
     measure(
         &advanced,
