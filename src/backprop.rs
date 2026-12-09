@@ -2,6 +2,8 @@
 
 use crate::attention::{flatten_heads, CausalSelfAttention};
 use crate::embedding::Embedding;
+use crate::gqa::GqaAttentionGradients;
+use crate::swiglu::SwiGluGradients;
 use crate::error::{Error, Result};
 use crate::layer_norm::LayerNorm;
 use crate::ops::gelu_backward;
@@ -59,6 +61,22 @@ pub struct TransformerBlockGradients {
 pub struct TransformerBlockBackwardResult {
     pub input_gradient: Tensor,
     pub parameters: TransformerBlockGradients,
+}
+
+/// Gradientes de un bloque GQA+SwiGLU. Se mantiene separado del inventario
+/// legacy hasta que GPT/AdamW migren al inventario dinámico.
+#[derive(Clone, Debug)]
+pub struct GqaSwiGluBlockGradients {
+    pub norm1: LayerNormGradients,
+    pub norm2: LayerNormGradients,
+    pub attention: GqaAttentionGradients,
+    pub mlp: SwiGluGradients,
+}
+
+#[derive(Clone, Debug)]
+pub struct GqaSwiGluBlockBackwardResult {
+    pub input_gradient: Tensor,
+    pub parameters: GqaSwiGluBlockGradients,
 }
 
 #[derive(Clone, Debug)]
@@ -455,6 +473,54 @@ pub fn attention_backward(
             k_weights: key_backward.weight_gradient,
             v_weights: value_backward.weight_gradient,
             output_weights: output_backward.weight_gradient,
+        },
+    })
+}
+
+
+/// Backward completo del bloque GQA+SwiGLU, sin reinterpretar sus parámetros
+/// como los tensores MHA+GELU del formato legacy.
+pub fn transformer_block_gqa_swiglu_backward(
+    block: &TransformerBlock,
+    input: &Tensor,
+    output_gradient: &Tensor,
+) -> Result<GqaSwiGluBlockBackwardResult> {
+    if !block.uses_gqa() || !block.uses_swiglu() {
+        return Err(Error::new("GQA/SwiGLU backward requires a GQA+SwiGLU block"));
+    }
+    if input.rank() != 3
+        || input.shape()[2] != block.embedding_dim()
+        || output_gradient.shape() != input.shape()
+    {
+        return Err(Error::new("Incompatible shapes in GQA/SwiGLU block backward"));
+    }
+
+    let normalized_attention = block.norm1().forward(input)?;
+    let attention = block.gqa_attention().expect("validated GQA block");
+    let attention_backward = attention.backward(&normalized_attention, output_gradient)?;
+    let residual = input.add(&attention.forward(&normalized_attention)?.output)?;
+    let normalized_mlp = block.norm2().forward(&residual)?;
+    let mlp = block.swiglu().expect("validated SwiGLU block");
+    let mlp_forward = mlp.forward(&normalized_mlp)?;
+    let mlp_backward = mlp.backward(&normalized_mlp, &mlp_forward, output_gradient)?;
+
+    let norm2_backward = layer_norm_backward(block.norm2(), &residual, &mlp_backward.input_gradient)?;
+    let residual_gradient = output_gradient.add(&norm2_backward.input_gradient)?;
+    let attention_backward = attention.backward(&normalized_attention, &residual_gradient)?;
+    let norm1_backward = layer_norm_backward(
+        block.norm1(),
+        input,
+        &attention_backward.input_gradient,
+    )?;
+    let input_gradient = residual_gradient.add(&norm1_backward.input_gradient)?;
+
+    Ok(GqaSwiGluBlockBackwardResult {
+        input_gradient,
+        parameters: GqaSwiGluBlockGradients {
+            norm1: norm1_backward.parameters,
+            norm2: norm2_backward.parameters,
+            attention: attention_backward.parameters,
+            mlp: mlp_backward.parameters,
         },
     })
 }
