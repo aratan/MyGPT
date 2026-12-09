@@ -1423,6 +1423,15 @@ mod gqa_swiglu_gpt_tests {
         let mut model = GPT::new_gqa_swiglu(16, 8, 4, 2, 1, 12, 8, 101, 1.0e-5).unwrap();
         let logits = model.forward(&[1, 2, 3], 1, 3).unwrap();
         assert_eq!(logits.shape(), [1, 3, 16]);
+        let counted = model.parameter_count();
+        let inventory_total: usize = (0..model.parameter_count_refs())
+            .map(|index| model.parameter(index).unwrap().0.size())
+            .sum();
+        assert_eq!(counted.total(), inventory_total);
+        assert_eq!(counted.transformer_blocks,
+            (2..model.parameter_count_refs() - 3)
+                .map(|index| model.parameter(index).unwrap().0.size())
+                .sum::<usize>());
         let mut cache = model.new_kv_cache(1).unwrap();
         let mut incremental = Vec::new();
         for token in [1u32, 2, 3] {
