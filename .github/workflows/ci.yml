@@ -22,5 +22,5 @@ jobs:
       - name: Compilación release
         run: cargo build --release --all-features --locked
       - name: Benchmark CPU Looped Transformer
-        if: github.event_name == 'pull_request' && github.head_ref == 'feature/looped-transformer-architecture'
+        if: github.event_name == 'pull_request' && (github.head_ref == 'feature/looped-transformer-architecture' || github.base_ref == 'feature/looped-transformer-architecture')
         run: cargo run --release --locked --example looped_transformer_bench

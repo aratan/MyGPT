@@ -88,6 +88,11 @@ impl CudaTransformerBlock {
         block: &TransformerBlock,
         bf16: bool,
     ) -> Result<Self> {
+        if block.uses_gqa() || block.uses_swiglu() {
+            return Err(Error::new(
+                "CUDA GQA/SwiGLU no está implementado; se rechaza la conversión para evitar fallback MHA/GELU",
+            ));
+        }
         let attention = block.attention();
         let q_weights = backend.upload(attention.q_weights())?;
         let k_weights = backend.upload(attention.k_weights())?;

@@ -267,9 +267,12 @@ mod tests {
         let model = GPT::new(16, 8, 2, 4, 16, 8, 42, 1.0e-5).unwrap();
         let current = model.to_bytes().unwrap();
         let topology_offset = 8 + 4 + 6 * 8 + 4;
-        let mut legacy = Vec::with_capacity(current.len() - 24);
+        // v1 predates both the Prelude/Core/Coda metadata (v2) and the
+        // architecture/KV-head descriptor (v3).
+        let legacy_header_extension = 24 + 4 + 8;
+        let mut legacy = Vec::with_capacity(current.len() - legacy_header_extension);
         legacy.extend_from_slice(&current[..topology_offset]);
-        legacy.extend_from_slice(&current[topology_offset + 24..]);
+        legacy.extend_from_slice(&current[topology_offset + legacy_header_extension..]);
         legacy[8..12].copy_from_slice(&1u32.to_le_bytes());
 
         let restored = GPT::from_bytes(&legacy).unwrap();

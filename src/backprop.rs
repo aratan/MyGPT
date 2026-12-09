@@ -2,6 +2,8 @@
 
 use crate::attention::{flatten_heads, CausalSelfAttention};
 use crate::embedding::Embedding;
+use crate::gqa::GqaAttentionGradients;
+use crate::swiglu::SwiGluGradients;
 use crate::error::{Error, Result};
 use crate::layer_norm::LayerNorm;
 use crate::ops::gelu_backward;
@@ -61,10 +63,27 @@ pub struct TransformerBlockBackwardResult {
     pub parameters: TransformerBlockGradients,
 }
 
+/// Gradientes de un bloque GQA+SwiGLU. Se mantiene separado del inventario
+/// legacy hasta que GPT/AdamW migren al inventario dinámico.
+#[derive(Clone, Debug)]
+pub struct GqaSwiGluBlockGradients {
+    pub norm1: LayerNormGradients,
+    pub norm2: LayerNormGradients,
+    pub attention: GqaAttentionGradients,
+    pub mlp: SwiGluGradients,
+}
+
+#[derive(Clone, Debug)]
+pub struct GqaSwiGluBlockBackwardResult {
+    pub input_gradient: Tensor,
+    pub parameters: GqaSwiGluBlockGradients,
+}
+
 #[derive(Clone, Debug)]
 pub struct GPTGradients {
     pub embedding: EmbeddingGradients,
     pub blocks: Vec<TransformerBlockGradients>,
+    pub gqa_swiglu_blocks: Vec<Option<GqaSwiGluBlockGradients>>,
     pub final_norm: LayerNormGradients,
     pub output_weights: Tensor,
 }
@@ -77,6 +96,7 @@ impl GPTGradients {
                 positional_embeddings: Tensor::zeros([0]),
             },
             blocks: Vec::new(),
+            gqa_swiglu_blocks: Vec::new(),
             final_norm: LayerNormGradients {
                 gamma: Tensor::zeros([0]),
                 beta: Tensor::zeros([0]),
@@ -98,6 +118,33 @@ impl GPTGradients {
                     embedding.positional_embeddings().shape().to_vec(),
                 ),
             },
+            gqa_swiglu_blocks: blocks.iter().map(|block| {
+                if block.uses_gqa() && block.uses_swiglu() {
+                    let attention = block.gqa_attention().expect("GQA block");
+                    let mlp = block.swiglu().expect("SwiGLU block");
+                    Some(GqaSwiGluBlockGradients {
+                        norm1: LayerNormGradients {
+                            gamma: Tensor::zeros(block.norm1().gamma().shape().to_vec()),
+                            beta: Tensor::zeros(block.norm1().beta().shape().to_vec()),
+                        },
+                        norm2: LayerNormGradients {
+                            gamma: Tensor::zeros(block.norm2().gamma().shape().to_vec()),
+                            beta: Tensor::zeros(block.norm2().beta().shape().to_vec()),
+                        },
+                        attention: GqaAttentionGradients {
+                            q_weights: Tensor::zeros(attention.q_weights().shape().to_vec()),
+                            k_weights: Tensor::zeros(attention.k_weights().shape().to_vec()),
+                            v_weights: Tensor::zeros(attention.v_weights().shape().to_vec()),
+                            output_weights: Tensor::zeros(attention.output_weights().shape().to_vec()),
+                        },
+                        mlp: SwiGluGradients {
+                            gate_weights: Tensor::zeros(mlp.gate_weights().shape().to_vec()),
+                            up_weights: Tensor::zeros(mlp.up_weights().shape().to_vec()),
+                            down_weights: Tensor::zeros(mlp.down_weights().shape().to_vec()),
+                        },
+                    })
+                } else { None }
+            }).collect(),
             blocks: blocks
                 .iter()
                 .map(|block| TransformerBlockGradients {
@@ -146,6 +193,19 @@ impl GPTGradients {
             tensors.push(&block.fc1_weights);
             tensors.push(&block.fc2_weights);
         }
+        for block in self.gqa_swiglu_blocks.iter().flatten() {
+            tensors.push(&block.norm1.gamma);
+            tensors.push(&block.norm1.beta);
+            tensors.push(&block.norm2.gamma);
+            tensors.push(&block.norm2.beta);
+            tensors.push(&block.attention.q_weights);
+            tensors.push(&block.attention.k_weights);
+            tensors.push(&block.attention.v_weights);
+            tensors.push(&block.attention.output_weights);
+            tensors.push(&block.mlp.gate_weights);
+            tensors.push(&block.mlp.up_weights);
+            tensors.push(&block.mlp.down_weights);
+        }
         tensors.push(&self.final_norm.gamma);
         tensors.push(&self.final_norm.beta);
         tensors.push(&self.output_weights);
@@ -168,6 +228,19 @@ impl GPTGradients {
             tensors.push(&mut block.attention.output_weights);
             tensors.push(&mut block.fc1_weights);
             tensors.push(&mut block.fc2_weights);
+        }
+        for block in self.gqa_swiglu_blocks.iter_mut().flatten() {
+            tensors.push(&mut block.norm1.gamma);
+            tensors.push(&mut block.norm1.beta);
+            tensors.push(&mut block.norm2.gamma);
+            tensors.push(&mut block.norm2.beta);
+            tensors.push(&mut block.attention.q_weights);
+            tensors.push(&mut block.attention.k_weights);
+            tensors.push(&mut block.attention.v_weights);
+            tensors.push(&mut block.attention.output_weights);
+            tensors.push(&mut block.mlp.gate_weights);
+            tensors.push(&mut block.mlp.up_weights);
+            tensors.push(&mut block.mlp.down_weights);
         }
         tensors.push(&mut self.final_norm.gamma);
         tensors.push(&mut self.final_norm.beta);
@@ -459,11 +532,61 @@ pub fn attention_backward(
     })
 }
 
+
+/// Backward completo del bloque GQA+SwiGLU, sin reinterpretar sus parámetros
+/// como los tensores MHA+GELU del formato legacy.
+pub fn transformer_block_gqa_swiglu_backward(
+    block: &TransformerBlock,
+    input: &Tensor,
+    output_gradient: &Tensor,
+) -> Result<GqaSwiGluBlockBackwardResult> {
+    if !block.uses_gqa() || !block.uses_swiglu() {
+        return Err(Error::new("GQA/SwiGLU backward requires a GQA+SwiGLU block"));
+    }
+    if input.rank() != 3
+        || input.shape()[2] != block.embedding_dim()
+        || output_gradient.shape() != input.shape()
+    {
+        return Err(Error::new("Incompatible shapes in GQA/SwiGLU block backward"));
+    }
+
+    let normalized_attention = block.norm1().forward(input)?;
+    let attention = block.gqa_attention().expect("validated GQA block");
+    let residual = input.add(&attention.forward(&normalized_attention)?.output)?;
+    let normalized_mlp = block.norm2().forward(&residual)?;
+    let mlp = block.swiglu().expect("validated SwiGLU block");
+    let mlp_forward = mlp.forward(&normalized_mlp)?;
+    let mlp_backward = mlp.backward(&normalized_mlp, &mlp_forward, output_gradient)?;
+
+    let norm2_backward = layer_norm_backward(block.norm2(), &residual, &mlp_backward.input_gradient)?;
+    let residual_gradient = output_gradient.add(&norm2_backward.input_gradient)?;
+    let attention_backward = attention.backward(&normalized_attention, &residual_gradient)?;
+    let norm1_backward = layer_norm_backward(
+        block.norm1(),
+        input,
+        &attention_backward.input_gradient,
+    )?;
+    let input_gradient = residual_gradient.add(&norm1_backward.input_gradient)?;
+
+    Ok(GqaSwiGluBlockBackwardResult {
+        input_gradient,
+        parameters: GqaSwiGluBlockGradients {
+            norm1: norm1_backward.parameters,
+            norm2: norm2_backward.parameters,
+            attention: attention_backward.parameters,
+            mlp: mlp_backward.parameters,
+        },
+    })
+}
+
 pub fn transformer_block_backward(
     block: &TransformerBlock,
     input: &Tensor,
     output_gradient: &Tensor,
 ) -> Result<TransformerBlockBackwardResult> {
+    if block.uses_gqa() || block.uses_swiglu() {
+        return Err(Error::new("GQA/SwiGLU backward requires the architecture-aware GPT gradient inventory"));
+    }
     if input.rank() != 3
         || input.shape()[2] != block.embedding_dim()
         || output_gradient.shape() != input.shape()
@@ -531,6 +654,24 @@ pub fn accumulate_attention(
     Ok(())
 }
 
+/// Acumula gradientes GQA+SwiGLU de una aplicación del bloque.
+/// Permite sumar contribuciones cuando el Core recurrente reutiliza los pesos.
+pub fn accumulate_gqa_swiglu_block(
+    target: &mut GqaSwiGluBlockGradients,
+    source: &GqaSwiGluBlockGradients,
+) -> Result<()> {
+    accumulate_layer_norm(&mut target.norm1, &source.norm1)?;
+    accumulate_layer_norm(&mut target.norm2, &source.norm2)?;
+    target.attention.q_weights.add_assign(&source.attention.q_weights)?;
+    target.attention.k_weights.add_assign(&source.attention.k_weights)?;
+    target.attention.v_weights.add_assign(&source.attention.v_weights)?;
+    target.attention.output_weights.add_assign(&source.attention.output_weights)?;
+    target.mlp.gate_weights.add_assign(&source.mlp.gate_weights)?;
+    target.mlp.up_weights.add_assign(&source.mlp.up_weights)?;
+    target.mlp.down_weights.add_assign(&source.mlp.down_weights)?;
+    Ok(())
+}
+
 pub fn accumulate_block(
     target: &mut TransformerBlockGradients,
     source: &TransformerBlockGradients,
@@ -541,4 +682,36 @@ pub fn accumulate_block(
     target.fc1_weights.add_assign(&source.fc1_weights)?;
     target.fc2_weights.add_assign(&source.fc2_weights)?;
     Ok(())
+}
+
+
+#[cfg(test)]
+mod gqa_swiglu_block_backward_tests {
+    use super::*;
+    use crate::transformer::TransformerBlock;
+
+    #[test]
+    fn architecture_aware_block_backward_returns_finite_gradients() {
+        let block = TransformerBlock::new_gqa_swiglu(8, 4, 2, 12, 73, 1.0e-5).unwrap();
+        let input = Tensor::random([1, 3, 8], 79, -0.4, 0.4).unwrap();
+        let output_gradient = Tensor::random([1, 3, 8], 83, -0.2, 0.2).unwrap();
+        let backward = transformer_block_gqa_swiglu_backward(&block, &input, &output_gradient).unwrap();
+        assert_eq!(backward.input_gradient.shape(), input.shape());
+        assert!(backward.input_gradient.data().iter().all(|v| v.is_finite()));
+        for tensor in [
+            &backward.parameters.norm1.gamma,
+            &backward.parameters.norm1.beta,
+            &backward.parameters.norm2.gamma,
+            &backward.parameters.norm2.beta,
+            &backward.parameters.attention.q_weights,
+            &backward.parameters.attention.k_weights,
+            &backward.parameters.attention.v_weights,
+            &backward.parameters.attention.output_weights,
+            &backward.parameters.mlp.gate_weights,
+            &backward.parameters.mlp.up_weights,
+            &backward.parameters.mlp.down_weights,
+        ] {
+            assert!(tensor.data().iter().all(|v| v.is_finite()));
+        }
+    }
 }
