@@ -1300,20 +1300,18 @@ impl GPT {
             let block = &mut blocks[i];
             if count == 11 {
                 let g = gradients.gqa_swiglu_blocks[i].as_ref()?;
-                let a = block.gqa_attention_mut()?;
-                let m = block.swiglu_mut()?;
                 return Some(match index {
                     0 => (block.norm1_mut().gamma_mut(), &g.norm1.gamma),
                     1 => (block.norm1_mut().beta_mut(), &g.norm1.beta),
                     2 => (block.norm2_mut().gamma_mut(), &g.norm2.gamma),
                     3 => (block.norm2_mut().beta_mut(), &g.norm2.beta),
-                    4 => (a.q_weights_mut(), &g.attention.q_weights),
-                    5 => (a.k_weights_mut(), &g.attention.k_weights),
-                    6 => (a.v_weights_mut(), &g.attention.v_weights),
-                    7 => (a.output_weights_mut(), &g.attention.output_weights),
-                    8 => (m.gate_weights_mut(), &g.mlp.gate_weights),
-                    9 => (m.up_weights_mut(), &g.mlp.up_weights),
-                    _ => (m.down_weights_mut(), &g.mlp.down_weights),
+                    4 => (block.gqa_attention_mut()?.q_weights_mut(), &g.attention.q_weights),
+                    5 => (block.gqa_attention_mut()?.k_weights_mut(), &g.attention.k_weights),
+                    6 => (block.gqa_attention_mut()?.v_weights_mut(), &g.attention.v_weights),
+                    7 => (block.gqa_attention_mut()?.output_weights_mut(), &g.attention.output_weights),
+                    8 => (block.swiglu_mut()?.gate_weights_mut(), &g.mlp.gate_weights),
+                    9 => (block.swiglu_mut()?.up_weights_mut(), &g.mlp.up_weights),
+                    _ => (block.swiglu_mut()?.down_weights_mut(), &g.mlp.down_weights),
                 });
             }
             let g = &gradients.blocks[i];
