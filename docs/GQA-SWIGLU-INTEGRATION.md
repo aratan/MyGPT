@@ -12,6 +12,7 @@ At the current PR head:
 - `src/backprop.rs` has block-level GQA+SwiGLU backward and recurrent-gradient accumulation.
 - `src/gpt.rs` exposes `GPT::new_gqa_swiglu`, routes forward/backward through the block architecture, enumerates 11 tensors for GQA+SwiGLU blocks and 10 for legacy blocks, and uses compact GQA KV caches for incremental inference. The legacy checkpoint writer explicitly rejects GQA/SwiGLU.
 - `src/adamw.rs` supports an active-parameter mask, so a hybrid optimizer can delegate disjoint parameter groups without applying two updates to the same tensor. AdamW checkpoint v3 also stores the canonical parameter name and shape per slot; v1/v2 remain readable, while v3 rejects identity/shape mismatches.
+- `GPT::parameter_count()` now sums the active canonical inventory for each block architecture. This corrects GQA/SwiGLU accounting; the legacy compatibility fields allocated inside each advanced block are still present and remain a separate memory-efficiency refactor.
 - `src/muon.rs` provides CPU MuonAdamW with selective matrix routing, momentum/Nesterov, Newton–Schulz, and serialized optimizer state.
 
 ## Required integration shape
@@ -67,4 +68,5 @@ CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture 
 - Added AdamW parameter masking and the CPU MuonAdamW API with disjoint routing and a prepared/validated hybrid update.
 - Added documentation for architecture integration, optimizer state and the unresolved attention decision.
 - Added AdamW v3 parameter identity/shape fingerprints, preserving v1/v2 readers, plus a regression test for same-count/different-shape models.
+- Corrected GPT parameter-count reporting to use the active canonical inventory, with a GQA/SwiGLU regression assertion.
 - Remaining implementation is coordinated across `gpt_train`, architecture-aware model serialization, hybrid bundle persistence and end-to-end resume. Do not patch only the CLI or serialize the new architecture using the legacy format.
