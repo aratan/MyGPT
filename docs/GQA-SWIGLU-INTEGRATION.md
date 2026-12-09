@@ -61,7 +61,9 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon
 - The workflow's “Benchmark CPU Looped Transformer” step was **skipped**. It is not counted as a benchmark result for this PR.
 - GPT checkpoint v3, CPU CLI integration for GQA/SwiGLU and MuonAdamW, and architecture-aware block traces are implemented.
 - Run #48318819415 (CI #383) passed: 100 library tests, 9 `gpt_train` unit tests, CLI train/resume test, Clippy and release build. The exact interrupted-vs-continuous comparison was added and passed in CI #385.
-- Run #48319455808 (CI #386) passed all checks and executed the CPU benchmark: legacy TTC median 3.341 ms/forward (9,578 tokens/s); Prelude/Core/Coda median 3.267 ms/forward (9,794 tokens/s), about 2.2% lower latency / 2.3% higher throughput on the GitHub runner. This is a synthetic forward benchmark, not a local RTX or full training benchmark.
+- Run #48319455808 (CI #386) passed all checks and executed the initial CPU benchmark for legacy TTC, Prelude/Core/Coda and GQA+SwiGLU.
+- Run #48320420380 (CI #389) passed Clippy, tests, release build and the expanded benchmark. Same-run medians: legacy TTC 3.111 ms/forward (10,285 tokens/s), Prelude/Core/Coda legacy 3.115 ms (10,272 tokens/s), GQA+SwiGLU Prelude/Core/Coda 3.245 ms (9,860 tokens/s). This is synthetic forward throughput on a GitHub runner, not a local RTX or full training benchmark.
+- Footprint for this GQA+SwiGLU fixture (batch=1, 4 physical layers, KV capacity 64): 185,472 active trainable parameters; model checkpoint 741,988 bytes; KV cache capacity 65,536 bytes; serialized AdamW state 1,486,576 bytes; serialized MuonAdamW state 1,028,202 bytes (~30.8% smaller optimizer payload). This compares serialized persistent optimizer state only; it does not measure allocator peak, gradients, activations, Newton–Schulz scratch or total process RAM.
 
 ## Implementation log
 
