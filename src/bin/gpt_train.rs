@@ -103,6 +103,17 @@ fn normalized_path(path: &str) -> String {
         .to_string()
 }
 
+fn validate_device_architecture(device: Device, model: &GPT) -> Result<()> {
+    if device != Device::Cpu
+        && model.blocks().iter().any(|block| block.uses_gqa() || block.uses_swiglu())
+    {
+        return Err(Error::new(
+            "GQA+SwiGLU no está disponible en CUDA; usa --device cpu hasta completar el port",
+        ));
+    }
+    Ok(())
+}
+
 fn apply_looped_topology_args(model: &mut GPT, args: &[String]) -> Result<()> {
     let flags = ["--prelude-layers", "--core-layers", "--coda-layers"];
     let supplied = flags.iter().filter(|flag| cli::has(args, flag)).count();
@@ -767,6 +778,7 @@ fn run() -> Result<()> {
         }
     };
     apply_looped_topology_args(&mut model, &args)?;
+    validate_device_architecture(device, &model)?;
     if tokenizer.vocab_size() != model.vocab_size() {
         return Err(Error::new("El vocabulario no es compatible con el modelo"));
     }
@@ -1290,7 +1302,7 @@ fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_looped_topology_args, normalize_resume_path, progress_after_restore, TrainOptimizer};
+    use super::{apply_looped_topology_args, normalize_resume_path, progress_after_restore, validate_device_architecture, TrainOptimizer};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1325,6 +1337,16 @@ mod tests {
             normalize_resume_path(Path::new("/tmp/model.bin")),
             PathBuf::from("/tmp/model.bin")
         );
+    }
+
+    #[test]
+    fn cuda_rejects_restored_gqa_swiglu_models_instead_of_falling_back() {
+        let legacy = super::GPT::new(16, 8, 2, 1, 16, 8, 1, 1.0e-5).unwrap();
+        assert!(validate_device_architecture(super::Device::Cuda, &legacy).is_ok());
+
+        let advanced = super::GPT::new_gqa_swiglu(16, 8, 2, 1, 1, 12, 8, 1, 1.0e-5).unwrap();
+        assert!(validate_device_architecture(super::Device::Cpu, &advanced).is_ok());
+        assert!(validate_device_architecture(super::Device::Cuda, &advanced).is_err());
     }
 
     #[test]
