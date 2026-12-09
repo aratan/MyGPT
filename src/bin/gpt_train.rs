@@ -1,4 +1,5 @@
 use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
+use mini_gpt::muon::{MuonAdamW, MuonAdamWConfig};
 use mini_gpt::cli;
 use mini_gpt::data::{
     ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader,
@@ -16,7 +17,7 @@ use mini_gpt::serialize::write_bytes_atomic;
 use mini_gpt::training_state::{
     load_training_state, LoaderState, MemoryFingerprint, TrainingState,
 };
-use mini_gpt::{Error, Result, Tensor, TestTimeConfig, GPT};
+use mini_gpt::{Error, LoopedTopology, Result, Tensor, TestTimeConfig, GPT};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -102,6 +103,47 @@ fn normalized_path(path: &str) -> String {
         .to_string()
 }
 
+fn validate_device_architecture(device: Device, model: &GPT) -> Result<()> {
+    if device != Device::Cpu
+        && model.blocks().iter().any(|block| block.uses_gqa() || block.uses_swiglu())
+    {
+        return Err(Error::new(
+            "GQA+SwiGLU no está disponible en CUDA; usa --device cpu hasta completar el port",
+        ));
+    }
+    Ok(())
+}
+
+fn default_gqa_kv_heads(query_heads: usize) -> usize {
+    if query_heads <= 1 {
+        return 1;
+    }
+    (1..query_heads)
+        .rev()
+        .find(|kv_heads| query_heads % kv_heads == 0)
+        .unwrap_or(1)
+}
+
+fn apply_looped_topology_args(model: &mut GPT, args: &[String]) -> Result<()> {
+    let flags = ["--prelude-layers", "--core-layers", "--coda-layers"];
+    let supplied = flags.iter().filter(|flag| cli::has(args, flag)).count();
+    if supplied == 0 {
+        return Ok(());
+    }
+    if supplied != flags.len() {
+        return Err(Error::new(
+            "Debes indicar juntos --prelude-layers, --core-layers y --coda-layers",
+        ));
+    }
+    let topology = LoopedTopology::new(
+        cli::size_value(args, "--prelude-layers", 0, 0)?,
+        cli::size_value(args, "--core-layers", 0, 1)?,
+        cli::size_value(args, "--coda-layers", 0, 0)?,
+        model.blocks().len(),
+    )?;
+    model.set_looped_topology(topology)
+}
+
 fn print_help() {
     println!(
         r#"gpt_train - Entrena o reanuda un GPT
@@ -130,11 +172,18 @@ Datos:
   --device <modo>              auto, cpu o cuda (defecto: cpu)
 
 Arquitectura, solo desde cero:
+  --architecture <modo>        gqa-swiglu (defecto en modelos nuevos) o legacy
+  --num-kv-heads <N>           Cabezas KV GQA; defecto: mayor divisor propio de --num-heads
   --embedding-dim <N>          Defecto: 256
   --num-heads <N>              Defecto: 4
-  --num-layers <N>              Defecto: 4
+  --num-layers <N>             Defecto: 4
   --mlp-hidden-dim <N>         Defecto: 1024
-  --max-seq-len <N>             Defecto: 128; máximo: 256
+  --max-seq-len <N>            Defecto: 128; máximo: 256
+
+Topología recurrente (opcional; usar los tres flags juntos, también al reanudar):
+  --prelude-layers <N>         Capas no recurrentes iniciales (defecto: 0)
+  --core-layers <N>            Capas compartidas recurrentes (obligatorio si se configura)
+  --coda-layers <N>            Capas no recurrentes finales (defecto: 0)
 
 Optimización:
   --lr <x>                     Defecto: 0.0003; al reanudar solo se aplica si se indica
@@ -159,14 +208,18 @@ Registro y checkpoints:
   --validation-samples <N>      Secuencias por evaluación (defecto: 16)
   --log-every <N>               Registrar cada N pasos (defecto: 1)
   --output-model <ruta>         Modelo de salida
-  --output-optimizer <ruta>     Estado AdamW de salida
+  --output-optimizer <ruta>     Estado serializado del optimizador
   --output-state <ruta>         Estado de datos de salida
-  --optimizer <ruta>             AdamW de entrada al reanudar
+  --optimizer <ruta>             Estado AdamW de entrada (solo checkpoint legacy)
+  --optimizer-type <tipo>        adamw (defecto) o muon-adamw
+  --muon-lr <x>                  Learning rate Muon (defecto: 0.02)
+  --muon-momentum <x>            Momentum Muon (defecto: 0.95)
+  --muon-ns-steps <N>            Iteraciones Newton-Schulz (defecto: 5)
   --overwrite                    Autoriza sobrescribir salidas
   --help                         Muestra esta ayuda
 
 Los argumentos train/validation deben proporcionarse juntos y no combinarse con --corpus.
-Los checkpoints v2 guardan ambas rutas; los checkpoints v1 mantienen el modo legacy.
+Los bundles guardan modelo, tipo/estado del optimizador y datos; los checkpoints separados legacy siguen siendo compatibles.
 El checkpoint se publica como <model>.ckpt (modelo + AdamW + datos) y luego se
 actualizan los ficheros separados como espejo; al reanudar se prefiere el bundle.
 Los rollbacks restauran el último checkpoint escrito en disco.
@@ -194,12 +247,40 @@ fn evaluate_subset(loader: &mut SequenceLoader, model: &GPT, max_samples: usize)
     Ok(loss_sum / tokens as f64)
 }
 
+enum TrainOptimizer {
+    AdamW(AdamW),
+    Muon(MuonAdamW),
+}
+
+impl TrainOptimizer {
+    fn is_muon(&self) -> bool { matches!(self, Self::Muon(_)) }
+    fn step(&mut self, model: &mut GPT) -> Result<()> { match self { Self::AdamW(v) => v.step(model), Self::Muon(v) => v.step(model) } }
+    fn step_count(&self) -> usize { match self { Self::AdamW(v) => v.step_count(), Self::Muon(v) => v.step_count() } }
+    fn config(&self) -> AdamWConfig { match self { Self::AdamW(v) => *v.config(), Self::Muon(v) => v.config().adamw } }
+    fn set_learning_rate(&mut self, lr: f32) -> Result<()> {
+        match self {
+            Self::AdamW(value) => value.set_learning_rate(lr),
+            Self::Muon(value) => {
+                let current_adamw_lr = value.config().adamw.learning_rate;
+                let scaled_muon_lr = value.config().muon_learning_rate * (lr / current_adamw_lr);
+                value.set_learning_rates(scaled_muon_lr, lr)
+            }
+        }
+    }
+    fn to_bytes(&self) -> Result<Vec<u8>> { match self { Self::AdamW(v) => v.to_bytes(), Self::Muon(v) => v.to_bytes() } }
+    fn from_bytes(data: &[u8], model: &GPT) -> Result<Self> {
+        if data.starts_with(b"MINIMUON") { Ok(Self::Muon(MuonAdamW::from_bytes(data, model)?)) }
+        else if data.starts_with(b"MINIADAM") { Ok(Self::AdamW(AdamW::from_bytes(data, model)?)) }
+        else { Err(Error::new("Tipo de optimizador desconocido en checkpoint")) }
+    }
+}
+
 /// Entrenador con el mismo bucle para CPU y GPU. En CUDA conserva además el
 /// modelo host y el AdamW host como destinos de checkpoint explícitos.
 enum Trainer {
     Cpu {
         model: GPT,
-        optimizer: AdamW,
+        optimizer: TrainOptimizer,
     },
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     Cuda {
@@ -219,6 +300,10 @@ impl Trainer {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             Self::Cuda { host_model, .. } => host_model.parameter_count().total(),
         }
+    }
+
+    fn is_muon(&self) -> bool {
+        match self { Self::Cpu { optimizer, .. } => optimizer.is_muon(), #[cfg(all(feature = "cuda", target_os = "linux"))] Self::Cuda { .. } => false }
     }
 
     fn step_count(&self) -> usize {
@@ -399,7 +484,7 @@ fn write_checkpoint(
     Ok(())
 }
 
-fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer> {
+fn build_trainer(device: Device, model: GPT, optimizer: TrainOptimizer) -> Result<Trainer> {
     match device {
         Device::Cpu => Ok(Trainer::Cpu { model, optimizer }),
         Device::Cuda => {
@@ -408,15 +493,16 @@ fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer
                 let runtime = CudaRuntime::discover()?;
                 let backend = CudaBackend::new(&runtime, 0)?;
                 let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
+                let host_optimizer = match optimizer { TrainOptimizer::AdamW(value) => value, TrainOptimizer::Muon(_) => return Err(Error::new("MuonAdamW todavía no está disponible en CUDA")) };
                 let gpu_optimizer =
-                    CudaOptimizerState::from_adamw(&backend, &gpu_model, &optimizer)?;
+                    CudaOptimizerState::from_adamw(&backend, &gpu_model, &host_optimizer)?;
                 Ok(Trainer::Cuda {
                     _runtime: runtime,
                     backend,
                     model: gpu_model,
                     optimizer: gpu_optimizer,
                     host_model: model,
-                    host_optimizer: optimizer,
+                    host_optimizer,
                 })
             }
             #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -481,12 +567,21 @@ fn run() -> Result<()> {
         &["--help", "--overwrite", "--no-monitor"],
         &[
             "--device",
+            "--architecture",
+            "--optimizer-type",
+            "--muon-lr",
+            "--muon-momentum",
+            "--muon-ns-steps",
+            "--num-kv-heads",
             "--loss-sigma",
             "--grad-limit",
             "--min-entropy-ratio",
             "--early-stop-patience",
             "--max-rollbacks",
             "--train-ttc-cycles",
+            "--prelude-layers",
+            "--core-layers",
+            "--coda-layers",
             "--corpus",
             "--train-corpus",
             "--validation-corpus",
@@ -602,7 +697,7 @@ fn run() -> Result<()> {
     } else {
         if is_resume {
             println!(
-                "Aviso: no existe {}.data; se reanudan pesos y AdamW, pero el muestreo empieza de cero.",
+                "Aviso: no existe {}.data; se reanudan pesos y el optimizador guardado, pero el muestreo empieza de cero.",
                 resume_path.display()
             );
         }
@@ -656,23 +751,44 @@ fn run() -> Result<()> {
     };
 
     let tokenizer = mini_gpt::BpeTokenizer::load(Path::new(&tokenizer_path))?;
-    let model = if is_resume {
+    let architecture = cli::value(&args, "--architecture", "gqa-swiglu")?;
+    if !matches!(architecture.as_str(), "legacy" | "gqa-swiglu") {
+        return Err(Error::new("--architecture debe ser legacy o gqa-swiglu"));
+    }
+    if is_resume && (cli::has(&args, "--architecture") || cli::has(&args, "--num-kv-heads")) {
+        return Err(Error::new("La arquitectura y num-kv-heads al reanudar proceden del checkpoint; no se pueden sobrescribir"));
+    }
+    let mut model = if is_resume {
         match &resume_bundle {
             Some(bundle) => GPT::from_bytes(bundle.model())?,
             None => GPT::load(&resume_path)?,
         }
     } else {
-        GPT::new(
-            tokenizer.vocab_size(),
-            cli::size_value(&args, "--embedding-dim", 256, 1)?,
-            cli::size_value(&args, "--num-heads", 4, 1)?,
-            cli::size_value(&args, "--num-layers", 4, 1)?,
-            cli::size_value(&args, "--mlp-hidden-dim", 1024, 1)?,
-            cli::size_value(&args, "--max-seq-len", 128, 1)?,
-            seed,
-            1.0e-5,
-        )?
+        let vocab = tokenizer.vocab_size();
+        let embedding = cli::size_value(&args, "--embedding-dim", 256, 1)?;
+        let heads = cli::size_value(&args, "--num-heads", 4, 1)?;
+        let layers = cli::size_value(&args, "--num-layers", 4, 1)?;
+        let mlp = cli::size_value(&args, "--mlp-hidden-dim", 1024, 1)?;
+        let max_seq = cli::size_value(&args, "--max-seq-len", 128, 1)?;
+        match architecture.as_str() {
+            "legacy" => {
+                if cli::has(&args, "--num-kv-heads") {
+                    return Err(Error::new("--num-kv-heads solo se usa con --architecture gqa-swiglu"));
+                }
+                GPT::new(vocab, embedding, heads, layers, mlp, max_seq, seed, 1.0e-5)?
+            }
+            "gqa-swiglu" => {
+                let kv_heads = cli::size_value(&args, "--num-kv-heads", default_gqa_kv_heads(heads), 1)?;
+                if device != Device::Cpu {
+                    return Err(Error::new("GQA+SwiGLU solo está disponible en CPU; CUDA queda bloqueado hasta completar su port"));
+                }
+                GPT::new_gqa_swiglu(vocab, embedding, heads, kv_heads, layers, mlp, max_seq, seed, 1.0e-5)?
+            }
+            _ => unreachable!(),
+        }
     };
+    apply_looped_topology_args(&mut model, &args)?;
+    validate_device_architecture(device, &model)?;
     if tokenizer.vocab_size() != model.vocab_size() {
         return Err(Error::new("El vocabulario no es compatible con el modelo"));
     }
@@ -682,9 +798,20 @@ fn run() -> Result<()> {
         ));
     }
 
+    let optimizer_type = cli::value(&args, "--optimizer-type", "adamw")?;
+    if is_resume && (cli::has(&args, "--muon-lr") || cli::has(&args, "--muon-momentum") || cli::has(&args, "--muon-ns-steps")) {
+        return Err(Error::new("Los hiperparámetros Muon se fijan al crear el checkpoint; inicia una nueva sesión para cambiarlos"));
+    }
+    if !matches!(optimizer_type.as_str(), "adamw" | "muon-adamw") { return Err(Error::new("--optimizer-type debe ser adamw o muon-adamw")); }
+    if optimizer_type == "adamw" && (cli::has(&args, "--muon-lr") || cli::has(&args, "--muon-momentum") || cli::has(&args, "--muon-ns-steps")) {
+        return Err(Error::new("Los parámetros --muon-* requieren --optimizer-type muon-adamw"));
+    }
     let mut optimizer = if is_resume {
         if let Some(bundle) = &resume_bundle {
-            AdamW::from_bytes(bundle.optimizer(), &model)?
+            let restored = TrainOptimizer::from_bytes(bundle.optimizer(), &model)?;
+            let stored_type = match &restored { TrainOptimizer::AdamW(_) => "adamw", TrainOptimizer::Muon(_) => "muon-adamw" };
+            if cli::has(&args, "--optimizer-type") && stored_type != optimizer_type { return Err(Error::new("--optimizer-type no coincide con el optimizador guardado en el bundle")); }
+            restored
         } else {
             let optimizer_path = cli::value(
                 &args,
@@ -694,11 +821,18 @@ fn run() -> Result<()> {
                     .to_string_lossy(),
             )?;
             cli::require_input_file(Path::new(&optimizer_path))?;
-            AdamW::load(Path::new(&optimizer_path), &model)?
+            if optimizer_type != "adamw" { return Err(Error::new("MuonAdamW requiere un bundle transaccional; no puede reanudarse desde un espejo AdamW")); }
+            TrainOptimizer::AdamW(AdamW::load(Path::new(&optimizer_path), &model)?)
         }
-    } else {
-        AdamW::new(&model, optimizer_config)?
-    };
+    } else if optimizer_type == "muon-adamw" {
+        TrainOptimizer::Muon(MuonAdamW::new(&model, MuonAdamWConfig {
+            adamw: optimizer_config,
+            muon_learning_rate: cli::float_value(&args, "--muon-lr", 0.02)?,
+            momentum: cli::float_value(&args, "--muon-momentum", 0.95)?,
+            ns_steps: cli::size_value(&args, "--muon-ns-steps", 5, 1)?,
+            ..MuonAdamWConfig::default()
+        })?)
+    } else { TrainOptimizer::AdamW(AdamW::new(&model, optimizer_config)?) };
     // Al reanudar, el checkpoint aporta el learning rate guardado. Un --lr
     // explícito debe poder cambiarlo para reproducir schedules por tramos.
     if is_resume && cli::has(&args, "--lr") {
@@ -822,7 +956,7 @@ fn run() -> Result<()> {
     } else {
         if previous.is_some() {
             println!(
-                "Las rutas o fingerprints del dataset/tokenizador no coinciden (o el estado legacy carece de fingerprints): se conservan pesos y AdamW, pero se reinicia el muestreo."
+                "Las rutas o fingerprints del dataset/tokenizador no coinciden (o el estado legacy carece de fingerprints): se conservan pesos y el optimizador, pero se reinicia el muestreo."
             );
         }
         Err("corpus o vocabulario cambiado".to_string())
@@ -847,7 +981,7 @@ fn run() -> Result<()> {
     let mut session_tokens = 0usize;
     let mut completed = 0usize;
     let mut last_loss = 0.0f32;
-    let mut training_config = *optimizer.config();
+    let mut training_config = optimizer.config();
     let mut monitor = if monitor_enabled {
         Some(TrainingMonitor::new(
             monitor_config,
@@ -872,7 +1006,7 @@ fn run() -> Result<()> {
     let start_time = Instant::now();
 
     println!(
-        "Dispositivo: {}\nModo: {}\nVocabulario: {}\nParámetros: {}\nPasos adicionales: {}\nBatch: {}; acumulación: {}; contexto: {}\nLearning rate: {}\nPaso inicial de AdamW: {}",
+        "Dispositivo: {}\nModo: {}\nVocabulario: {}\nParámetros: {}\nPasos adicionales: {}\nBatch: {}; acumulación: {}; contexto: {}\nLearning rate: {}\nPaso inicial del optimizador: {}",
         device.label(),
         if is_resume { "reanudación" } else { "desde cero" },
         tokenizer.vocab_size(),
@@ -966,12 +1100,12 @@ fn run() -> Result<()> {
                     let restored_set = if path.exists() {
                         let bundle = CheckpointBundle::load(&path)?;
                         let restored = GPT::from_bytes(bundle.model())?;
-                        let restored_optimizer = AdamW::from_bytes(bundle.optimizer(), &restored)?;
+                        let restored_optimizer = TrainOptimizer::from_bytes(bundle.optimizer(), &restored)?;
                         let saved = TrainingState::from_bytes(bundle.state())?;
                         Some((restored, restored_optimizer, Some(saved)))
-                    } else if output.model.exists() && output.optimizer.exists() {
+                    } else if !trainer.is_muon() && output.model.exists() && output.optimizer.exists() {
                         let restored = GPT::load(&output.model)?;
-                        let restored_optimizer = AdamW::load(&output.optimizer, &restored)?;
+                        let restored_optimizer = TrainOptimizer::AdamW(AdamW::load(&output.optimizer, &restored)?);
                         let saved = load_training_state(&output.state).ok();
                         Some((restored, restored_optimizer, saved))
                     } else {
@@ -1004,7 +1138,7 @@ fn run() -> Result<()> {
                                         );
                                     }
                                     Err(error) => {
-                                        // El checkpoint de pesos/AdamW sigue siendo válido aunque
+                                        // El checkpoint de pesos/optimizador sigue siendo válido aunque
                                         // la caché haya cambiado. Reinicia ambos splits para no
                                         // conservar un cursor parcialmente restaurado.
                                         loader.reset_epoch();
@@ -1012,7 +1146,7 @@ fn run() -> Result<()> {
                                         processed_tokens = 0;
                                         epoch = 1;
                                         println!(
-                                            "  Aviso: checkpoint de modelo/AdamW recuperado, pero el estado de datos no es compatible ({error}); se reinicia el muestreo."
+                                            "  Aviso: checkpoint de modelo/optimizador recuperado, pero el estado de datos no es compatible ({error}); se reinicia el muestreo."
                                         );
                                     }
                                 }
@@ -1023,7 +1157,7 @@ fn run() -> Result<()> {
                                 processed_tokens = 0;
                                 epoch = 1;
                                 println!(
-                                    "  Aviso: dataset/tokenizador distinto; se recuperan pesos y AdamW, pero se reinicia el muestreo."
+                                    "  Aviso: dataset/tokenizador distinto; se recuperan pesos y el optimizador, pero se reinicia el muestreo."
                                 );
                             }
                             None => println!(
@@ -1160,7 +1294,7 @@ fn run() -> Result<()> {
     let elapsed = start_time.elapsed().as_secs_f64();
     println!("Última training loss: {last_loss:.6}");
     println!("Pasos adicionales completados: {completed}");
-    println!("Paso total de AdamW: {}", trainer.step_count());
+    println!("Paso total del optimizador: {}", trainer.step_count());
     if let Some(monitor) = &monitor {
         println!("Rollbacks del monitor: {}", monitor.rollback_count());
     }
@@ -1171,15 +1305,33 @@ fn run() -> Result<()> {
     );
     println!("Checkpoint final: {}", output.model.display());
     println!("Bundle transaccional: {}", bundle_path(&output.model).display());
-    println!("AdamW: {}", output.optimizer.display());
+    println!("Estado del optimizador: {}", output.optimizer.display());
     println!("Datos: {}", output.state.display());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_resume_path, progress_after_restore};
+    use super::{apply_looped_topology_args, normalize_resume_path, progress_after_restore, validate_device_architecture, TrainOptimizer};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn optimizer_payload_detects_adamw_and_muon_for_resume() {
+        let model = super::GPT::new(16, 8, 2, 4, 16, 8, 7, 1.0e-5).unwrap();
+        let adam = super::AdamW::new(&model, super::AdamWConfig::default()).unwrap();
+        let adam_bytes = adam.to_bytes().unwrap();
+        assert!(matches!(TrainOptimizer::from_bytes(&adam_bytes, &model).unwrap(), TrainOptimizer::AdamW(_)));
+
+        let muon = super::MuonAdamW::new(&model, super::MuonAdamWConfig::default()).unwrap();
+        let muon_bytes = muon.to_bytes().unwrap();
+        assert!(matches!(TrainOptimizer::from_bytes(&muon_bytes, &model).unwrap(), TrainOptimizer::Muon(_)));
+    }
+
+    #[test]
+    fn optimizer_payload_rejects_unknown_type() {
+        let model = super::GPT::new(16, 8, 2, 4, 16, 8, 7, 1.0e-5).unwrap();
+        assert!(TrainOptimizer::from_bytes(b"NOTANOPT", &model).is_err());
+    }
 
     #[test]
     fn resume_accepts_bundle_path_and_normalizes_to_model_path() {
@@ -1195,6 +1347,63 @@ mod tests {
             normalize_resume_path(Path::new("/tmp/model.bin")),
             PathBuf::from("/tmp/model.bin")
         );
+    }
+
+    #[test]
+    fn new_gqa_models_default_to_a_valid_reduced_kv_head_count() {
+        assert_eq!(super::default_gqa_kv_heads(1), 1);
+        assert_eq!(super::default_gqa_kv_heads(2), 1);
+        assert_eq!(super::default_gqa_kv_heads(3), 1);
+        assert_eq!(super::default_gqa_kv_heads(4), 2);
+        assert_eq!(super::default_gqa_kv_heads(6), 3);
+        assert_eq!(super::default_gqa_kv_heads(8), 4);
+    }
+
+    #[test]
+    fn cuda_rejects_restored_gqa_swiglu_models_instead_of_falling_back() {
+        let legacy = super::GPT::new(16, 8, 2, 1, 16, 8, 1, 1.0e-5).unwrap();
+        assert!(validate_device_architecture(super::Device::Cuda, &legacy).is_ok());
+
+        let advanced = super::GPT::new_gqa_swiglu(16, 8, 2, 1, 1, 12, 8, 1, 1.0e-5).unwrap();
+        assert!(validate_device_architecture(super::Device::Cpu, &advanced).is_ok());
+        assert!(validate_device_architecture(super::Device::Cuda, &advanced).is_err());
+    }
+
+    #[test]
+    fn topology_cli_requires_all_three_segments() {
+        let mut model = super::GPT::new(16, 8, 2, 4, 16, 8, 1, 1.0e-5).unwrap();
+        let args = vec![
+            "gpt_train".to_string(),
+            "--prelude-layers".to_string(),
+            "1".to_string(),
+        ];
+        assert!(apply_looped_topology_args(&mut model, &args).is_err());
+    }
+
+    #[test]
+    fn topology_cli_sets_explicit_partition_and_legacy_is_default() {
+        use mini_gpt::LoopedTopology;
+
+        let mut model = super::GPT::new(16, 8, 2, 4, 16, 8, 1, 1.0e-5).unwrap();
+        apply_looped_topology_args(&mut model, &["gpt_train".to_string()]).unwrap();
+        assert_eq!(model.looped_topology(), LoopedTopology::legacy(4).unwrap());
+
+        let args = vec![
+            "gpt_train".to_string(),
+            "--prelude-layers".to_string(),
+            "1".to_string(),
+            "--core-layers".to_string(),
+            "2".to_string(),
+            "--coda-layers".to_string(),
+            "1".to_string(),
+        ];
+        apply_looped_topology_args(&mut model, &args).unwrap();
+        let configured = LoopedTopology::new(1, 2, 1, 4).unwrap();
+        assert_eq!(model.looped_topology(), configured);
+
+        // Al reanudar sin flags de topología se conserva la configuración del checkpoint.
+        apply_looped_topology_args(&mut model, &["gpt_train".to_string()]).unwrap();
+        assert_eq!(model.looped_topology(), configured);
     }
 
     #[test]

@@ -40,6 +40,7 @@
 ## [Unreleased]
 
 ### Documentation
+- Added the Prelude/Core/Coda Looped Transformer roadmap and architecture addendum, including CPU benchmark methodology and measured results.
 - Auditoría de memoria y rendimiento CUDA medida en RTX 4060 Laptop, en `docs/MEMORY-8GB.md`: pico de VRAM por batch (medido por PID), inventario de copias host-device por paso y análisis del defecto `O(seq·head_dim²)` del kernel de atención.
 - Añadida la guía `docs/CUDA-TRAINING.md` con arquitectura del backend, compilación,
   selección `--device`, entrenamiento/reanudación, validación RTX 4060 y límites actuales.
@@ -49,6 +50,8 @@
 
 
 ### Added
+- Added configurable Prelude/Core/Coda recurrence over existing physical Transformer blocks on CPU and CUDA, CLI flags `--prelude-layers/--core-layers/--coda-layers`, shared Core weights, CPU finite-difference gradient validation, CUDA parity coverage, and model-file v2 with v1 legacy loading.
+- Added an equal-depth CPU benchmark comparing legacy TTC and Prelude/Core/Coda.
 - CUDA caches resolved `CUfunction` handles per module instead of calling `cuModuleGetFunction` on every launch.
 - `tokenizer_train` admite JSONL mediante el selector compartido y muestreo determinista de texto proyectado en dos pasadas.
 - JSONL import hardened: `serde_json` parser isolated in `src/import`, explicit JSON Pointer selector for `gpt_train`, 8 MiB per-record bound, blank-line and duplicate-key rejection, and selector/version-aware cache identity.

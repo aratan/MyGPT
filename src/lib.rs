@@ -19,16 +19,20 @@ pub mod device;
 pub mod embedding;
 pub mod error;
 pub mod gpt;
+pub mod gqa;
 pub mod inference;
 pub mod layer_norm;
 pub mod loss;
+pub mod looped;
 pub mod checkpoint;
 pub mod monitor;
+pub mod muon;
 pub mod ops;
 pub mod rng;
 pub mod serialize;
 pub mod sha256;
 pub mod streaming;
+pub mod swiglu;
 pub mod import;
 pub mod synthetic;
 pub mod tensor;
@@ -57,6 +61,9 @@ pub use transformer::TransformerBlock;
 
 pub mod optim {
     pub use crate::adamw::{clip_gradients, gradient_global_norm, AdamW, AdamWConfig};
+    pub use crate::muon::{MuonAdamW, MuonAdamWConfig};
 }
 
 pub mod adamw;
+
+pub use looped::LoopedTopology;

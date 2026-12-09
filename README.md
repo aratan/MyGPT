@@ -11,7 +11,7 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`; la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay validación física en una RTX 4060 Laptop (sm_89, driver 13.5) mediante tests CPU/CUDA. Seguimiento en [la issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`; la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay tests de paridad CPU/CUDA condicionados a disponibilidad de GPU, pero todavía no se ha completado la aceptación física reproducible de la RTX 4060. El checklist de aceptación final y sus evidencias están en [la issue #2](https://github.com/aratan/MyGPT/issues/2); esa validación permanece pendiente.
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente CUDA Driver API, NVRTC y cuBLAS, y compila kernels en runtime:
@@ -818,3 +818,8 @@ Se comprobó además:
 ## 13. Licencia
 
 Distribuido bajo la licencia MIT. Consulta [LICENSE](LICENSE).
+
+
+## Estado de integración de atención y optimizador
+
+La ruta CPU GQA/MQA + SwiGLU y el optimizador híbrido MuonAdamW (opt-in) están integrados y reanudables; PR #40 se fusionó en la rama Prelude/Core/Coda. Los modelos nuevos de `gpt_train` usan GQA+SwiGLU por defecto; `--architecture legacy` y los checkpoints antiguos conservan MHA+GELU. El port CUDA de GQA/SwiGLU y Muon sigue en issue #39 y se rechaza explícitamente hasta completarlo. La nota histórica GDN+QSA no está especificada y no se mezcla con la decisión GQA actual; consulta [ATTENTION-ARCHITECTURE-STATUS.md](docs/ATTENTION-ARCHITECTURE-STATUS.md). La aceptación física RTX 4060 continúa en issue #2.

@@ -3,11 +3,14 @@
 use crate::attention::AttentionKvCache;
 use crate::backprop::{
     accumulate_block, accumulate_layer_norm, embedding_backward, layer_norm_backward,
-    linear_backward, transformer_block_backward, GPTGradients,
+    linear_backward, transformer_block_backward, transformer_block_gqa_swiglu_backward,
+    accumulate_gqa_swiglu_block, GPTGradients,
 };
 use crate::embedding::Embedding;
+use crate::gqa::GqaKvCache;
 use crate::error::{Error, Result};
 use crate::layer_norm::LayerNorm;
+use crate::looped::LoopedTopology;
 use crate::loss::{cross_entropy, cross_entropy_backward};
 use crate::ops::linear;
 use crate::rng::Rng;
@@ -19,7 +22,7 @@ use std::path::Path;
 
 const INITIALIZATION_SCALE: f32 = 0.02;
 const FILE_MAGIC: &[u8; 8] = b"MINIGPTM";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 3;
 const BLOCK_PARAMETERS: usize = 10;
 
 /// Cómputo adicional en inferencia sin aumentar los pesos.
@@ -93,14 +96,20 @@ pub struct BestOfNResult {
 
 /// KV cache de todas las capas para decodificación incremental.
 #[derive(Clone, Debug)]
+enum LayerKvCache {
+    Mha(AttentionKvCache),
+    Gqa(GqaKvCache),
+}
+
+#[derive(Clone, Debug)]
 pub struct KvCache {
-    layers: Vec<AttentionKvCache>,
+    layers: Vec<LayerKvCache>,
     batch_size: usize,
 }
 
 impl KvCache {
     pub fn len(&self) -> usize {
-        self.layers.first().map_or(0, AttentionKvCache::len)
+        self.layers.first().map_or(0, |layer| match layer { LayerKvCache::Mha(cache) => cache.len(), LayerKvCache::Gqa(cache) => cache.len() })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -117,7 +126,7 @@ impl KvCache {
 
     pub fn clear(&mut self) {
         for layer in &mut self.layers {
-            layer.clear();
+            match layer { LayerKvCache::Mha(cache) => cache.clear(), LayerKvCache::Gqa(cache) => cache.clear() }
         }
     }
 }
@@ -182,6 +191,7 @@ pub struct GPT {
     final_norm: LayerNorm,
     output_weights: Tensor,
     gradients: GPTGradients,
+    topology: LoopedTopology,
 }
 
 impl GPT {
@@ -217,13 +227,43 @@ impl GPT {
             )?);
         }
         let gradients = GPTGradients::zeros(&embedding, &blocks, &final_norm, &output_weights);
+        let topology = LoopedTopology::legacy(num_layers)?;
         let model = Self {
             embedding,
             blocks,
             final_norm,
             output_weights,
             gradients,
+            topology,
         };
+        model.validate_parameters()?;
+        Ok(model)
+    }
+
+    /// Construye un GPT con GQA/MQA y SwiGLU en todos sus bloques.
+    /// Los modelos legacy continúan creándose con `new` (MHA+GELU).
+    pub fn new_gqa_swiglu(
+        vocab_size: usize, embedding_dim: usize, num_query_heads: usize,
+        num_kv_heads: usize, num_layers: usize, mlp_hidden_dim: usize,
+        max_seq_len: usize, seed: u32, epsilon: f32,
+    ) -> Result<Self> {
+        if num_layers == 0 { return Err(Error::new("num_layers must be greater than zero")); }
+        let embedding = Embedding::new(vocab_size, embedding_dim, max_seq_len, seed)?;
+        let final_norm = LayerNorm::new(embedding_dim, epsilon)?;
+        let output_weights = Tensor::random(
+            [embedding_dim, vocab_size], component_seed(seed, num_layers),
+            -INITIALIZATION_SCALE, INITIALIZATION_SCALE,
+        )?;
+        let mut blocks = Vec::with_capacity(num_layers);
+        for layer in 0..num_layers {
+            blocks.push(TransformerBlock::new_gqa_swiglu(
+                embedding_dim, num_query_heads, num_kv_heads, mlp_hidden_dim,
+                component_seed(seed, layer), epsilon,
+            )?);
+        }
+        let gradients = GPTGradients::zeros(&embedding, &blocks, &final_norm, &output_weights);
+        let topology = LoopedTopology::legacy(num_layers)?;
+        let model = Self { embedding, blocks, final_norm, output_weights, gradients, topology };
         model.validate_parameters()?;
         Ok(model)
     }
@@ -261,22 +301,33 @@ impl GPT {
         test_time.validate()?;
         let injection = self.embedding.forward(token_ids, batch_size, seq_len)?;
         let mut hidden = injection.clone();
-        for block in &self.blocks {
-            hidden = block.forward(&hidden)?;
+        for layer in self.topology.prelude_range() {
+            hidden = self.blocks[layer].forward(&hidden)?;
         }
-        let mut cycles = 1usize;
-        for _ in 0..test_time.extra_cycles {
-            let mut input = hidden.clone();
-            input.add_assign(&injection)?;
-            for block in &self.blocks {
-                input = block.forward(&input)?;
+        let core = self.topology.core_range();
+        let mut cycles = 0usize;
+        for cycle in 0..=test_time.extra_cycles {
+            let previous = if cycle > 0 && test_time.halt_tolerance > 0.0 {
+                Some(hidden.clone())
+            } else {
+                None
+            };
+            if cycle > 0 {
+                hidden.add_assign(&injection)?;
+            }
+            for layer in core.clone() {
+                hidden = self.blocks[layer].forward(&hidden)?;
             }
             cycles += 1;
-            let change = relative_hidden_change(&input, &hidden)?;
-            hidden = input;
-            if test_time.halt_tolerance > 0.0 && change < test_time.halt_tolerance {
-                break;
+            if let Some(previous) = previous {
+                let change = relative_hidden_change(&hidden, &previous)?;
+                if change < test_time.halt_tolerance {
+                    break;
+                }
             }
+        }
+        for layer in self.topology.coda_range() {
+            hidden = self.blocks[layer].forward(&hidden)?;
         }
         Ok((self.final_norm.forward(&hidden)?, cycles))
     }
@@ -293,18 +344,15 @@ impl GPT {
                 "Dimensión incompatible con el número de cabezales",
             ));
         }
-        let layers = self
-            .blocks
-            .iter()
-            .map(|_| {
-                AttentionKvCache::new(
-                    batch_size,
-                    num_heads,
-                    embedding_dim / num_heads,
-                    self.max_seq_len(),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let layers = self.blocks.iter().map(|block| {
+            if let Some(attention) = block.gqa_attention() {
+                Ok(LayerKvCache::Gqa(attention.new_kv_cache(batch_size, self.max_seq_len())?))
+            } else {
+                Ok(LayerKvCache::Mha(AttentionKvCache::new(
+                    batch_size, num_heads, embedding_dim / num_heads, self.max_seq_len(),
+                )?))
+            }
+        }).collect::<Result<Vec<_>>>()?;
         Ok(KvCache { layers, batch_size })
     }
 
@@ -338,7 +386,11 @@ impl GPT {
             .embedding
             .forward_at(token_ids, batch_size, seq_len, start)?;
         for (block, layer_cache) in self.blocks.iter().zip(cache.layers.iter_mut()) {
-            hidden = block.forward_cached(&hidden, layer_cache)?;
+            hidden = match layer_cache {
+                LayerKvCache::Mha(layer) if !block.uses_gqa() => block.forward_cached(&hidden, layer)?,
+                LayerKvCache::Gqa(layer) if block.uses_gqa() => block.forward_cached_gqa(&hidden, layer)?,
+                _ => return Err(Error::new("KV cache architecture does not match Transformer block")),
+            };
         }
         let features = self.final_norm.forward(&hidden)?;
         linear(&features, &self.output_weights)
@@ -439,24 +491,33 @@ impl GPT {
             )));
         }
         self.validate_parameters()?;
+        self.topology.validate(self.blocks.len())?;
         let injection = self.embedding.forward(token_ids, batch_size, seq_len)?;
-        let mut block_inputs = Vec::with_capacity(self.blocks.len());
+        let mut prelude_inputs = Vec::with_capacity(self.topology.prelude_layers());
         let mut hidden = injection.clone();
-        for block in &self.blocks {
-            block_inputs.push(hidden);
-            hidden = block.forward(&block_inputs[block_inputs.len() - 1])?;
+        for layer in self.topology.prelude_range() {
+            prelude_inputs.push(hidden.clone());
+            hidden = self.blocks[layer].forward(&hidden)?;
         }
-        let mut cycle_inputs: Vec<Vec<Tensor>> = Vec::with_capacity(cycles.saturating_sub(1));
-        for _ in 1..cycles {
-            let mut input = hidden.clone();
-            input.add_assign(&injection)?;
-            let mut inputs = Vec::with_capacity(self.blocks.len());
-            for block in &self.blocks {
-                inputs.push(input.clone());
-                input = block.forward(&inputs[inputs.len() - 1])?;
+
+        let core_range = self.topology.core_range();
+        let mut core_inputs: Vec<Vec<Tensor>> = Vec::with_capacity(cycles);
+        for cycle in 0..cycles {
+            if cycle > 0 {
+                hidden.add_assign(&injection)?;
             }
-            cycle_inputs.push(inputs);
-            hidden = input;
+            let mut inputs = Vec::with_capacity(core_range.len());
+            for layer in core_range.clone() {
+                inputs.push(hidden.clone());
+                hidden = self.blocks[layer].forward(&hidden)?;
+            }
+            core_inputs.push(inputs);
+        }
+
+        let mut coda_inputs = Vec::with_capacity(self.topology.coda_layers());
+        for layer in self.topology.coda_range() {
+            coda_inputs.push(hidden.clone());
+            hidden = self.blocks[layer].forward(&hidden)?;
         }
 
         let final_input = hidden;
@@ -481,33 +542,21 @@ impl GPT {
         let mut hidden_gradient = final_norm_backward.input_gradient;
         let mut injection_gradient = Tensor::zeros(final_input.shape().to_vec());
 
-        for inputs in cycle_inputs.iter().rev() {
-            for layer in (0..self.blocks.len()).rev() {
-                let block_backward = transformer_block_backward(
-                    &self.blocks[layer],
-                    &inputs[layer],
-                    &hidden_gradient,
-                )?;
-                accumulate_block(
-                    &mut self.gradients.blocks[layer],
-                    &block_backward.parameters,
-                )?;
-                hidden_gradient = block_backward.input_gradient;
-            }
-            injection_gradient.add_assign(&hidden_gradient)?;
+        for (offset, layer) in self.topology.coda_range().enumerate().rev() {
+            hidden_gradient = self.backward_block_and_accumulate(layer, &coda_inputs[offset], &hidden_gradient)?;
         }
 
-        for layer in (0..self.blocks.len()).rev() {
-            let block_backward = transformer_block_backward(
-                &self.blocks[layer],
-                &block_inputs[layer],
-                &hidden_gradient,
-            )?;
-            accumulate_block(
-                &mut self.gradients.blocks[layer],
-                &block_backward.parameters,
-            )?;
-            hidden_gradient = block_backward.input_gradient;
+        for (cycle, inputs) in core_inputs.iter().enumerate().rev() {
+            for (offset, layer) in core_range.clone().enumerate().rev() {
+                hidden_gradient = self.backward_block_and_accumulate(layer, &inputs[offset], &hidden_gradient)?;
+            }
+            if cycle > 0 {
+                injection_gradient.add_assign(&hidden_gradient)?;
+            }
+        }
+
+        for (offset, layer) in self.topology.prelude_range().enumerate().rev() {
+            hidden_gradient = self.backward_block_and_accumulate(layer, &prelude_inputs[offset], &hidden_gradient)?;
         }
         hidden_gradient.add_assign(&injection_gradient)?;
 
@@ -886,6 +935,19 @@ impl GPT {
         writer.u64(self.mlp_hidden_dim() as u64);
         writer.u64(self.max_seq_len() as u64);
         writer.f32(self.epsilon());
+        writer.u64(self.topology.prelude_layers() as u64);
+        writer.u64(self.topology.core_layers() as u64);
+        writer.u64(self.topology.coda_layers() as u64);
+        let advanced = self.blocks.iter().all(|block| block.uses_gqa() && block.uses_swiglu());
+        let legacy = self.blocks.iter().all(|block| !block.uses_gqa() && !block.uses_swiglu());
+        if !advanced && !legacy {
+            return Err(Error::new("Mixed Transformer block architectures cannot be serialized"));
+        }
+        writer.u32(if advanced { 1 } else { 0 });
+        let num_kv_heads = if advanced {
+            self.blocks[0].gqa_attention().ok_or_else(|| Error::new("Missing GQA attention"))?.num_kv_heads()
+        } else { self.num_heads() };
+        writer.u64(num_kv_heads as u64);
         writer.tensor(self.embedding.token_embeddings());
         writer.tensor(self.embedding.positional_embeddings());
         for block in &self.blocks {
@@ -893,12 +955,23 @@ impl GPT {
             writer.tensor(block.norm1().beta());
             writer.tensor(block.norm2().gamma());
             writer.tensor(block.norm2().beta());
-            writer.tensor(block.attention().q_weights());
-            writer.tensor(block.attention().k_weights());
-            writer.tensor(block.attention().v_weights());
-            writer.tensor(block.attention().output_weights());
-            writer.tensor(block.fc1_weights());
-            writer.tensor(block.fc2_weights());
+            if let Some(attention) = block.gqa_attention() {
+                writer.tensor(attention.q_weights());
+                writer.tensor(attention.k_weights());
+                writer.tensor(attention.v_weights());
+                writer.tensor(attention.output_weights());
+                let mlp = block.swiglu().ok_or_else(|| Error::new("Missing SwiGLU MLP"))?;
+                writer.tensor(mlp.gate_weights());
+                writer.tensor(mlp.up_weights());
+                writer.tensor(mlp.down_weights());
+            } else {
+                writer.tensor(block.attention().q_weights());
+                writer.tensor(block.attention().k_weights());
+                writer.tensor(block.attention().v_weights());
+                writer.tensor(block.attention().output_weights());
+                writer.tensor(block.fc1_weights());
+                writer.tensor(block.fc2_weights());
+            }
         }
         writer.tensor(self.final_norm.gamma());
         writer.tensor(self.final_norm.beta());
@@ -920,7 +993,8 @@ impl GPT {
 
     fn from_reader(mut reader: BytesReader) -> Result<Self> {
         reader.magic(FILE_MAGIC)?;
-        if reader.u32()? != FILE_VERSION {
+        let file_version = reader.u32()?;
+        if file_version != 1 && file_version != 2 && file_version != FILE_VERSION {
             return Err(Error::new("Unsupported GPT file version"));
         }
         let vocab_size = reader.dimension()?;
@@ -929,13 +1003,40 @@ impl GPT {
         let num_layers = reader.dimension()?;
         let mlp_hidden_dim = reader.dimension()?;
         let max_seq_len = reader.dimension()?;
-        if embedding_dim % num_heads != 0 {
+        if num_heads == 0 || embedding_dim % num_heads != 0 {
             return Err(Error::new("Invalid GPT head configuration"));
         }
         let epsilon = reader.f32()?;
         if !epsilon.is_finite() || epsilon <= 0.0 {
             return Err(Error::new("Invalid epsilon in GPT file"));
         }
+        let topology = if file_version == 1 {
+            LoopedTopology::legacy(num_layers)?
+        } else {
+            LoopedTopology::new(
+                usize::try_from(reader.u64()?)
+                    .map_err(|_| Error::new("Prelude layer count exceeds usize"))?,
+                usize::try_from(reader.u64()?)
+                    .map_err(|_| Error::new("Core layer count exceeds usize"))?,
+                usize::try_from(reader.u64()?)
+                    .map_err(|_| Error::new("Coda layer count exceeds usize"))?,
+                num_layers,
+            )?
+        };
+        let (architecture, num_kv_heads) = if file_version >= 3 {
+            let architecture = reader.u32()?;
+            if architecture > 1 {
+                return Err(Error::new("Unsupported GPT Transformer architecture"));
+            }
+            let kv_heads = reader.dimension()?;
+            if architecture == 0 && kv_heads != num_heads {
+                return Err(Error::new("Legacy MHA checkpoint has inconsistent KV head count"));
+            }
+            if architecture == 1 && (kv_heads == 0 || num_heads % kv_heads != 0) {
+                return Err(Error::new("Invalid GQA checkpoint head configuration"));
+            }
+            (architecture, kv_heads)
+        } else { (0, num_heads) };
 
         let token_values = vocab_size
             .checked_mul(embedding_dim)
@@ -949,13 +1050,24 @@ impl GPT {
         let mlp_values = embedding_dim
             .checked_mul(mlp_hidden_dim)
             .ok_or_else(|| Error::new("GPT dimensions exceed usize range"))?;
+        let kv_head_dim = embedding_dim / num_heads;
+        let kv_width = num_kv_heads.checked_mul(kv_head_dim)
+            .ok_or_else(|| Error::new("GPT KV dimensions exceed usize range"))?;
+        let kv_values = embedding_dim.checked_mul(kv_width)
+            .ok_or_else(|| Error::new("GPT KV matrix dimensions exceed usize range"))?;
         let output_values = embedding_dim
             .checked_mul(vocab_size)
             .ok_or_else(|| Error::new("GPT dimensions exceed usize range"))?;
         let block_values = (|| -> Option<usize> {
             let mut value = 4usize.checked_mul(embedding_dim)?;
-            value = value.checked_add(matrix_values.checked_mul(4)?)?;
-            value = value.checked_add(mlp_values.checked_mul(2)?)?;
+            if architecture == 1 {
+                value = value.checked_add(matrix_values.checked_mul(2)?)?;
+                value = value.checked_add(kv_values.checked_mul(2)?)?;
+                value = value.checked_add(mlp_values.checked_mul(3)?)?;
+            } else {
+                value = value.checked_add(matrix_values.checked_mul(4)?)?;
+                value = value.checked_add(mlp_values.checked_mul(2)?)?;
+            }
             Some(value)
         })()
         .ok_or_else(|| Error::new("GPT parameter count exceeds usize range"))?;
@@ -971,16 +1083,18 @@ impl GPT {
             return Err(Error::new("GPT dimensions do not match file size"));
         }
 
-        let mut model = Self::new(
-            vocab_size,
-            embedding_dim,
-            num_heads,
-            num_layers,
-            mlp_hidden_dim,
-            max_seq_len,
-            0,
-            epsilon,
-        )?;
+        let mut model = if architecture == 1 {
+            Self::new_gqa_swiglu(
+                vocab_size, embedding_dim, num_heads, num_kv_heads,
+                num_layers, mlp_hidden_dim, max_seq_len, 0, epsilon,
+            )?
+        } else {
+            Self::new(
+                vocab_size, embedding_dim, num_heads, num_layers,
+                mlp_hidden_dim, max_seq_len, 0, epsilon,
+            )?
+        };
+        model.topology = topology;
         model
             .embedding
             .token_embeddings_mut()
@@ -1002,34 +1116,48 @@ impl GPT {
             let beta2 = Tensor::new([embedding_dim], reader.values(embedding_dim)?)?;
             block.norm1_mut().set_parameters(gamma1, beta1)?;
             block.norm2_mut().set_parameters(gamma2, beta2)?;
-            let attention = crate::attention::CausalSelfAttention::from_tensors(
-                num_heads,
-                Tensor::new(
-                    [embedding_dim, embedding_dim],
-                    reader.values(matrix_values)?,
-                )?,
-                Tensor::new(
-                    [embedding_dim, embedding_dim],
-                    reader.values(matrix_values)?,
-                )?,
-                Tensor::new(
-                    [embedding_dim, embedding_dim],
-                    reader.values(matrix_values)?,
-                )?,
-                Tensor::new(
-                    [embedding_dim, embedding_dim],
-                    reader.values(matrix_values)?,
-                )?,
-            )?;
-            block.set_attention(attention);
-            block.fc1_weights_mut().clone_from(&Tensor::new(
-                [embedding_dim, mlp_hidden_dim],
-                reader.values(mlp_values)?,
-            )?);
-            block.fc2_weights_mut().clone_from(&Tensor::new(
-                [mlp_hidden_dim, embedding_dim],
-                reader.values(mlp_values)?,
-            )?);
+            if architecture == 1 {
+                let attention = block.gqa_attention_mut()
+                    .ok_or_else(|| Error::new("Missing GQA attention in restored model"))?;
+                attention.q_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, embedding_dim], reader.values(matrix_values)?,
+                )?);
+                attention.k_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, kv_width], reader.values(kv_values)?,
+                )?);
+                attention.v_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, kv_width], reader.values(kv_values)?,
+                )?);
+                attention.output_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, embedding_dim], reader.values(matrix_values)?,
+                )?);
+                let mlp = block.swiglu_mut()
+                    .ok_or_else(|| Error::new("Missing SwiGLU MLP in restored model"))?;
+                mlp.gate_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, mlp_hidden_dim], reader.values(mlp_values)?,
+                )?);
+                mlp.up_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, mlp_hidden_dim], reader.values(mlp_values)?,
+                )?);
+                mlp.down_weights_mut().clone_from(&Tensor::new(
+                    [mlp_hidden_dim, embedding_dim], reader.values(mlp_values)?,
+                )?);
+            } else {
+                let attention = crate::attention::CausalSelfAttention::from_tensors(
+                    num_heads,
+                    Tensor::new([embedding_dim, embedding_dim], reader.values(matrix_values)?)?,
+                    Tensor::new([embedding_dim, embedding_dim], reader.values(matrix_values)?)?,
+                    Tensor::new([embedding_dim, embedding_dim], reader.values(matrix_values)?)?,
+                    Tensor::new([embedding_dim, embedding_dim], reader.values(matrix_values)?)?,
+                )?;
+                block.set_attention(attention);
+                block.fc1_weights_mut().clone_from(&Tensor::new(
+                    [embedding_dim, mlp_hidden_dim], reader.values(mlp_values)?,
+                )?);
+                block.fc2_weights_mut().clone_from(&Tensor::new(
+                    [mlp_hidden_dim, embedding_dim], reader.values(mlp_values)?,
+                )?);
+            }
         }
         let final_gamma = Tensor::new([embedding_dim], reader.values(embedding_dim)?)?;
         let final_beta = Tensor::new([embedding_dim], reader.values(embedding_dim)?)?;
@@ -1075,27 +1203,40 @@ impl GPT {
         self.final_norm.epsilon()
     }
 
+    /// Topología Prelude/Core/Coda activa.
+    pub fn looped_topology(&self) -> LoopedTopology {
+        self.topology
+    }
+
+    /// Cambia la partición de bloques físicos sin crear ni copiar parámetros.
+    pub fn set_looped_topology(&mut self, topology: LoopedTopology) -> Result<()> {
+        topology.validate(self.blocks.len())?;
+        self.topology = topology;
+        Ok(())
+    }
+
     pub fn parameter_count(&self) -> GPTParameterCount {
-        let mut count = GPTParameterCount {
-            embeddings: self.embedding.token_embeddings().size()
-                + self.embedding.positional_embeddings().size(),
-            ..Default::default()
-        };
-        for block in &self.blocks {
-            count.transformer_blocks += block.norm1().gamma().size()
-                + block.norm1().beta().size()
-                + block.norm2().gamma().size()
-                + block.norm2().beta().size()
-                + block.attention().q_weights().size()
-                + block.attention().k_weights().size()
-                + block.attention().v_weights().size()
-                + block.attention().output_weights().size()
-                + block.fc1_weights().size()
-                + block.fc2_weights().size();
+        let total = self.parameter_count_refs();
+        let embeddings = self.embedding.token_embeddings().size()
+            + self.embedding.positional_embeddings().size();
+        // Count the canonical trainable inventory rather than the backing
+        // legacy fields. GQA/SwiGLU blocks retain compatibility storage for
+        // legacy accessors, but those unused tensors are not trainable params.
+        let mut transformer_blocks = 0usize;
+        for index in 2..total.saturating_sub(3) {
+            if let Some((parameter, _)) = self.parameter(index) {
+                transformer_blocks += parameter.size();
+            }
         }
-        count.final_layer_norm = self.final_norm.gamma().size() + self.final_norm.beta().size();
-        count.output_projection = self.output_weights.size();
-        count
+        let final_layer_norm = self.final_norm.gamma().size()
+            + self.final_norm.beta().size();
+        let output_projection = self.output_weights.size();
+        GPTParameterCount {
+            embeddings,
+            transformer_blocks,
+            final_layer_norm,
+            output_projection,
+        }
     }
 
     pub fn zero_grad(&mut self) {
@@ -1149,151 +1290,152 @@ impl GPT {
     }
 
     /// Número total de tensores de parámetros (y de gradientes).
+    fn backward_block_and_accumulate(
+        &mut self, layer: usize, input: &Tensor, output_gradient: &Tensor,
+    ) -> Result<Tensor> {
+        if self.blocks[layer].uses_gqa() && self.blocks[layer].uses_swiglu() {
+            let result = transformer_block_gqa_swiglu_backward(&self.blocks[layer], input, output_gradient)?;
+            let target = self.gradients.gqa_swiglu_blocks[layer].as_mut()
+                .ok_or_else(|| Error::new("Missing GQA/SwiGLU gradient storage"))?;
+            accumulate_gqa_swiglu_block(target, &result.parameters)?;
+            Ok(result.input_gradient)
+        } else {
+            let result = transformer_block_backward(&self.blocks[layer], input, output_gradient)?;
+            accumulate_block(&mut self.gradients.blocks[layer], &result.parameters)?;
+            Ok(result.input_gradient)
+        }
+    }
+
+    /// Número de tensores entrenables según la arquitectura de cada bloque.
     pub fn parameter_count_refs(&self) -> usize {
-        2 + self.blocks.len() * BLOCK_PARAMETERS + 3
+        5 + self.blocks.iter().map(|block| if block.uses_gqa() && block.uses_swiglu() { 11 } else { BLOCK_PARAMETERS }).sum::<usize>()
     }
 
-    /// `(parámetro, gradiente)` del índice indicado.
-    pub fn parameter(&self, index: usize) -> Option<(&Tensor, &Tensor)> {
-        if index == 0 {
-            return Some((
-                self.embedding.token_embeddings(),
-                &self.gradients.embedding.token_embeddings,
-            ));
-        }
-        if index == 1 {
-            return Some((
-                self.embedding.positional_embeddings(),
-                &self.gradients.embedding.positional_embeddings,
-            ));
-        }
-        let final_base = 2 + self.blocks.len() * BLOCK_PARAMETERS;
-        if index < final_base {
-            let relative = index - 2;
-            let block = &self.blocks[relative / BLOCK_PARAMETERS];
-            let gradient = &self.gradients.blocks[relative / BLOCK_PARAMETERS];
-            return Some(match relative % BLOCK_PARAMETERS {
-                0 => (block.norm1().gamma(), &gradient.norm1.gamma),
-                1 => (block.norm1().beta(), &gradient.norm1.beta),
-                2 => (block.norm2().gamma(), &gradient.norm2.gamma),
-                3 => (block.norm2().beta(), &gradient.norm2.beta),
-                4 => (block.attention().q_weights(), &gradient.attention.q_weights),
-                5 => (block.attention().k_weights(), &gradient.attention.k_weights),
-                6 => (block.attention().v_weights(), &gradient.attention.v_weights),
-                7 => (
-                    block.attention().output_weights(),
-                    &gradient.attention.output_weights,
-                ),
-                8 => (block.fc1_weights(), &gradient.fc1_weights),
-                _ => (block.fc2_weights(), &gradient.fc2_weights),
+    /// Inventario canónico: embeddings, tensores por bloque y cabeza final.
+    pub fn parameter(&self, mut index: usize) -> Option<(&Tensor, &Tensor)> {
+        if index == 0 { return Some((self.embedding.token_embeddings(), &self.gradients.embedding.token_embeddings)); }
+        if index == 1 { return Some((self.embedding.positional_embeddings(), &self.gradients.embedding.positional_embeddings)); }
+        index -= 2;
+        for (block, legacy, advanced) in self.blocks.iter().zip(&self.gradients.blocks).zip(&self.gradients.gqa_swiglu_blocks).map(|((b,l),a)|(b,l,a)) {
+            let count = if block.uses_gqa() && block.uses_swiglu() { 11 } else { BLOCK_PARAMETERS };
+            if index >= count { index -= count; continue; }
+            if count == 11 {
+                let g = advanced.as_ref()?;
+                let a = block.gqa_attention()?;
+                let m = block.swiglu()?;
+                return Some(match index {
+                    0 => (block.norm1().gamma(), &g.norm1.gamma),
+                    1 => (block.norm1().beta(), &g.norm1.beta),
+                    2 => (block.norm2().gamma(), &g.norm2.gamma),
+                    3 => (block.norm2().beta(), &g.norm2.beta),
+                    4 => (a.q_weights(), &g.attention.q_weights),
+                    5 => (a.k_weights(), &g.attention.k_weights),
+                    6 => (a.v_weights(), &g.attention.v_weights),
+                    7 => (a.output_weights(), &g.attention.output_weights),
+                    8 => (m.gate_weights(), &g.mlp.gate_weights),
+                    9 => (m.up_weights(), &g.mlp.up_weights),
+                    _ => (m.down_weights(), &g.mlp.down_weights),
+                });
+            }
+            return Some(match index {
+                0 => (block.norm1().gamma(), &legacy.norm1.gamma),
+                1 => (block.norm1().beta(), &legacy.norm1.beta),
+                2 => (block.norm2().gamma(), &legacy.norm2.gamma),
+                3 => (block.norm2().beta(), &legacy.norm2.beta),
+                4 => (block.attention().q_weights(), &legacy.attention.q_weights),
+                5 => (block.attention().k_weights(), &legacy.attention.k_weights),
+                6 => (block.attention().v_weights(), &legacy.attention.v_weights),
+                7 => (block.attention().output_weights(), &legacy.attention.output_weights),
+                8 => (block.fc1_weights(), &legacy.fc1_weights),
+                _ => (block.fc2_weights(), &legacy.fc2_weights),
             });
         }
-        Some(match index - final_base {
-            0 => (self.final_norm.gamma(), &self.gradients.final_norm.gamma),
-            1 => (self.final_norm.beta(), &self.gradients.final_norm.beta),
-            2 => (&self.output_weights, &self.gradients.output_weights),
-            _ => return None,
-        })
+        index -= 0;
+        match index {
+            0 => Some((self.final_norm.gamma(), &self.gradients.final_norm.gamma)),
+            1 => Some((self.final_norm.beta(), &self.gradients.final_norm.beta)),
+            2 => Some((&self.output_weights, &self.gradients.output_weights)),
+            _ => None,
+        }
     }
 
-    /// `(parámetro mutable, gradiente)` del índice indicado.
-    pub fn parameter_mut(&mut self, index: usize) -> Option<(&mut Tensor, &Tensor)> {
-        let Self {
-            embedding,
-            blocks,
-            final_norm,
-            output_weights,
-            gradients,
-            ..
-        } = self;
-        if index == 0 {
-            return Some((
-                embedding.token_embeddings_mut(),
-                &gradients.embedding.token_embeddings,
-            ));
-        }
-        if index == 1 {
-            return Some((
-                embedding.positional_embeddings_mut(),
-                &gradients.embedding.positional_embeddings,
-            ));
-        }
-        let final_base = 2 + blocks.len() * BLOCK_PARAMETERS;
-        if index < final_base {
-            let relative = index - 2;
-            let block = &mut blocks[relative / BLOCK_PARAMETERS];
-            let gradient = &gradients.blocks[relative / BLOCK_PARAMETERS];
-            return Some(match relative % BLOCK_PARAMETERS {
-                0 => (block.norm1_mut().gamma_mut(), &gradient.norm1.gamma),
-                1 => (block.norm1_mut().beta_mut(), &gradient.norm1.beta),
-                2 => (block.norm2_mut().gamma_mut(), &gradient.norm2.gamma),
-                3 => (block.norm2_mut().beta_mut(), &gradient.norm2.beta),
-                4 => (
-                    block.attention_mut().q_weights_mut(),
-                    &gradient.attention.q_weights,
-                ),
-                5 => (
-                    block.attention_mut().k_weights_mut(),
-                    &gradient.attention.k_weights,
-                ),
-                6 => (
-                    block.attention_mut().v_weights_mut(),
-                    &gradient.attention.v_weights,
-                ),
-                7 => (
-                    block.attention_mut().output_weights_mut(),
-                    &gradient.attention.output_weights,
-                ),
-                8 => (block.fc1_weights_mut(), &gradient.fc1_weights),
-                _ => (block.fc2_weights_mut(), &gradient.fc2_weights),
+    pub fn parameter_mut(&mut self, mut index: usize) -> Option<(&mut Tensor, &Tensor)> {
+        let Self { embedding, blocks, final_norm, output_weights, gradients, .. } = self;
+        if index == 0 { return Some((embedding.token_embeddings_mut(), &gradients.embedding.token_embeddings)); }
+        if index == 1 { return Some((embedding.positional_embeddings_mut(), &gradients.embedding.positional_embeddings)); }
+        index -= 2;
+        for i in 0..blocks.len() {
+            let count = if blocks[i].uses_gqa() && blocks[i].uses_swiglu() { 11 } else { BLOCK_PARAMETERS };
+            if index >= count { index -= count; continue; }
+            let block = &mut blocks[i];
+            if count == 11 {
+                let g = gradients.gqa_swiglu_blocks[i].as_ref()?;
+                return Some(match index {
+                    0 => (block.norm1_mut().gamma_mut(), &g.norm1.gamma),
+                    1 => (block.norm1_mut().beta_mut(), &g.norm1.beta),
+                    2 => (block.norm2_mut().gamma_mut(), &g.norm2.gamma),
+                    3 => (block.norm2_mut().beta_mut(), &g.norm2.beta),
+                    4 => (block.gqa_attention_mut()?.q_weights_mut(), &g.attention.q_weights),
+                    5 => (block.gqa_attention_mut()?.k_weights_mut(), &g.attention.k_weights),
+                    6 => (block.gqa_attention_mut()?.v_weights_mut(), &g.attention.v_weights),
+                    7 => (block.gqa_attention_mut()?.output_weights_mut(), &g.attention.output_weights),
+                    8 => (block.swiglu_mut()?.gate_weights_mut(), &g.mlp.gate_weights),
+                    9 => (block.swiglu_mut()?.up_weights_mut(), &g.mlp.up_weights),
+                    _ => (block.swiglu_mut()?.down_weights_mut(), &g.mlp.down_weights),
+                });
+            }
+            let g = &gradients.blocks[i];
+            return Some(match index {
+                0 => (block.norm1_mut().gamma_mut(), &g.norm1.gamma),
+                1 => (block.norm1_mut().beta_mut(), &g.norm1.beta),
+                2 => (block.norm2_mut().gamma_mut(), &g.norm2.gamma),
+                3 => (block.norm2_mut().beta_mut(), &g.norm2.beta),
+                4 => (block.attention_mut().q_weights_mut(), &g.attention.q_weights),
+                5 => (block.attention_mut().k_weights_mut(), &g.attention.k_weights),
+                6 => (block.attention_mut().v_weights_mut(), &g.attention.v_weights),
+                7 => (block.attention_mut().output_weights_mut(), &g.attention.output_weights),
+                8 => (block.fc1_weights_mut(), &g.fc1_weights),
+                _ => (block.fc2_weights_mut(), &g.fc2_weights),
             });
         }
-        Some(match index - final_base {
-            0 => (final_norm.gamma_mut(), &gradients.final_norm.gamma),
-            1 => (final_norm.beta_mut(), &gradients.final_norm.beta),
-            2 => (output_weights, &gradients.output_weights),
-            _ => return None,
-        })
+        match index {
+            0 => Some((final_norm.gamma_mut(), &gradients.final_norm.gamma)),
+            1 => Some((final_norm.beta_mut(), &gradients.final_norm.beta)),
+            2 => Some((output_weights, &gradients.output_weights)),
+            _ => None,
+        }
     }
 
-    /// `(nombre, weight_decay)` del parámetro indicado.
-    pub fn parameter_spec(&self, index: usize) -> Option<(String, bool)> {
-        if index == 0 {
-            return Some(("embedding.token".to_string(), true));
-        }
-        if index == 1 {
-            return Some(("embedding.position".to_string(), true));
-        }
-        let final_base = 2 + self.blocks.len() * BLOCK_PARAMETERS;
-        if index < final_base {
-            let relative = index - 2;
-            let block_index = relative / BLOCK_PARAMETERS;
-            let slot = relative % BLOCK_PARAMETERS;
-            let name = match slot {
-                0 => "norm1.gamma",
-                1 => "norm1.beta",
-                2 => "norm2.gamma",
-                3 => "norm2.beta",
-                4 => "q",
-                5 => "k",
-                6 => "v",
-                7 => "attention.output",
-                8 => "fc1",
-                _ => "fc2",
+    pub fn parameter_spec(&self, mut index: usize) -> Option<(String, bool)> {
+        if index == 0 { return Some(("embedding.token".into(), true)); }
+        if index == 1 { return Some(("embedding.position".into(), true)); }
+        index -= 2;
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            let names: &[(&str, bool)] = if block.uses_gqa() && block.uses_swiglu() {
+                &[("norm1.gamma",false),("norm1.beta",false),("norm2.gamma",false),("norm2.beta",false),
+                  ("attention.q",true),("attention.k",true),("attention.v",true),("attention.output",true),
+                  ("mlp.gate",true),("mlp.up",true),("mlp.down",true)]
+            } else {
+                &[("norm1.gamma",false),("norm1.beta",false),("norm2.gamma",false),("norm2.beta",false),
+                  ("attention.q",true),("attention.k",true),("attention.v",true),("attention.output",true),
+                  ("mlp.fc1",true),("mlp.fc2",true)]
             };
-            return Some((format!("block{block_index}.{name}"), slot >= 4));
+            if index < names.len() { return Some((format!("block{block_index}.{}", names[index].0), names[index].1)); }
+            index -= names.len();
         }
-        Some(match index - final_base {
-            0 => ("final_norm.gamma".to_string(), false),
-            1 => ("final_norm.beta".to_string(), false),
-            2 => ("output_weights".to_string(), true),
+        Some(match index {
+            0 => ("final_norm.gamma".into(),false),
+            1 => ("final_norm.beta".into(),false),
+            2 => ("output_weights".into(),true),
             _ => return None,
         })
     }
+
     fn validate_parameters(&self) -> Result<()> {
         let vocab_size = self.embedding.vocab_size();
         let embedding_dim = self.embedding.embedding_dim();
         if self.blocks.is_empty()
+            || self.topology.validate(self.blocks.len()).is_err()
             || self.embedding.token_embeddings().shape() != [vocab_size, embedding_dim]
             || self.embedding.positional_embeddings().shape()
                 != [self.embedding.max_seq_len(), embedding_dim]
@@ -1309,8 +1451,12 @@ impl GPT {
             if block.embedding_dim() != embedding_dim
                 || block.num_heads() != num_heads
                 || block.mlp_hidden_dim() != hidden_dim
-                || block.fc1_weights().shape() != [embedding_dim, hidden_dim]
-                || block.fc2_weights().shape() != [hidden_dim, embedding_dim]
+                || block.uses_gqa() != block.uses_swiglu()
+                || (!block.uses_swiglu()
+                    && (block.fc1_weights().shape() != [embedding_dim, hidden_dim]
+                        || block.fc2_weights().shape() != [hidden_dim, embedding_dim]))
+                || (block.uses_swiglu()
+                    && (block.fc1_weights().size() != 0 || block.fc2_weights().size() != 0))
             {
                 return Err(Error::new(
                     "GPT Transformer Block parameters are incompatible",
@@ -1326,4 +1472,115 @@ impl GPT {
 
 fn component_seed(seed: u32, component: usize) -> u32 {
     seed.wrapping_add(6u32.wrapping_mul(component as u32 + 1))
+}
+
+
+#[cfg(test)]
+mod gqa_swiglu_gpt_tests {
+    use super::*;
+    use crate::adamw::{gradient_global_norm, AdamW, AdamWConfig};
+
+    #[test]
+    fn gqa_swiglu_gpt_runs_forward_backward_and_adamw_step() {
+        let mut model = GPT::new_gqa_swiglu(16, 8, 4, 2, 1, 12, 8, 101, 1.0e-5).unwrap();
+        let logits = model.forward(&[1, 2, 3], 1, 3).unwrap();
+        assert_eq!(logits.shape(), [1, 3, 16]);
+        let counted = model.parameter_count();
+        let inventory_total: usize = (0..model.parameter_count_refs())
+            .map(|index| model.parameter(index).unwrap().0.size())
+            .sum();
+        assert_eq!(counted.total(), inventory_total);
+        assert_eq!(counted.transformer_blocks,
+            (2..model.parameter_count_refs() - 3)
+                .map(|index| model.parameter(index).unwrap().0.size())
+                .sum::<usize>());
+        let mut cache = model.new_kv_cache(1).unwrap();
+        let mut incremental = Vec::new();
+        for token in [1u32, 2, 3] {
+            let step = model.forward_cached(&[token], 1, 1, &mut cache).unwrap();
+            incremental.extend_from_slice(step.data());
+        }
+        let incremental = Tensor::new([1, 3, 16], incremental).unwrap();
+        for (full, cached) in logits.data().iter().zip(incremental.data()) {
+            assert!((full - cached).abs() < 1.0e-5, "GQA GPT cached/full mismatch: {full} != {cached}");
+        }
+        assert_eq!(model.parameter_count_refs(), 16);
+        for index in 0..model.parameter_count_refs() {
+            let (parameter, gradient) = model.parameter(index).expect("canonical parameter");
+            assert_eq!(parameter.shape(), gradient.shape());
+            assert!(model.parameter_spec(index).is_some());
+        }
+
+        let loss = model.backward(&[1, 2, 3], 1, 3, &[2, 3, 4], &[1, 1, 1]).unwrap();
+        assert!(loss.is_finite());
+        assert!(gradient_global_norm(&model).unwrap() > 0.0);
+
+        let before: Vec<Vec<f32>> = (0..model.parameter_count_refs())
+            .map(|index| model.parameter(index).unwrap().0.data().to_vec())
+            .collect();
+        let mut optimizer = AdamW::new(&model, AdamWConfig::default()).unwrap();
+        optimizer.step(&mut model).unwrap();
+        assert_eq!(optimizer.parameter_count(), model.parameter_count_refs());
+        for (index, previous) in before.iter().enumerate() {
+            let current = model.parameter(index).unwrap().0.data();
+            assert!(current.iter().zip(previous).any(|(a, b)| a != b),
+                "AdamW did not update parameter {index}");
+        }
+    }
+
+    #[test]
+    fn gqa_swiglu_gpt_checkpoint_round_trip_preserves_architecture_and_weights() {
+        let model = GPT::new_gqa_swiglu(16, 8, 4, 2, 1, 12, 8, 103, 1.0e-5).unwrap();
+        let expected = model.forward(&[1, 2, 3], 1, 3).unwrap();
+        let bytes = model.to_bytes().unwrap();
+        let restored = GPT::from_bytes(&bytes).unwrap();
+        assert!(restored.blocks()[0].uses_gqa());
+        assert!(restored.blocks()[0].uses_swiglu());
+        assert_eq!(restored.blocks()[0].gqa_attention().unwrap().num_kv_heads(), 2);
+        assert_eq!(restored.parameter_count_refs(), model.parameter_count_refs());
+        for index in 0..model.parameter_count_refs() {
+            let (left, _) = model.parameter(index).unwrap();
+            let (right, _) = restored.parameter(index).unwrap();
+            assert_eq!(left.shape(), right.shape());
+            assert_eq!(left.data(), right.data());
+        }
+        let actual = restored.forward(&[1, 2, 3], 1, 3).unwrap();
+        for (left, right) in expected.data().iter().zip(actual.data()) {
+            assert!((left - right).abs() < 1.0e-6);
+        }
+        assert_eq!(restored.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn legacy_gpt_checkpoint_v3_round_trip_remains_mha_gelu() {
+        let model = GPT::new(16, 8, 2, 1, 12, 8, 107, 1.0e-5).unwrap();
+        let bytes = model.to_bytes().unwrap();
+        let restored = GPT::from_bytes(&bytes).unwrap();
+        assert!(!restored.blocks()[0].uses_gqa());
+        assert!(!restored.blocks()[0].uses_swiglu());
+        assert_eq!(restored.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn legacy_gpt_v1_and_v2_checkpoint_layouts_remain_readable() {
+        let model = GPT::new(16, 8, 2, 1, 12, 8, 109, 1.0e-5).unwrap();
+        let current = model.to_bytes().unwrap();
+
+        // v2 contains Prelude/Core/Coda metadata but predates the v3
+        // architecture marker and KV-head count.
+        let mut v2 = current.clone();
+        v2.drain(88..100);
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let restored_v2 = GPT::from_bytes(&v2).unwrap();
+        assert!(!restored_v2.blocks()[0].uses_gqa());
+        assert!(!restored_v2.blocks()[0].uses_swiglu());
+
+        // v1 predates the loop-topology metadata as well.
+        let mut v1 = v2;
+        v1.drain(64..88);
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let restored_v1 = GPT::from_bytes(&v1).unwrap();
+        assert!(!restored_v1.blocks()[0].uses_gqa());
+        assert!(!restored_v1.blocks()[0].uses_swiglu());
+    }
 }

@@ -13,6 +13,19 @@ No es todavía un framework genérico de entrenamiento de modelos externos. El c
 
 **Conclusión:** conservar el núcleo actual. Generalizar primero los contratos de dataset y tokenizer, sin añadir formatos ni traits vacíos. Los adaptadores de pesos/modelos deben ser una capa posterior e independiente.
 
+## Addendum 2026-12-08 — Topología Looped Transformer
+
+Este documento conserva la auditoría histórica del 2026-12-01. El estado actual de la rama `feature/looped-transformer-architecture` incorpora además la topología recurrente configurable (PR #38, todavía abierta):
+
+- `src/looped.rs`: `LoopedTopology` valida una partición contigua de los bloques físicos en Prelude, Core y Coda. Core no puede estar vacío.
+- CPU: Prelude una vez, Core una vez por ciclo y Coda una vez; el backward manual acumula gradientes sobre los mismos bloques Core e incorpora el gradiente de las inyecciones.
+- CUDA: `CudaGPT` conserva la topología importada del GPT CPU; forward y backward con gradient checkpointing reutilizan los kernels y bloques existentes.
+- Persistencia: archivo del modelo v2 guarda P/K/C; v1 se interpreta como legacy (P=0, K=todas las capas, C=0). El bundle transaccional mantiene sus secciones y formato.
+- Validación: CI de la rama pasa Clippy, tests, compilación Release y benchmark CPU. El gradiente del Core se contrasta por diferencias finitas. La prueba CPU/CUDA está añadida, pero no sustituye la aceptación física en RTX 4060 (issue #2).
+- Benchmark de igual profundidad lógica (12 aplicaciones de bloques): dos ejecuciones `ubuntu-latest` dieron diferencias relativas de mediana de +0,18 % y +0,15 % para Prelude/Core/Coda frente a legacy. La latencia absoluta varió entre ejecuciones del runner; no hay evidencia para cambiar el default legacy.
+
+La topología actual reutiliza los bloques físicos existentes; no crea una segunda pila de parámetros ni altera el formato del bundle de checkpoint.
+
 ## 2. Inventario del código actual
 
 | Responsabilidad | Implementación | Observación |

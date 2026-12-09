@@ -147,6 +147,24 @@ pub struct CausalSelfAttention {
 }
 
 impl CausalSelfAttention {
+    /// Metadata-only attention descriptor for blocks that use GQA instead.
+    /// The empty legacy tensors avoid allocating a second MHA parameter set.
+    pub(crate) fn metadata_only(embedding_dim: usize, num_heads: usize) -> Result<Self> {
+        if embedding_dim == 0 || num_heads == 0 || embedding_dim % num_heads != 0 {
+            return Err(Error::new("Invalid attention metadata dimensions"));
+        }
+        let empty = Tensor::zeros([0, 0]);
+        Ok(Self {
+            embedding_dim,
+            num_heads,
+            head_dim: embedding_dim / num_heads,
+            q_weights: empty.clone(),
+            k_weights: empty.clone(),
+            v_weights: empty.clone(),
+            output_weights: empty,
+        })
+    }
+
     pub fn new(embedding_dim: usize, num_heads: usize, seed: u32) -> Result<Self> {
         if embedding_dim == 0 {
             return Err(Error::new("embedding_dim must be greater than zero"));
