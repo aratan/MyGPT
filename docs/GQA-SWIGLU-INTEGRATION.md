@@ -34,8 +34,8 @@ At the current PR head:
 - One AdamW or MuonAdamW step changes exactly the assigned trainable tensors, preserves shape, and round-trips optimizer state; incompatible state is rejected.
 - Full-sequence and incremental cached outputs agree for GQA; MQA and legacy MHA remain covered.
 - Looped Prelude/Core/Coda shares physical block parameters and accumulates gradients across repeated Core applications.
-- End-to-end CPU training can save, stop, resume, and continue without losing optimizer or loader state. CI #383 adds a real CLI integration test: train one GQA+SwiGLU/MuonAdamW step, load the transactional bundle, resume, train another step, and verify Muon state advances from step 1 to step 2.
-- CPU tests, Clippy and release build pass in CI. The optional CPU benchmark is still skipped and is not considered measured.
+- End-to-end CPU training can save, stop, resume, and continue without losing optimizer or loader state. The CLI integration test compares uninterrupted two-step training against one step + process restart + resume; model bytes, complete optimizer bytes and DataLoader state bytes must match exactly.
+- CPU tests, Clippy and release build pass in CI. The CPU TTC vs Prelude/Core/Coda benchmark now runs for PRs targeting this architecture branch. It measures forward latency/throughput only; optimizer memory, activation peak, KV cache and quality still need dedicated measurements.
 
 ## Muon + AdamW partition
 
@@ -60,7 +60,8 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon
 - AdamW v3 implementation and parameter-count corrections, followed by GPT model checkpoint v3 and GQA/SwiGLU + legacy round-trip tests, are newer than run #352; CI for these changes has not yet been confirmed.
 - The workflow's “Benchmark CPU Looped Transformer” step was **skipped**. It is not counted as a benchmark result for this PR.
 - GPT checkpoint v3, CPU CLI integration for GQA/SwiGLU and MuonAdamW, and architecture-aware block traces are implemented.
-- Run #48318819415 (CI #383) passed: 100 library tests, 9 `gpt_train` unit tests, the CLI integration test, Clippy and release build. The optional CPU benchmark was skipped.
+- Run #48318819415 (CI #383) passed: 100 library tests, 9 `gpt_train` unit tests, CLI train/resume test, Clippy and release build. The exact interrupted-vs-continuous comparison was added and passed in CI #385.
+- Run #48319455808 (CI #386) passed all checks and executed the CPU benchmark: legacy TTC median 3.341 ms/forward (9,578 tokens/s); Prelude/Core/Coda median 3.267 ms/forward (9,794 tokens/s), about 2.2% lower latency / 2.3% higher throughput on the GitHub runner. This is a synthetic forward benchmark, not a local RTX or full training benchmark.
 
 ## Implementation log
 
@@ -74,4 +75,4 @@ CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon
 - Added `gpt_train` selection for CPU GQA/SwiGLU and MuonAdamW, configurable Muon learning rate/momentum/Newton–Schulz steps, typed optimizer restoration, and rollback protection against AdamW-only mirrors.
 - Added architecture-aware trace capture for GQA query heads and SwiGLU product activations, preserving the legacy trace path.
 - Added `tests/gpt_train_cli.rs`: one-step GQA+SwiGLU/MuonAdamW training, transactional save, process restart, resume and second optimizer step. CI confirms Muon step counter 1 → 2.
-- Remaining functional gates: compare uninterrupted vs interrupted training tensors and loader cursors exactly, run a reproducible CPU benchmark, recover the GDN/QSA specification, and port CUDA. Do not serialize the standalone block using the legacy format.
+- Remaining functional gates: expand CPU benchmarking to GQA/SwiGLU training, optimizer-state/weight/KV memory and loss quality; recover the GDN/QSA specification; port CUDA. Do not serialize the standalone block using the legacy format.
