@@ -126,7 +126,9 @@ impl MuonAdamW {
         let ns_steps=r.u64()? as usize; let epsilon=r.f32()?; let step_count=r.u64()? as usize;
         let adam_len=r.u64()? as usize; let adam_bytes=r.bytes(adam_len)?.to_vec();
         let mut optimizer=Self::new(model, MuonAdamWConfig { adamw: AdamWConfig::default(), muon_learning_rate, momentum, nesterov:nesterov!=0, ns_steps, epsilon })?;
-        optimizer.adamw=AdamW::from_bytes(&adam_bytes,model)?; optimizer.step_count=step_count;
+        optimizer.adamw=AdamW::from_bytes(&adam_bytes,model)?;
+        optimizer.config.adamw=*optimizer.adamw.config();
+        optimizer.step_count=step_count;
         let count=r.u64()? as usize; if count!=optimizer.states.len() { return Err(Error::new("Muon checkpoint parameter count mismatch")); }
         for i in 0..count {
             let present=r.u8()?; if present>1 { return Err(Error::new("Invalid Muon state marker")); }
