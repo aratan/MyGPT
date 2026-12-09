@@ -744,9 +744,6 @@ impl CudaKernelModule {
         unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
     }
 
-    /// Softmax estable por fila para una matriz row-major [rows, columns].
-    /// Atención causal sobre Q/K/V [batch, heads, seq, head_dim].
-    /// Reordena [batch, seq, heads, head_dim] <-> [batch, heads, seq, head_dim].
     /// Expande K/V desde kv_heads a query_heads, repitiendo cada KV por grupo.
     pub fn expand_kv_heads(
         &self, input: &CudaBuffer, output: &mut CudaBuffer, batch: usize, seq: usize,
@@ -799,6 +796,7 @@ impl CudaKernelModule {
         unsafe { kernel.launch([blocks_for(output_len)?,1,1],[256,1,1],0,stream,&mut args) }
     }
 
+    /// Reordena [batch, seq, heads, head_dim] <-> [batch, heads, seq, head_dim].
     pub fn reorder_heads(
         &self,
         input: &CudaBuffer,
