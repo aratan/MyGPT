@@ -24,7 +24,7 @@ At the current PR head:
 5. Version block/model serialization. **GPT model checkpoint v3 is implemented**: legacy v1/v2 data still loads as MHA + GELU; v3 stores a model architecture marker and KV-head count before tensor payloads, computes architecture-specific payload sizes, and restores GQA/SwiGLU tensors into their matching projections. It rejects mixed block architectures and invalid GQA head configurations. The standalone block serializer is still pending. Never reinterpret old fc1/fc2 weights as SwiGLU.
 6. Optimizer state must fingerprint parameter names, order and shapes; incompatible inventories must be rejected, never silently remapped positionally.
 7. Implement architecture-aware traces while preserving legacy GELU trace semantics.
-8. Integrate the architecture and optimizer into the CLI and transactional resume path before enabling CUDA.
+8. Integrate the architecture and optimizer into the CLI and transactional resume path before enabling CUDA. `gpt_train` now exposes CPU `--architecture legacy|gqa-swiglu`, `--num-kv-heads`, and `--optimizer-type adamw|muon-adamw`; optimizer payload magic restores the matching state from the bundle. Legacy defaults and standalone AdamW resume remain supported.
 
 ## Acceptance gates before CUDA
 
@@ -34,7 +34,7 @@ At the current PR head:
 - One AdamW or MuonAdamW step changes exactly the assigned trainable tensors, preserves shape, and round-trips optimizer state; incompatible state is rejected.
 - Full-sequence and incremental cached outputs agree for GQA; MQA and legacy MHA remain covered.
 - Looped Prelude/Core/Coda shares physical block parameters and accumulates gradients across repeated Core applications.
-- End-to-end CPU training can save, stop, resume, and continue without losing optimizer or loader state.
+- End-to-end CPU training can save, stop, resume, and continue without losing optimizer or loader state. The CLI now writes MuonAdamW's complete serialized payload into the transactional optimizer section; this gate still requires end-to-end train/resume execution tests.
 - CPU tests, Clippy, release build, and a reproducible CPU benchmark pass in CI.
 
 ## Muon + AdamW partition
@@ -43,7 +43,7 @@ At the current PR head:
 - AdamW receives embeddings, LayerNorm, Q/K/V, vocabulary output and remaining parameters.
 - The partition is disjoint; AdamW's active mask prevents double updates.
 - Muon retains one momentum buffer per selected matrix instead of AdamW's two moments. This reduces persistent optimizer state only for those matrices. It does not reduce weights, gradients or activations; Newton–Schulz uses temporary buffers. Do not claim a global RAM/VRAM reduction without peak-memory and runtime benchmarks.
-- A hybrid checkpoint must store both AdamW moments and Muon momentum. Never resume it from an AdamW-only mirror.
+- A hybrid checkpoint stores both AdamW moments and Muon momentum in the existing checksummed bundle optimizer section. Payload magic distinguishes `MINIADAM` and `MINIMUON`; the CLI detects the type on resume and refuses Muon recovery from the AdamW-only legacy mirror. The separate optimizer mirror is now a copy of the complete optimizer payload, not a substitute for the bundle.
 
 ## Attention decision: GDN + QSA
 
@@ -51,7 +51,7 @@ The user's earlier project context identifies GDN as **Gated DeltaNet**, a recur
 
 ## CUDA and hardware
 
-CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture on CUDA or allow silent fallback. Port only after CPU, optimizer, checkpoint and resume gates pass, reusing existing runtime and kernels. Physical RTX 4060 validation remains last in issue #2.
+CUDA GQA/SwiGLU and Muon are not integrated. The CLI rejects GQA/SwiGLU and Muon on CUDA; do not enable either or allow silent fallback. Port only after CPU, optimizer, checkpoint and resume gates pass, reusing existing runtime and kernels. Physical RTX 4060 validation remains last in issue #2.
 
 ## Current PR #40 status — 2026-12-09
 
@@ -59,7 +59,8 @@ CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture 
 - Documentation follow-up `cb6f6a2a4a334da01375ab3fe8ab03c308705b3d`: CI run #352 **success** for format, Clippy, tests and Release; the optional benchmark step was skipped.
 - AdamW v3 implementation and parameter-count corrections, followed by GPT model checkpoint v3 and GQA/SwiGLU + legacy round-trip tests, are newer than run #352; CI for these changes has not yet been confirmed.
 - The workflow's “Benchmark CPU Looped Transformer” step was **skipped**. It is not counted as a benchmark result for this PR.
-- CI validates the current Rust/CPU state, not the still-pending CLI, versioned model checkpoint, hybrid bundle, trace or CUDA integration.
+- GPT checkpoint v3 and CLI integration for CPU GQA/SwiGLU and MuonAdamW are now present. Latest run #379 validates the optimizer integration; its result must be checked on the current HEAD before treating the work as green.
+- Hybrid optimizer payload is versioned by its own magic and remains inside the checksummed bundle. Full end-to-end interruption/resume validation is still pending.
 
 ## Implementation log
 
@@ -70,4 +71,6 @@ CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture 
 - Added AdamW v3 parameter identity/shape fingerprints, preserving v1/v2 readers, plus a regression test for same-count/different-shape models.
 - Corrected GPT parameter-count reporting to use the active canonical inventory, with a GQA/SwiGLU regression assertion.
 - Added GPT checkpoint v3 with architecture marker, KV-head metadata, architecture-specific tensor payloads and v1/v2 legacy readers; added advanced and legacy round-trip regression tests. CI for this increment remains unconfirmed.
-- Remaining implementation is coordinated across `gpt_train`, hybrid bundle persistence, architecture-aware traces and end-to-end resume. Do not serialize the standalone block using the legacy format.
+- Added `gpt_train` selection for CPU GQA/SwiGLU and MuonAdamW, configurable Muon learning rate/momentum/Newton–Schulz steps, typed optimizer restoration, and rollback protection against AdamW-only mirrors.
+- Added CLI-level optimizer payload detection tests for AdamW, MuonAdamW and unknown payloads. CI run #379 is pending on the latest CLI code; end-to-end train/interruption/resume, architecture-aware traces, CPU benchmark and CUDA remain open.
+- Do not serialize the standalone block using the legacy format.
