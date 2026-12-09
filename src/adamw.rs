@@ -433,6 +433,7 @@ mod atomic_step_tests {
         model.backward(&[1, 2, 3], 1, 3, &[2, 3, 4], &[1, 1, 1]).unwrap();
         let config = AdamWConfig {
             learning_rate: f32::MAX,
+            weight_decay: f32::MAX,
             ..AdamWConfig::default()
         };
         let mut optimizer = AdamW::new(&model, config).unwrap();
