@@ -281,7 +281,7 @@ impl AdamW {
                 }
                 let (expected_name, _) = model.parameter_spec(index)
                     .ok_or_else(|| Error::new("Invalid parameter specification in AdamW"))?;
-                if name != expected_name || shape != parameter.shape() {
+                if name != expected_name || shape.as_slice() != parameter.shape() {
                     return Err(Error::new(format!(
                         "AdamW parameter identity mismatch at index {index}: checkpoint {name} {shape:?}, model {expected_name} {:?}",
                         parameter.shape()
