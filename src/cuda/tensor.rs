@@ -526,6 +526,27 @@ impl CudaBackend {
         Ok(output)
     }
 
+    /// SiLU(x) = x * sigmoid(x).
+    pub fn silu(&self, input: &CudaTensor) -> Result<CudaTensor> {
+        let mut output = self.allocate_like(input)?;
+        self.kernels.silu(&input.buffer, &mut output.buffer, input.len(), None)?;
+        Ok(output)
+    }
+
+    /// Backward SiLU desde la preactivación.
+    pub fn silu_backward(&self, input: &CudaTensor, gradient: &CudaTensor) -> Result<CudaTensor> {
+        self.require_same_shape(input, gradient)?;
+        let mut output = self.allocate_like(input)?;
+        self.kernels.silu_backward(
+            &input.buffer,
+            &gradient.buffer,
+            &mut output.buffer,
+            input.len(),
+            None,
+        )?;
+        Ok(output)
+    }
+
     pub fn add(&self, lhs: &CudaTensor, rhs: &CudaTensor) -> Result<CudaTensor> {
         self.require_same_shape(lhs, rhs)?;
         let mut output = self.allocate_like(lhs)?;
@@ -567,6 +588,56 @@ impl CudaBackend {
             shape: vec![1],
             buffer: output,
         })
+    }
+
+    /// Expande una caché/proyección KV [B,kv_heads,S,D] a [B,query_heads,S,D].
+    pub fn expand_kv_heads(&self, input: &CudaTensor, query_heads: usize) -> Result<CudaTensor> {
+        if input.shape.len() != 4 {
+            return Err(Error::new("expand_kv_heads requiere [batch,kv_heads,seq,head_dim]"));
+        }
+        let (batch, kv_heads, seq, head_dim) =
+            (input.shape[0], input.shape[1], input.shape[2], input.shape[3]);
+        if batch == 0 || kv_heads == 0 || seq == 0 || head_dim == 0
+            || query_heads == 0 || query_heads % kv_heads != 0
+        {
+            return Err(Error::new("Dimensiones incompatibles en expand_kv_heads"));
+        }
+        let total = batch.checked_mul(query_heads).and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::new("Tamaño expand_kv_heads fuera de rango"))?;
+        let mut output = CudaTensor {
+            shape: vec![batch, query_heads, seq, head_dim],
+            buffer: self.context.allocate_f32(total)?,
+        };
+        self.kernels.expand_kv_heads(
+            &input.buffer, &mut output.buffer, batch, seq, query_heads, kv_heads, head_dim, None,
+        )?;
+        Ok(output)
+    }
+
+    /// Reduce gradientes [B,query_heads,S,D] a [B,kv_heads,S,D] sumando cada grupo.
+    pub fn reduce_kv_heads(&self, input: &CudaTensor, kv_heads: usize) -> Result<CudaTensor> {
+        if input.shape.len() != 4 {
+            return Err(Error::new("reduce_kv_heads requiere [batch,query_heads,seq,head_dim]"));
+        }
+        let (batch, query_heads, seq, head_dim) =
+            (input.shape[0], input.shape[1], input.shape[2], input.shape[3]);
+        if batch == 0 || query_heads == 0 || seq == 0 || head_dim == 0
+            || kv_heads == 0 || query_heads % kv_heads != 0
+        {
+            return Err(Error::new("Dimensiones incompatibles en reduce_kv_heads"));
+        }
+        let total = batch.checked_mul(kv_heads).and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::new("Tamaño reduce_kv_heads fuera de rango"))?;
+        let mut output = CudaTensor {
+            shape: vec![batch, kv_heads, seq, head_dim],
+            buffer: self.context.allocate_f32(total)?,
+        };
+        self.kernels.reduce_kv_heads(
+            &input.buffer, &mut output.buffer, batch, seq, query_heads, kv_heads, head_dim, None,
+        )?;
+        Ok(output)
     }
 
     /// Convierte proyecciones [batch, seq, embedding] a [batch, heads, seq, head_dim].
