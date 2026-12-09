@@ -1,6 +1,6 @@
 # GQA/SwiGLU integration contract
 
-Status: GPT-level CPU training, parameter inventory, AdamW updates, hybrid Muon+AdamW optimizer API and incremental GQA inference are present on PR #40. The command-line trainer still defaults to AdamW; selecting Muon from the training CLI, versioned GQA/SwiGLU model checkpoints, trace support and CUDA integration remain pending.
+Status: GPT-level CPU training, parameter inventory, AdamW updates, hybrid Muon+AdamW optimizer API, incremental GQA inference and GPT model checkpoint v3 for uniform GQA+SwiGLU or legacy MHA+GELU are present on PR #40. The command-line trainer still defaults to AdamW; selecting Muon from the training CLI, transactional hybrid resume, trace support and CUDA integration remain pending. The separate TransformerBlock file format remains legacy-only.
 
 ## Verified baseline
 
@@ -10,9 +10,9 @@ At the current PR head:
 - `src/swiglu.rs` contains an independent CPU SwiGLU primitive with trainable `gate`, `up`, and `down` matrices.
 - `src/transformer.rs` has an explicit `new_gqa_swiglu` block constructor, CPU GQA+SwiGLU forward, and a separate `forward_cached_gqa` path. Legacy constructors remain MHA+GELU. Traced forward and block serialization deliberately reject GQA/SwiGLU until their formats are versioned.
 - `src/backprop.rs` has block-level GQA+SwiGLU backward and recurrent-gradient accumulation.
-- `src/gpt.rs` exposes `GPT::new_gqa_swiglu`, routes forward/backward through the block architecture, enumerates 11 tensors for GQA+SwiGLU blocks and 10 for legacy blocks, and uses compact GQA KV caches for incremental inference. The legacy checkpoint writer explicitly rejects GQA/SwiGLU.
+- `src/gpt.rs` exposes `GPT::new_gqa_swiglu`, routes forward/backward through the block architecture, enumerates 11 tensors for GQA+SwiGLU blocks and 10 for legacy blocks, and uses compact GQA KV caches for incremental inference. GPT checkpoint v3 writes an explicit architecture marker and KV-head count, then serializes the matching tensor layout. Readers retain v1/v2 legacy compatibility; v3 supports uniform GQA+SwiGLU and legacy MHA+GELU, and rejects mixed block architectures. Round-trip regression tests cover both model families. The standalone `TransformerBlock::save/load` format is still legacy-only.
 - `src/adamw.rs` supports an active-parameter mask, so a hybrid optimizer can delegate disjoint parameter groups without applying two updates to the same tensor. AdamW checkpoint v3 also stores the canonical parameter name and shape per slot; v1/v2 remain readable, while v3 rejects identity/shape mismatches.
-- `GPT::parameter_count()` now sums the active canonical inventory for each block architecture. This corrects GQA/SwiGLU accounting; the legacy compatibility fields allocated inside each advanced block are still present and remain a separate memory-efficiency refactor.
+- `GPT::parameter_count()` now sums the active canonical inventory for each block architecture. This corrects GQA/SwiGLU accounting; the legacy compatibility fields allocated inside each advanced block are still present and remain a separate memory-efficiency refactor. The GQA+SwiGLU constructor currently calls the legacy constructor first, so unused MHA/GELU weights are allocated before advanced weights; the memory duplication is confirmed by code inspection and is not yet fixed.
 - `src/muon.rs` provides CPU MuonAdamW with selective matrix routing, momentum/Nesterov, Newton–Schulz, and serialized optimizer state.
 
 ## Required integration shape
@@ -21,7 +21,7 @@ At the current PR head:
 2. Preserve the shared pre-norm, attention, residual, pre-norm, feed-forward, residual contract.
 3. Keep GPT parameter names, references, gradient references and decay flags in sync with the dynamic per-block inventory.
 4. Cached forward must use the matching cache type/configuration; a cache from another architecture/configuration must fail explicitly.
-5. Version block/model serialization. Legacy v1 data must load as its original MHA + GELU architecture. New formats must store architecture kind and dimensions before tensors, validate all tensor shapes and payload length, and never reinterpret old fc1/fc2 weights as SwiGLU.
+5. Version block/model serialization. **GPT model checkpoint v3 is implemented**: legacy v1/v2 data still loads as MHA + GELU; v3 stores a model architecture marker and KV-head count before tensor payloads, computes architecture-specific payload sizes, and restores GQA/SwiGLU tensors into their matching projections. It rejects mixed block architectures and invalid GQA head configurations. The standalone block serializer is still pending. Never reinterpret old fc1/fc2 weights as SwiGLU.
 6. Optimizer state must fingerprint parameter names, order and shapes; incompatible inventories must be rejected, never silently remapped positionally.
 7. Implement architecture-aware traces while preserving legacy GELU trace semantics.
 8. Integrate the architecture and optimizer into the CLI and transactional resume path before enabling CUDA.
@@ -29,7 +29,7 @@ At the current PR head:
 ## Acceptance gates before CUDA
 
 - Legacy fixture: v1 model/checkpoint round-trip preserves MHA + GELU and existing output tolerance.
-- New fixture: GQA (multiple KV groups) + SwiGLU model round-trip preserves architecture, dimensions, and every parameter tensor.
+- New fixture: GQA (multiple KV groups) + SwiGLU model round-trip preserves architecture, dimensions, every parameter tensor and forward output (v3 regression test added; CI pending).
 - Forward/backward finite checks and finite-difference checks for architecture parameters.
 - One AdamW or MuonAdamW step changes exactly the assigned trainable tensors, preserves shape, and round-trips optimizer state; incompatible state is rejected.
 - Full-sequence and incremental cached outputs agree for GQA; MQA and legacy MHA remain covered.
@@ -57,7 +57,7 @@ CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture 
 
 - Baseline code snapshot `a0ba87d507fbf1845fb57e83390d5ae1e6ea6bfb`: CI run #351 **success**.
 - Documentation follow-up `cb6f6a2a4a334da01375ab3fe8ab03c308705b3d`: CI run #352 **success** for format, Clippy, tests and Release; the optional benchmark step was skipped.
-- AdamW v3 implementation commit `d465a3757c0685df709d92c3213cf8be1aafa0b3` and regression-test commit `12903478a0792d5ead9d168f89a9fed39dc85772` are newer than run #352; their CI status has not yet been confirmed.
+- AdamW v3 implementation and parameter-count corrections, followed by GPT model checkpoint v3 and GQA/SwiGLU + legacy round-trip tests, are newer than run #352; CI for these changes has not yet been confirmed.
 - The workflow's “Benchmark CPU Looped Transformer” step was **skipped**. It is not counted as a benchmark result for this PR.
 - CI validates the current Rust/CPU state, not the still-pending CLI, versioned model checkpoint, hybrid bundle, trace or CUDA integration.
 
@@ -69,4 +69,5 @@ CUDA GQA/SwiGLU and Muon are not integrated. Do not enable the new architecture 
 - Added documentation for architecture integration, optimizer state and the unresolved attention decision.
 - Added AdamW v3 parameter identity/shape fingerprints, preserving v1/v2 readers, plus a regression test for same-count/different-shape models.
 - Corrected GPT parameter-count reporting to use the active canonical inventory, with a GQA/SwiGLU regression assertion.
-- Remaining implementation is coordinated across `gpt_train`, architecture-aware model serialization, hybrid bundle persistence and end-to-end resume. Do not patch only the CLI or serialize the new architecture using the legacy format.
+- Added GPT checkpoint v3 with architecture marker, KV-head metadata, architecture-specific tensor payloads and v1/v2 legacy readers; added advanced and legacy round-trip regression tests. CI for this increment remains unconfirmed.
+- Remaining implementation is coordinated across `gpt_train`, hybrid bundle persistence, architecture-aware traces and end-to-end resume. Do not serialize the standalone block using the legacy format.
