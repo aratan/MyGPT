@@ -497,7 +497,6 @@ pub fn transformer_block_gqa_swiglu_backward(
 
     let normalized_attention = block.norm1().forward(input)?;
     let attention = block.gqa_attention().expect("validated GQA block");
-    let attention_backward = attention.backward(&normalized_attention, output_gradient)?;
     let residual = input.add(&attention.forward(&normalized_attention)?.output)?;
     let normalized_mlp = block.norm2().forward(&residual)?;
     let mlp = block.swiglu().expect("validated SwiGLU block");
@@ -610,4 +609,36 @@ pub fn accumulate_block(
     target.fc1_weights.add_assign(&source.fc1_weights)?;
     target.fc2_weights.add_assign(&source.fc2_weights)?;
     Ok(())
+}
+
+
+#[cfg(test)]
+mod gqa_swiglu_block_backward_tests {
+    use super::*;
+    use crate::transformer::TransformerBlock;
+
+    #[test]
+    fn architecture_aware_block_backward_returns_finite_gradients() {
+        let block = TransformerBlock::new_gqa_swiglu(8, 4, 2, 12, 73, 1.0e-5).unwrap();
+        let input = Tensor::random([1, 3, 8], 79, -0.4, 0.4).unwrap();
+        let output_gradient = Tensor::random([1, 3, 8], 83, -0.2, 0.2).unwrap();
+        let backward = transformer_block_gqa_swiglu_backward(&block, &input, &output_gradient).unwrap();
+        assert_eq!(backward.input_gradient.shape(), input.shape());
+        assert!(backward.input_gradient.data().iter().all(|v| v.is_finite()));
+        for tensor in [
+            &backward.parameters.norm1.gamma,
+            &backward.parameters.norm1.beta,
+            &backward.parameters.norm2.gamma,
+            &backward.parameters.norm2.beta,
+            &backward.parameters.attention.q_weights,
+            &backward.parameters.attention.k_weights,
+            &backward.parameters.attention.v_weights,
+            &backward.parameters.attention.output_weights,
+            &backward.parameters.mlp.gate_weights,
+            &backward.parameters.mlp.up_weights,
+            &backward.parameters.mlp.down_weights,
+        ] {
+            assert!(tensor.data().iter().all(|v| v.is_finite()));
+        }
+    }
 }
