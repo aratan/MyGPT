@@ -599,6 +599,24 @@ pub fn accumulate_attention(
     Ok(())
 }
 
+/// Acumula gradientes GQA+SwiGLU de una aplicación del bloque.
+/// Permite sumar contribuciones cuando el Core recurrente reutiliza los pesos.
+pub fn accumulate_gqa_swiglu_block(
+    target: &mut GqaSwiGluBlockGradients,
+    source: &GqaSwiGluBlockGradients,
+) -> Result<()> {
+    accumulate_layer_norm(&mut target.norm1, &source.norm1)?;
+    accumulate_layer_norm(&mut target.norm2, &source.norm2)?;
+    target.attention.q_weights.add_assign(&source.attention.q_weights)?;
+    target.attention.k_weights.add_assign(&source.attention.k_weights)?;
+    target.attention.v_weights.add_assign(&source.attention.v_weights)?;
+    target.attention.output_weights.add_assign(&source.attention.output_weights)?;
+    target.mlp.gate_weights.add_assign(&source.mlp.gate_weights)?;
+    target.mlp.up_weights.add_assign(&source.mlp.up_weights)?;
+    target.mlp.down_weights.add_assign(&source.mlp.down_weights)?;
+    Ok(())
+}
+
 pub fn accumulate_block(
     target: &mut TransformerBlockGradients,
     source: &TransformerBlockGradients,
