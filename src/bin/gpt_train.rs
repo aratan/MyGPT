@@ -1,4 +1,5 @@
 use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
+use mini_gpt::muon::{MuonAdamW, MuonAdamWConfig};
 use mini_gpt::cli;
 use mini_gpt::data::{
     ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader,
@@ -188,7 +189,11 @@ Registro y checkpoints:
   --output-model <ruta>         Modelo de salida
   --output-optimizer <ruta>     Estado AdamW de salida
   --output-state <ruta>         Estado de datos de salida
-  --optimizer <ruta>             AdamW de entrada al reanudar
+  --optimizer <ruta>             Estado AdamW de entrada (solo checkpoint legacy)
+  --optimizer-type <tipo>        adamw (defecto) o muon-adamw
+  --muon-lr <x>                  Learning rate Muon (defecto: 0.02)
+  --muon-momentum <x>            Momentum Muon (defecto: 0.95)
+  --muon-ns-steps <N>            Iteraciones Newton-Schulz (defecto: 5)
   --overwrite                    Autoriza sobrescribir salidas
   --help                         Muestra esta ayuda
 
@@ -221,12 +226,30 @@ fn evaluate_subset(loader: &mut SequenceLoader, model: &GPT, max_samples: usize)
     Ok(loss_sum / tokens as f64)
 }
 
+enum TrainOptimizer {
+    AdamW(AdamW),
+    Muon(MuonAdamW),
+}
+
+impl TrainOptimizer {
+    fn step(&mut self, model: &mut GPT) -> Result<()> { match self { Self::AdamW(v) => v.step(model), Self::Muon(v) => v.step(model) } }
+    fn step_count(&self) -> usize { match self { Self::AdamW(v) => v.step_count(), Self::Muon(v) => v.step_count() } }
+    fn config(&self) -> AdamWConfig { match self { Self::AdamW(v) => *v.config(), Self::Muon(v) => v.config().adamw } }
+    fn set_learning_rate(&mut self, lr: f32) -> Result<()> { match self { Self::AdamW(v) => v.set_learning_rate(lr), Self::Muon(v) => v.set_learning_rates(v.config().muon_learning_rate, lr) } }
+    fn to_bytes(&self) -> Result<Vec<u8>> { match self { Self::AdamW(v) => v.to_bytes(), Self::Muon(v) => v.to_bytes() } }
+    fn from_bytes(data: &[u8], model: &GPT) -> Result<Self> {
+        if data.starts_with(b"MINIMUON") { Ok(Self::Muon(MuonAdamW::from_bytes(data, model)?)) }
+        else if data.starts_with(b"MINIADAM") { Ok(Self::AdamW(AdamW::from_bytes(data, model)?)) }
+        else { Err(Error::new("Tipo de optimizador desconocido en checkpoint")) }
+    }
+}
+
 /// Entrenador con el mismo bucle para CPU y GPU. En CUDA conserva además el
 /// modelo host y el AdamW host como destinos de checkpoint explícitos.
 enum Trainer {
     Cpu {
         model: GPT,
-        optimizer: AdamW,
+        optimizer: TrainOptimizer,
     },
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     Cuda {
@@ -426,7 +449,7 @@ fn write_checkpoint(
     Ok(())
 }
 
-fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer> {
+fn build_trainer(device: Device, model: GPT, optimizer: TrainOptimizer) -> Result<Trainer> {
     match device {
         Device::Cpu => Ok(Trainer::Cpu { model, optimizer }),
         Device::Cuda => {
@@ -435,15 +458,16 @@ fn build_trainer(device: Device, model: GPT, optimizer: AdamW) -> Result<Trainer
                 let runtime = CudaRuntime::discover()?;
                 let backend = CudaBackend::new(&runtime, 0)?;
                 let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
+                let host_optimizer = match optimizer { TrainOptimizer::AdamW(value) => value, TrainOptimizer::Muon(_) => return Err(Error::new("MuonAdamW todavía no está disponible en CUDA")) };
                 let gpu_optimizer =
-                    CudaOptimizerState::from_adamw(&backend, &gpu_model, &optimizer)?;
+                    CudaOptimizerState::from_adamw(&backend, &gpu_model, &host_optimizer)?;
                 Ok(Trainer::Cuda {
                     _runtime: runtime,
                     backend,
                     model: gpu_model,
                     optimizer: gpu_optimizer,
                     host_model: model,
-                    host_optimizer: optimizer,
+                    host_optimizer,
                 })
             }
             #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -509,6 +533,10 @@ fn run() -> Result<()> {
         &[
             "--device",
             "--architecture",
+            "--optimizer-type",
+            "--muon-lr",
+            "--muon-momentum",
+            "--muon-ns-steps",
             "--num-kv-heads",
             "--loss-sigma",
             "--grad-limit",
@@ -734,9 +762,14 @@ fn run() -> Result<()> {
         ));
     }
 
+    let optimizer_type = cli::value(&args, "--optimizer-type", "adamw")?;
+    if !matches!(optimizer_type.as_str(), "adamw" | "muon-adamw") { return Err(Error::new("--optimizer-type debe ser adamw o muon-adamw")); }
     let mut optimizer = if is_resume {
         if let Some(bundle) = &resume_bundle {
-            AdamW::from_bytes(bundle.optimizer(), &model)?
+            let restored = TrainOptimizer::from_bytes(bundle.optimizer(), &model)?;
+            let stored_type = match &restored { TrainOptimizer::AdamW(_) => "adamw", TrainOptimizer::Muon(_) => "muon-adamw" };
+            if cli::has(&args, "--optimizer-type") && stored_type != optimizer_type { return Err(Error::new("--optimizer-type no coincide con el optimizador guardado en el bundle")); }
+            restored
         } else {
             let optimizer_path = cli::value(
                 &args,
@@ -746,11 +779,18 @@ fn run() -> Result<()> {
                     .to_string_lossy(),
             )?;
             cli::require_input_file(Path::new(&optimizer_path))?;
-            AdamW::load(Path::new(&optimizer_path), &model)?
+            if optimizer_type != "adamw" { return Err(Error::new("MuonAdamW requiere un bundle transaccional; no puede reanudarse desde un espejo AdamW")); }
+            TrainOptimizer::AdamW(AdamW::load(Path::new(&optimizer_path), &model)?)
         }
-    } else {
-        AdamW::new(&model, optimizer_config)?
-    };
+    } else if optimizer_type == "muon-adamw" {
+        TrainOptimizer::Muon(MuonAdamW::new(&model, MuonAdamWConfig {
+            adamw: optimizer_config,
+            muon_learning_rate: cli::float_value(&args, "--muon-lr", 0.02)?,
+            momentum: cli::float_value(&args, "--muon-momentum", 0.95)?,
+            ns_steps: cli::size_value(&args, "--muon-ns-steps", 5, 1)?,
+            ..MuonAdamWConfig::default()
+        })?)
+    } else { TrainOptimizer::AdamW(AdamW::new(&model, optimizer_config)?) };
     // Al reanudar, el checkpoint aporta el learning rate guardado. Un --lr
     // explícito debe poder cambiarlo para reproducir schedules por tramos.
     if is_resume && cli::has(&args, "--lr") {
@@ -899,7 +939,7 @@ fn run() -> Result<()> {
     let mut session_tokens = 0usize;
     let mut completed = 0usize;
     let mut last_loss = 0.0f32;
-    let mut training_config = *optimizer.config();
+    let mut training_config = optimizer.config();
     let mut monitor = if monitor_enabled {
         Some(TrainingMonitor::new(
             monitor_config,
@@ -1018,12 +1058,12 @@ fn run() -> Result<()> {
                     let restored_set = if path.exists() {
                         let bundle = CheckpointBundle::load(&path)?;
                         let restored = GPT::from_bytes(bundle.model())?;
-                        let restored_optimizer = AdamW::from_bytes(bundle.optimizer(), &restored)?;
+                        let restored_optimizer = TrainOptimizer::from_bytes(bundle.optimizer(), &restored)?;
                         let saved = TrainingState::from_bytes(bundle.state())?;
                         Some((restored, restored_optimizer, Some(saved)))
                     } else if output.model.exists() && output.optimizer.exists() {
                         let restored = GPT::load(&output.model)?;
-                        let restored_optimizer = AdamW::load(&output.optimizer, &restored)?;
+                        let restored_optimizer = TrainOptimizer::AdamW(AdamW::load(&output.optimizer, &restored)?);
                         let saved = load_training_state(&output.state).ok();
                         Some((restored, restored_optimizer, saved))
                     } else {
