@@ -63,33 +63,58 @@ impl MuonAdamW {
     pub fn step(&mut self, model: &mut GPT) -> Result<()> {
         if self.step_count == usize::MAX { return Err(Error::new("Muon step counter overflow")); }
         if self.states.len() != model.parameter_count_refs() { return Err(Error::new("Muon state does not match model")); }
-        // AdamW solo toca los índices activos; las matrices Muon no reciben un segundo paso.
-        self.adamw.step(model)?;
-        let next_step = self.step_count + 1;
+
+        // Fase 1: preparar todos los updates Muon sin mutar modelo ni optimizer.
+        // Si hay dimensiones inválidas, NaN/Inf u overflow, el paso se aborta limpio.
+        let mut prepared: Vec<Option<(Vec<f32>, Vec<f32>)>> = Vec::with_capacity(self.states.len());
         for index in 0..self.states.len() {
-            let Some(state) = self.states[index].as_mut() else { continue; };
-            let (parameter, gradient) = model.parameter_mut(index).ok_or_else(|| Error::new("Invalid Muon parameter index"))?;
-            if parameter.shape() != [state.rows, state.cols] || gradient.shape() != parameter.shape() {
+            let Some(state) = self.states[index].as_ref() else { prepared.push(None); continue; };
+            let (parameter, gradient) = model.parameter(index).ok_or_else(|| Error::new("Invalid Muon parameter index"))?;
+            if parameter.shape() != [state.rows, state.cols] || gradient.shape() != parameter.shape()
+                || state.momentum.len() != parameter.size() {
                 return Err(Error::new("Muon matrix shape changed after optimizer construction"));
             }
-            if parameter.data().iter().any(|v| !v.is_finite()) || gradient.data().iter().any(|v| !v.is_finite()) {
-                return Err(Error::new("Muon encountered non-finite parameter or gradient"));
+            if parameter.data().iter().chain(gradient.data()).any(|v| !v.is_finite())
+                || state.momentum.iter().any(|v| !v.is_finite()) {
+                return Err(Error::new("Muon encountered non-finite parameter, gradient or momentum"));
             }
+            let mut next_momentum = vec![0.0f32; gradient.size()];
             let mut update = vec![0.0f32; gradient.size()];
             for i in 0..update.len() {
-                state.momentum[i] = self.config.momentum * state.momentum[i] + gradient.data()[i];
-                update[i] = if self.config.nesterov { gradient.data()[i] + self.config.momentum * state.momentum[i] } else { state.momentum[i] };
+                next_momentum[i] = self.config.momentum * state.momentum[i] + gradient.data()[i];
+                update[i] = if self.config.nesterov {
+                    gradient.data()[i] + self.config.momentum * next_momentum[i]
+                } else { next_momentum[i] };
+            }
+            if next_momentum.iter().chain(update.iter()).any(|v| !v.is_finite()) {
+                return Err(Error::new("Muon momentum/update overflowed; optimizer step was not applied"));
             }
             let ortho = orthogonalize(&update, state.rows, state.cols, self.config.ns_steps, self.config.epsilon)?;
             let scale = self.config.muon_learning_rate * 0.2 * (state.rows.max(state.cols) as f32).sqrt();
             let decay = self.config.adamw.weight_decay;
+            let mut next_parameter = Vec::with_capacity(parameter.size());
             for i in 0..parameter.size() {
                 let value = parameter.data()[i];
                 let wd = if state.decay { decay * value } else { 0.0 };
-                parameter.data_mut()[i] = value - scale * ortho[i] - self.config.muon_learning_rate * wd;
+                let next = value - scale * ortho[i] - self.config.muon_learning_rate * wd;
+                if !next.is_finite() { return Err(Error::new("Muon parameter update is non-finite; optimizer step was not applied")); }
+                next_parameter.push(next);
+            }
+            prepared.push(Some((next_momentum, next_parameter)));
+        }
+
+        // AdamW valida todo el inventario antes de mutar y solo toca su máscara.
+        // A partir de aquí no quedan operaciones fallables: ambos grupos se confirman juntos.
+        self.adamw.step(model)?;
+        for (index, update) in prepared.into_iter().enumerate() {
+            if let Some((momentum, values)) = update {
+                let state = self.states[index].as_mut().expect("prepared Muon state");
+                state.momentum = momentum;
+                let (parameter, _) = model.parameter_mut(index).expect("validated Muon parameter");
+                parameter.data_mut().copy_from_slice(&values);
             }
         }
-        self.step_count = next_step;
+        self.step_count += 1;
         Ok(())
     }
 
