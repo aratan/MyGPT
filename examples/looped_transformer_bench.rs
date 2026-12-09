@@ -8,6 +8,53 @@ use mini_gpt::{GPT, LoopedTopology, TestTimeConfig};
 use std::hint::black_box;
 use std::time::Instant;
 
+fn measure_training<F>(
+    model: &mut GPT,
+    token_ids: &[u32],
+    targets: &[u32],
+    mask: &[u8],
+    label: &str,
+    mut step: F,
+) where
+    F: FnMut(&mut GPT) -> mini_gpt::Result<f32>,
+{
+    let initial_logits = model
+        .forward(token_ids, BATCH_SIZE, SEQ_LEN)
+        .expect("initial training benchmark forward");
+    let initial_loss = mini_gpt::loss::cross_entropy(&initial_logits, targets, mask)
+        .expect("initial training benchmark loss");
+
+    for _ in 0..2 {
+        black_box(step(model).expect("training benchmark warmup"));
+    }
+
+    const TRAIN_ROUNDS: usize = 3;
+    const TRAIN_STEPS_PER_ROUND: usize = 5;
+    let mut samples = Vec::with_capacity(TRAIN_ROUNDS);
+    for _ in 0..TRAIN_ROUNDS {
+        let started = Instant::now();
+        for _ in 0..TRAIN_STEPS_PER_ROUND {
+            black_box(step(model).expect("training benchmark step"));
+        }
+        samples.push(started.elapsed().as_secs_f64());
+    }
+    samples.sort_by(f64::total_cmp);
+    let median_seconds = samples[samples.len() / 2];
+    let final_logits = model
+        .forward(token_ids, BATCH_SIZE, SEQ_LEN)
+        .expect("final training benchmark forward");
+    let final_loss = mini_gpt::loss::cross_entropy(&final_logits, targets, mask)
+        .expect("final training benchmark loss");
+    let steps = TRAIN_STEPS_PER_ROUND as f64;
+    let tokens = (BATCH_SIZE * SEQ_LEN * TRAIN_STEPS_PER_ROUND) as f64;
+
+    println!(
+        "{label} training: cycles=5, steps/round={TRAIN_STEPS_PER_ROUND}, median_step={:.3}ms, tokens/s={:.1}, synthetic_batch_loss={initial_loss:.5}->{final_loss:.5}",
+        median_seconds * 1000.0 / steps,
+        tokens / median_seconds,
+    );
+}
+
 const WARMUP_ITERATIONS: usize = 10;
 const MEASURED_ROUNDS: usize = 5;
 const MEASURED_ITERATIONS_PER_ROUND: usize = 100;
@@ -137,6 +184,43 @@ fn main() {
         TestTimeConfig {
             extra_cycles: 4,
             halt_tolerance: 0.0,
+        },
+    );
+
+    let targets: Vec<u32> = token_ids.iter().map(|token| (token + 1) % 256).collect();
+    let mask = vec![1u8; SEQ_LEN];
+
+    let mut adam_model = advanced.clone();
+    let mut adam_optimizer = AdamW::new(&adam_model, AdamWConfig::default())
+        .expect("create AdamW training benchmark");
+    measure_training(
+        &mut adam_model,
+        &token_ids,
+        &targets,
+        &mask,
+        "AdamW",
+        |model| {
+            model.zero_grad();
+            let loss = model.backward_with_cycles(&token_ids, BATCH_SIZE, SEQ_LEN, &targets, &mask, 5)?;
+            adam_optimizer.step(model)?;
+            Ok(loss)
+        },
+    );
+
+    let mut muon_model = advanced.clone();
+    let mut muon_optimizer = MuonAdamW::new(&muon_model, MuonAdamWConfig::default())
+        .expect("create MuonAdamW training benchmark");
+    measure_training(
+        &mut muon_model,
+        &token_ids,
+        &targets,
+        &mask,
+        "MuonAdamW",
+        |model| {
+            model.zero_grad();
+            let loss = model.backward_with_cycles(&token_ids, BATCH_SIZE, SEQ_LEN, &targets, &mask, 5)?;
+            muon_optimizer.step(model)?;
+            Ok(loss)
         },
     );
 }
