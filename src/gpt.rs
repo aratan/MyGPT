@@ -1422,6 +1422,16 @@ mod gqa_swiglu_gpt_tests {
         let mut model = GPT::new_gqa_swiglu(16, 8, 4, 2, 1, 12, 8, 101, 1.0e-5).unwrap();
         let logits = model.forward(&[1, 2, 3], 1, 3).unwrap();
         assert_eq!(logits.shape(), [1, 3, 16]);
+        let mut cache = model.new_kv_cache(1).unwrap();
+        let mut incremental = Vec::new();
+        for token in [1u32, 2, 3] {
+            let step = model.forward_cached(&[token], 1, 1, &mut cache).unwrap();
+            incremental.extend_from_slice(step.data());
+        }
+        let incremental = Tensor::new([1, 3, 16], incremental).unwrap();
+        for (full, cached) in logits.data().iter().zip(incremental.data()) {
+            assert!((full - cached).abs() < 1.0e-5, "GQA GPT cached/full mismatch: {full} != {cached}");
+        }
         assert_eq!(model.parameter_count_refs(), 16);
         for index in 0..model.parameter_count_refs() {
             let (parameter, gradient) = model.parameter(index).expect("canonical parameter");
