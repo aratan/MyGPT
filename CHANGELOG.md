@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.1.15] - 2026-12-09
+
+## What's Changed
+* feat: introduce validated Looped Transformer topology by @aratan in https://github.com/aratan/MyGPT/pull/38
+
+
+**Full Changelog**: https://github.com/aratan/MyGPT/compare/v0.1.14...v0.1.15
+
+
+
 ## [v0.1.14] - 2026-12-06
 
 ## What's Changed
