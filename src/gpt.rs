@@ -7,6 +7,7 @@ use crate::backprop::{
     accumulate_gqa_swiglu_block, GPTGradients,
 };
 use crate::embedding::Embedding;
+use crate::gqa::GqaKvCache;
 use crate::error::{Error, Result};
 use crate::layer_norm::LayerNorm;
 use crate::looped::LoopedTopology;
@@ -95,14 +96,20 @@ pub struct BestOfNResult {
 
 /// KV cache de todas las capas para decodificación incremental.
 #[derive(Clone, Debug)]
+enum LayerKvCache {
+    Mha(AttentionKvCache),
+    Gqa(GqaKvCache),
+}
+
+#[derive(Clone, Debug)]
 pub struct KvCache {
-    layers: Vec<AttentionKvCache>,
+    layers: Vec<LayerKvCache>,
     batch_size: usize,
 }
 
 impl KvCache {
     pub fn len(&self) -> usize {
-        self.layers.first().map_or(0, AttentionKvCache::len)
+        self.layers.first().map_or(0, |layer| match layer { LayerKvCache::Mha(cache) => cache.len(), LayerKvCache::Gqa(cache) => cache.len() })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -119,7 +126,7 @@ impl KvCache {
 
     pub fn clear(&mut self) {
         for layer in &mut self.layers {
-            layer.clear();
+            match layer { LayerKvCache::Mha(cache) => cache.clear(), LayerKvCache::Gqa(cache) => cache.clear() }
         }
     }
 }
@@ -337,18 +344,15 @@ impl GPT {
                 "Dimensión incompatible con el número de cabezales",
             ));
         }
-        let layers = self
-            .blocks
-            .iter()
-            .map(|_| {
-                AttentionKvCache::new(
-                    batch_size,
-                    num_heads,
-                    embedding_dim / num_heads,
-                    self.max_seq_len(),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let layers = self.blocks.iter().map(|block| {
+            if let Some(attention) = block.gqa_attention() {
+                Ok(LayerKvCache::Gqa(attention.new_kv_cache(batch_size, self.max_seq_len())?))
+            } else {
+                Ok(LayerKvCache::Mha(AttentionKvCache::new(
+                    batch_size, num_heads, embedding_dim / num_heads, self.max_seq_len(),
+                )?))
+            }
+        }).collect::<Result<Vec<_>>>()?;
         Ok(KvCache { layers, batch_size })
     }
 
@@ -382,7 +386,11 @@ impl GPT {
             .embedding
             .forward_at(token_ids, batch_size, seq_len, start)?;
         for (block, layer_cache) in self.blocks.iter().zip(cache.layers.iter_mut()) {
-            hidden = block.forward_cached(&hidden, layer_cache)?;
+            hidden = match layer_cache {
+                LayerKvCache::Mha(layer) if !block.uses_gqa() => block.forward_cached(&hidden, layer)?,
+                LayerKvCache::Gqa(layer) if block.uses_gqa() => block.forward_cached_gqa(&hidden, layer)?,
+                _ => return Err(Error::new("KV cache architecture does not match Transformer block")),
+            };
         }
         let features = self.final_norm.forward(&hidden)?;
         linear(&features, &self.output_weights)
