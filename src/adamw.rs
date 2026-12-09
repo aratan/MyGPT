@@ -94,47 +94,85 @@ impl AdamW {
         if self.step_count == usize::MAX {
             return Err(Error::new("AdamW step counter overflow"));
         }
-        self.step_count += 1;
 
+        // Prepare the complete update before mutating parameters or moments.
+        // This makes AdamW safe to compose with the Muon half of a hybrid step.
         let beta1 = f64::from(self.config.beta1);
         let beta2 = f64::from(self.config.beta2);
         let learning_rate = f64::from(self.config.learning_rate);
         let epsilon = f64::from(self.config.epsilon);
         let weight_decay = f64::from(self.config.weight_decay);
-        let step = self.step_count as f64;
+        let step = (self.step_count + 1) as f64;
         let first_correction = 1.0 - beta1.powf(step);
         let second_correction = 1.0 - beta2.powf(step);
+        if !first_correction.is_finite() || first_correction <= 0.0
+            || !second_correction.is_finite() || second_correction <= 0.0 {
+            return Err(Error::new("AdamW bias correction is invalid"));
+        }
 
+        let mut prepared: Vec<Option<(Vec<f32>, Vec<f32>, Vec<f32>)>> =
+            Vec::with_capacity(self.states.len());
         for index in 0..self.states.len() {
-            if !self.active_parameters[index] { continue; }
-            let (parameter, gradient) = model
-                .parameter_mut(index)
+            if !self.active_parameters[index] {
+                prepared.push(None);
+                continue;
+            }
+            let (parameter, gradient) = model.parameter(index)
                 .ok_or_else(|| Error::new("Invalid parameter index in AdamW"))?;
-            let state = &mut self.states[index];
-            let decay = self.weight_decay_flags[index];
-            let gradient = gradient.data();
-            let parameter = parameter.data_mut();
-            for i in 0..parameter.len() {
-                let gradient = f64::from(gradient[i]);
-                let first = beta1 * f64::from(state.first_moment[i]) + (1.0 - beta1) * gradient;
-                let second =
-                    beta2 * f64::from(state.second_moment[i]) + (1.0 - beta2) * gradient * gradient;
-                state.first_moment[i] = first as f32;
-                state.second_moment[i] = second as f32;
-
+            let state = &self.states[index];
+            if parameter.size() != gradient.size()
+                || parameter.size() != state.first_moment.len()
+                || parameter.size() != state.second_moment.len() {
+                return Err(Error::new("AdamW parameter, gradient and state dimensions differ"));
+            }
+            let mut next_parameter = Vec::with_capacity(parameter.size());
+            let mut next_first = Vec::with_capacity(parameter.size());
+            let mut next_second = Vec::with_capacity(parameter.size());
+            for i in 0..parameter.size() {
+                let p = f64::from(parameter.data()[i]);
+                let g = f64::from(gradient.data()[i]);
+                let old_first = f64::from(state.first_moment[i]);
+                let old_second = f64::from(state.second_moment[i]);
+                if !p.is_finite() || !g.is_finite() || !old_first.is_finite()
+                    || !old_second.is_finite() || old_second < 0.0 {
+                    return Err(Error::new("AdamW encountered non-finite parameter, gradient or state"));
+                }
+                let first = beta1 * old_first + (1.0 - beta1) * g;
+                let second = beta2 * old_second + (1.0 - beta2) * g * g;
                 let corrected_first = first / first_correction;
                 let corrected_second = second / second_correction;
-                let value = f64::from(parameter[i]);
-                let adam_update =
-                    learning_rate * corrected_first / (corrected_second.sqrt() + epsilon);
-                let decay_update = if decay {
-                    learning_rate * weight_decay * value
-                } else {
-                    0.0
-                };
-                parameter[i] = (value - adam_update - decay_update) as f32;
+                let adam_update = learning_rate * corrected_first
+                    / (corrected_second.sqrt() + epsilon);
+                let decay_update = if self.weight_decay_flags[index] {
+                    learning_rate * weight_decay * p
+                } else { 0.0 };
+                let next = p - adam_update - decay_update;
+                let first32 = first as f32;
+                let second32 = second as f32;
+                let next32 = next as f32;
+                if !first.is_finite() || !second.is_finite() || second < 0.0
+                    || !next.is_finite() || !first32.is_finite()
+                    || !second32.is_finite() || !next32.is_finite() {
+                    return Err(Error::new("AdamW update overflowed; optimizer step was not applied"));
+                }
+                next_first.push(first32);
+                next_second.push(second32);
+                next_parameter.push(next32);
+            }
+            prepared.push(Some((next_parameter, next_first, next_second)));
+        }
+
+        // Commit phase: all fallible arithmetic and validation has completed.
+        for (index, update) in prepared.into_iter().enumerate() {
+            if let Some((parameters, first, second)) = update {
+                let (parameter, _) = model.parameter_mut(index)
+                    .expect("AdamW parameter validated during preparation");
+                parameter.data_mut().copy_from_slice(&parameters);
+                self.states[index].first_moment = first;
+                self.states[index].second_moment = second;
             }
         }
+        self.step_count += 1;
         Ok(())
     }
 
