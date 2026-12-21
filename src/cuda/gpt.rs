@@ -1449,3 +1449,29 @@ mod tests {
         assert_eq!(actual, expected);
     }
 }
+
+#[cfg(test)]
+mod parameter_layout_tests {
+    use super::*;
+
+    #[test]
+    fn parameter_layout_tracks_legacy_and_gqa_swiglu_block_widths() {
+        let legacy = GPT::new(16, 8, 2, 2, 12, 8, 7, 1.0e-5).unwrap();
+        let legacy_layout = CudaParameterLayout::from_cpu(&legacy).unwrap();
+        assert_eq!(legacy_layout.block_offsets, vec![2, 12]);
+        assert_eq!(legacy_layout.block_counts, vec![10, 10]);
+        assert_eq!(legacy_layout.final_base(), 22);
+        assert_eq!(legacy_layout.specs.len(), legacy.parameter_count_refs());
+
+        let advanced = GPT::new_gqa_swiglu(16, 8, 4, 2, 2, 12, 8, 11, 1.0e-5).unwrap();
+        let advanced_layout = CudaParameterLayout::from_cpu(&advanced).unwrap();
+        assert_eq!(advanced_layout.block_offsets, vec![2, 13]);
+        assert_eq!(advanced_layout.block_counts, vec![11, 11]);
+        assert_eq!(advanced_layout.final_base(), 24);
+        assert_eq!(advanced_layout.specs.len(), advanced.parameter_count_refs());
+        assert_eq!(advanced_layout.block_slot(12), Some((0, 10)));
+        assert_eq!(advanced_layout.block_slot(13), Some((1, 0)));
+        assert_eq!(advanced_layout.specs[10].0, "block0.mlp.down");
+        assert_eq!(advanced_layout.specs[21].0, "block1.mlp.down");
+    }
+}
