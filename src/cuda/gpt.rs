@@ -1471,7 +1471,7 @@ mod parameter_layout_tests {
         assert_eq!(advanced_layout.specs.len(), advanced.parameter_count_refs());
         assert_eq!(advanced_layout.block_slot(12), Some((0, 10)));
         assert_eq!(advanced_layout.block_slot(13), Some((1, 0)));
-        assert_eq!(advanced_layout.specs[10].0, "block0.mlp.down");
-        assert_eq!(advanced_layout.specs[21].0, "block1.mlp.down");
+        assert_eq!(advanced_layout.specs[12].0, "block0.mlp.down");
+        assert_eq!(advanced_layout.specs[23].0, "block1.mlp.down");
     }
 }
