@@ -1,28 +1,39 @@
-# Estado de decisión de arquitectura de atención
+# Estado de arquitectura de atención y optimizador
 
-**Estado:** la decisión explícita actual para el modelo nuevo es GQA/MQA + SwiGLU (solicitud del usuario del 09-12-2026; CPU integrada en PR #40). La nota histórica GDN + QSA sigue sin especificación verificable y no se mezcla con esta ruta.
+**Revisión:** 2026-12-30
 
-## Estado comprobado del repositorio
+## Decisión vigente
 
-- La arquitectura legacy implementa MHA + MLP GELU.
-- PR #40 está squash-mergeada en `feature/looped-transformer-architecture` (commit `ac88fca`): GPT CPU GQA/MQA + SwiGLU, backward, caché KV, checkpoint v3, CLI, MuonAdamW opt-in, trazas y reanudación exacta.
-- `gpt_train` usa GQA+SwiGLU como default para modelos nuevos; `--architecture legacy` y checkpoints antiguos mantienen MHA+GELU.
-- La issue #39 decidió GQA como evolución incremental y MQA como caso límite (num_kv_heads = 1). Esa issue excluye explícitamente RoPE, RMSNorm y MLA de ese incremento.
-- No se han encontrado referencias a GDN, Gated DeltaNet o QSA en el código indexado ni en las issues/PR abiertas revisadas.
-- La documentación Prelude/Core/Coda (PR #38 / issue #37) menciona GQA como fuera del primer incremento; no contiene una especificación GDN+QSA.
+Para los modelos nuevos entrenados en CPU, la arquitectura predeterminada es **GQA/MQA + SwiGLU**. MQA se expresa como el caso límite de GQA con un único KV head. La arquitectura legacy **MHA + GELU** se conserva para checkpoints antiguos y mediante selección explícita de arquitectura.
 
-## Lo que no se debe inferir
+El optimizador híbrido **MuonAdamW** está integrado en CPU como opción. AdamW sigue disponible y es la opción predeterminada.
 
-- GDN y GQA no son sinónimos ni variantes equivalentes: uno designa una familia de atención recurrente/lineal con mecanismo gated-delta; el otro comparte cabezas KV entre cabezas query.
-- QSA no está expandido ni definido en el repositorio. No asumir qué algoritmo representa.
-- La implementación GQA/MQA es la decisión explícita para el incremento actual; no demuestra que GDN+QSA fuera el diseño histórico.
+## Matriz de compatibilidad
 
-## Gate para cerrar la decisión
+| Capacidad | CPU | CUDA |
+|---|---|---|
+| MHA + GELU (legacy) | Integrada | Ruta CUDA FP32 integrada |
+| GQA/MQA + SwiGLU | Integrada | Port en desarrollo; no habilitar |
+| AdamW | Integrado | Integrado en la ruta CUDA compatible |
+| MuonAdamW híbrido | Integrado, opt-in | Port en desarrollo; no habilitar |
+| Checkpoints legacy | Compatibles | Sujetos a la ruta de arquitectura compatible |
 
-1. Si se retoma GDN+QSA, recuperar la fuente original y definir QSA, ecuaciones, estado recurrente, causalidad, máscaras, complejidad y caché.
-2. Comparar GDN+QSA contra GQA/MQA en el mismo modelo, longitud, batch y dataset.
-3. Mantener la decisión GQA/MQA actual hasta que exista una especificación y evidencia que justifiquen sustituirla.
+## CUDA: estado del port
 
-## Estado de integración
+La [PR #41](https://github.com/aratan/MyGPT/pull/41) contiene trabajo incremental para GQA/MQA y SwiGLU en CUDA, incluidos kernels auxiliares de mapeo de cabezas KV y SiLU. Ese trabajo no equivale por sí solo a integrar GQA en el forward/cached forward/backward de `CudaTransformerBlock`, completar SwiGLU y sus gradientes, extender el inventario de parámetros/checkpoints e integrar MuonAdamW CUDA.
 
-GQA/SwiGLU CPU ya está integrada y reanudable. CUDA GQA/SwiGLU y Muon siguen pendientes en issue #39; el código los rechaza explícitamente para evitar fallback MHA/GELU. La validación física RTX 4060 permanece para el final en issue #2.
+Hasta que esos pasos estén completos y verificados:
+- La CLI y la conversión CUDA deben rechazar explícitamente arquitecturas u optimizadores no soportados.
+- No se permite fallback silencioso a MHA/GELU ni a AdamW cuando el usuario haya solicitado otra ruta.
+- Los tests condicionados a GPU deben distinguirse de los tests omitidos por ausencia de dispositivo.
+
+## Qué no debe inferirse
+
+- GQA comparte cabezas de clave/valor entre varias cabezas query; MQA es el caso con una sola cabeza KV.
+- GQA/MQA no son equivalentes a GDN/Gated DeltaNet.
+- QSA no está definido en el repositorio y no debe asumirse una expansión.
+- La integración CPU no demuestra automáticamente compatibilidad CUDA ni una mejora de calidad del modelo.
+
+## Aceptación
+
+La aceptación de la arquitectura CUDA más reciente en hardware NVIDIA está registrada en [issue #2](https://github.com/aratan/MyGPT/issues/2). Debe ejecutarse sobre una release identificable e incluir entrenamiento, paridad, checkpoint/reanudación, inferencia, memoria y logs reproducibles. La evidencia histórica de la ruta CUDA anterior se conserva en [CUDA_VALIDATION.md](CUDA_VALIDATION.md), pero no debe presentarse como aceptación de GQA/SwiGLU + Muon en CUDA.
