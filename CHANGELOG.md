@@ -50,6 +50,10 @@
 ## [Unreleased]
 
 ### Documentation
+- Actualizado el README para describir MyGPT como una aplicación funcional, documentar GQA/MQA + SwiGLU como arquitectura CPU predeterminada y separar claramente el alcance CUDA.
+- Revisados el estado del proyecto y la matriz de compatibilidad para distinguir las funciones integradas de los trabajos CUDA aún abiertos.
+
+### Documentation
 - Added the Prelude/Core/Coda Looped Transformer roadmap and architecture addendum, including CPU benchmark methodology and measured results.
 - Auditoría de memoria y rendimiento CUDA medida en RTX 4060 Laptop, en `docs/MEMORY-8GB.md`: pico de VRAM por batch (medido por PID), inventario de copias host-device por paso y análisis del defecto `O(seq·head_dim²)` del kernel de atención.
 - Añadida la guía `docs/CUDA-TRAINING.md` con arquitectura del backend, compilación,
