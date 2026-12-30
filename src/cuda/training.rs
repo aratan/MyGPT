@@ -14,7 +14,10 @@ use super::tensor::{CudaBackend, CudaTensor};
 use crate::adamw::{AdamW, AdamWConfig};
 use crate::error::{Error, Result};
 use crate::gpt::GPT;
+use crate::muon::{MuonAdamW, MuonAdamWConfig};
 use crate::tensor::Tensor;
+
+const MUON_NS_COEFFICIENTS: (f32, f32, f32) = (3.4445, -4.7750, 2.0315);
 
 /// Un parámetro y su estado de optimización residente en GPU.
 pub struct CudaParameterState {
@@ -237,6 +240,8 @@ impl CudaTrainingState {
 pub struct CudaOptimizerState {
     first_moments: Vec<CudaTensor>,
     second_moments: Vec<CudaTensor>,
+    muon_moments: Vec<Option<CudaTensor>>,
+    muon_config: Option<MuonAdamWConfig>,
     step_count: usize,
 }
 
@@ -253,9 +258,12 @@ impl CudaOptimizerState {
             first_moments.push(backend.zeros(parameter.shape().to_vec())?);
             second_moments.push(backend.zeros(parameter.shape().to_vec())?);
         }
+        let muon_moments = (0..parameter_count).map(|_| None).collect();
         Ok(Self {
             first_moments,
             second_moments,
+            muon_moments,
+            muon_config: None,
             step_count: 0,
         })
     }
@@ -286,11 +294,131 @@ impl CudaOptimizerState {
             first_moments.push(backend.upload(&Tensor::new(shape.clone(), first.to_vec())?)?);
             second_moments.push(backend.upload(&Tensor::new(shape, second.to_vec())?)?);
         }
+        let muon_moments = (0..optimizer.parameter_count()).map(|_| None).collect();
         Ok(Self {
             first_moments,
             second_moments,
+            muon_moments,
+            muon_config: None,
             step_count: optimizer.step_count(),
         })
+    }
+
+    /// Sube el estado completo de MuonAdamW host (AdamW parcial + momentos
+    /// Muon) para continuar entrenando en GPU.
+    pub fn from_muon(
+        backend: &CudaBackend,
+        model: &CudaGPT,
+        optimizer: &MuonAdamW,
+    ) -> Result<Self> {
+        let count = model.parameter_count_refs();
+        if optimizer.adamw().parameter_count() != count {
+            return Err(Error::new(
+                "El estado Muon host no coincide con el número de parámetros CUDA",
+            ));
+        }
+        let mut first_moments = Vec::with_capacity(count);
+        let mut second_moments = Vec::with_capacity(count);
+        let mut muon_moments = Vec::with_capacity(count);
+        for index in 0..count {
+            let (parameter, _) = model
+                .parameter(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} inexistente")))?;
+            let shape = parameter.shape().to_vec();
+            let (first, second) = optimizer
+                .adamw()
+                .moments(index)
+                .ok_or_else(|| Error::new(format!("Momentos AdamW {index} inexistentes")))?;
+            if optimizer.is_muon_parameter(index) {
+                // AdamW mantiene estado vacío para las matrices de Muon.
+                if !first.is_empty() || !second.is_empty() {
+                    return Err(Error::new(format!(
+                        "El parámetro Muon {index} no debe tener momentos AdamW"
+                    )));
+                }
+                first_moments.push(backend.zeros(shape.clone())?);
+                second_moments.push(backend.zeros(shape.clone())?);
+                let momentum = optimizer
+                    .muon_momentum(index)
+                    .ok_or_else(|| Error::new(format!("Momento Muon {index} inexistente")))?;
+                if momentum.len() != parameter.len() {
+                    return Err(Error::new(format!(
+                        "El momento Muon {index} no coincide con el parámetro"
+                    )));
+                }
+                muon_moments.push(Some(backend.upload(&Tensor::new(shape, momentum.to_vec())?)?));
+            } else {
+                if first.len() != parameter.len() || second.len() != parameter.len() {
+                    return Err(Error::new(format!(
+                        "Los momentos AdamW {index} no coinciden con el parámetro"
+                    )));
+                }
+                first_moments.push(backend.upload(&Tensor::new(shape.clone(), first.to_vec())?)?);
+                second_moments.push(backend.upload(&Tensor::new(shape, second.to_vec())?)?);
+                muon_moments.push(None);
+            }
+        }
+        Ok(Self {
+            first_moments,
+            second_moments,
+            muon_moments,
+            muon_config: Some(*optimizer.config()),
+            step_count: optimizer.step_count(),
+        })
+    }
+
+    /// Exporta el estado residente a un MuonAdamW host para checkpointing.
+    pub fn export_to_muon(
+        &self,
+        backend: &CudaBackend,
+        optimizer: &mut MuonAdamW,
+    ) -> Result<()> {
+        if optimizer.adamw().parameter_count() != self.first_moments.len()
+            || self.muon_config.is_none()
+        {
+            return Err(Error::new(
+                "El estado Muon CUDA no coincide con el optimizador host",
+            ));
+        }
+        for index in 0..self.first_moments.len() {
+            let is_muon = optimizer.is_muon_parameter(index);
+            if is_muon != self.muon_moments[index].is_some() {
+                return Err(Error::new(format!(
+                    "Asignación Muon/AdamW incompatible en el parámetro {index}"
+                )));
+            }
+            if !is_muon {
+                let first = backend.to_host(&self.first_moments[index])?;
+                let second = backend.to_host(&self.second_moments[index])?;
+                let (host_first, host_second) = optimizer
+                    .adamw_mut()
+                    .moments_mut(index)
+                    .ok_or_else(|| Error::new(format!("Momentos AdamW {index} inexistentes")))?;
+                if host_first.len() != first.size() || host_second.len() != second.size() {
+                    return Err(Error::new(format!(
+                        "Los momentos AdamW {index} no coinciden con el estado CUDA"
+                    )));
+                }
+                host_first.copy_from_slice(first.data());
+                host_second.copy_from_slice(second.data());
+            } else {
+                let gpu_momentum = self.muon_moments[index]
+                    .as_ref()
+                    .ok_or_else(|| Error::new(format!("Momento Muon {index} inexistente")))?;
+                let host_momentum = backend.to_host(gpu_momentum)?;
+                let destination = optimizer
+                    .muon_momentum_mut(index)
+                    .ok_or_else(|| Error::new(format!("Momento Muon {index} inexistente")))?;
+                if destination.len() != host_momentum.size() {
+                    return Err(Error::new(format!(
+                        "El momento Muon {index} no coincide con el estado CUDA"
+                    )));
+                }
+                destination.copy_from_slice(host_momentum.data());
+            }
+        }
+        optimizer.set_step_count(self.step_count);
+        Ok(())
     }
 
     /// Exporta los momentos residentes y el contador de pasos a un AdamW host
@@ -331,6 +459,9 @@ impl CudaOptimizerState {
         if self.first_moments.len() != model.parameter_count_refs() {
             return Err(Error::new("El estado AdamW CUDA no coincide con el modelo"));
         }
+        if self.muon_config.is_some() {
+            return self.step_muon(backend, model, config);
+        }
         let next_step = self
             .step_count
             .checked_add(1)
@@ -367,6 +498,105 @@ impl CudaOptimizerState {
                 second_correction,
                 decay,
             )?;
+        }
+        self.step_count = next_step;
+        Ok(())
+    }
+
+    fn step_muon(
+        &mut self,
+        backend: &CudaBackend,
+        model: &mut CudaGPT,
+        config: AdamWConfig,
+    ) -> Result<()> {
+        let muon = self
+            .muon_config
+            .ok_or_else(|| Error::new("Configuración Muon CUDA ausente"))?;
+        if !muon.muon_learning_rate.is_finite()
+            || muon.muon_learning_rate <= 0.0
+            || !muon.momentum.is_finite()
+            || !(0.0..1.0).contains(&muon.momentum)
+            || muon.ns_steps == 0
+            || muon.ns_steps > 20
+            || !muon.epsilon.is_finite()
+            || muon.epsilon <= 0.0
+        {
+            return Err(Error::new("Configuración Muon CUDA inválida"));
+        }
+        let next_step = self
+            .step_count
+            .checked_add(1)
+            .ok_or_else(|| Error::new("Muon CUDA step counter overflow"))?;
+        let step = next_step as f64;
+        let first_correction = (1.0 - f64::from(config.beta1).powf(step)) as f32;
+        let second_correction = (1.0 - f64::from(config.beta2).powf(step)) as f32;
+        if !first_correction.is_finite()
+            || first_correction <= 0.0
+            || !second_correction.is_finite()
+            || second_correction <= 0.0
+        {
+            return Err(Error::new("Bias correction inválida en optimizador CUDA"));
+        }
+        for index in 0..self.first_moments.len() {
+            if self.muon_moments[index].is_some() {
+                continue;
+            }
+            let decay = model
+                .parameter_spec(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} sin metadatos")))?
+                .1;
+            let (parameter, gradient) = model
+                .parameter_mut(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} inexistente")))?;
+            backend.adamw_update(
+                parameter,
+                gradient,
+                &mut self.first_moments[index],
+                &mut self.second_moments[index],
+                config.learning_rate,
+                config.beta1,
+                config.beta2,
+                config.epsilon,
+                config.weight_decay,
+                first_correction,
+                second_correction,
+                decay,
+            )?;
+        }
+        for index in 0..self.first_moments.len() {
+            if self.muon_moments[index].is_none() {
+                continue;
+            }
+            let decay = model
+                .parameter_spec(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} sin metadatos")))?
+                .1;
+            let (next_parameter, next_momentum) = {
+                let (parameter, gradient) = model
+                    .parameter(index)
+                    .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} inexistente")))?;
+                let momentum = self.muon_moments[index]
+                    .as_ref()
+                    .ok_or_else(|| Error::new(format!("Momento Muon {index} inexistente")))?;
+                muon_matrix_step(
+                    backend,
+                    parameter,
+                    gradient,
+                    momentum,
+                    muon,
+                    config.weight_decay,
+                    decay,
+                )?
+            };
+            let (parameter, gradient) = model
+                .parameter_mut(index)
+                .ok_or_else(|| Error::new(format!("Parámetro CUDA {index} inexistente")))?;
+            backend.copy_into(parameter, &next_parameter)?;
+            let _ = gradient;
+            let momentum = self.muon_moments[index]
+                .as_mut()
+                .ok_or_else(|| Error::new(format!("Momento Muon {index} inexistente")))?;
+            backend.copy_into(momentum, &next_momentum)?;
         }
         self.step_count = next_step;
         Ok(())
@@ -438,6 +668,98 @@ impl CudaOptimizerState {
     }
 }
 
+fn muon_matrix_step(
+    backend: &CudaBackend,
+    parameter: &CudaTensor,
+    gradient: &CudaTensor,
+    momentum: &CudaTensor,
+    config: MuonAdamWConfig,
+    weight_decay: f32,
+    decay: bool,
+) -> Result<(CudaTensor, CudaTensor)> {
+    let shape = parameter.shape();
+    if shape.len() != 2 {
+        return Err(Error::new("Muon CUDA solo admite matrices 2D"));
+    }
+    if gradient.shape() != shape || momentum.shape() != shape {
+        return Err(Error::new("Shapes incompatibles en Muon CUDA"));
+    }
+    let decayed_momentum = backend.scale(momentum, config.momentum)?;
+    let next_momentum = backend.add(&decayed_momentum, gradient)?;
+    let update = if config.nesterov {
+        let scaled_momentum = backend.scale(&next_momentum, config.momentum)?;
+        backend.add(gradient, &scaled_momentum)?
+    } else {
+        backend.copy(&next_momentum)?
+    };
+    let ortho = orthogonalize_matrix(
+        backend,
+        &update,
+        shape[0],
+        shape[1],
+        config.ns_steps,
+        config.epsilon,
+    )?;
+    let scale = config.muon_learning_rate * 0.2 * (shape[0].max(shape[1]) as f32).sqrt();
+    let decay_factor = if decay {
+        1.0 - config.muon_learning_rate * weight_decay
+    } else {
+        1.0
+    };
+    let kept = backend.scale(parameter, decay_factor)?;
+    let delta = backend.scale(&ortho, -scale)?;
+    let next_parameter = backend.add(&kept, &delta)?;
+    Ok((next_parameter, next_momentum))
+}
+
+fn orthogonalize_matrix(
+    backend: &CudaBackend,
+    input: &CudaTensor,
+    rows: usize,
+    cols: usize,
+    steps: usize,
+    epsilon: f32,
+) -> Result<CudaTensor> {
+    if rows == 0 || cols == 0 || input.shape() != [rows, cols] {
+        return Err(Error::new("Dimensiones Muon CUDA inválidas"));
+    }
+    let mut total = backend.zeros(vec![1])?;
+    backend.sum_squares_into(&mut total, input, false)?;
+    let norm_squared = f64::from(backend.to_host(&total)?.data()[0]);
+    let norm = norm_squared.sqrt() as f32;
+    if !norm.is_finite() {
+        return Err(Error::new("Norma Muon CUDA no finita"));
+    }
+    if norm <= epsilon {
+        return backend.zeros_like(input);
+    }
+    let mut x = backend.scale(input, 1.0 / norm)?;
+    let transposed = rows > cols;
+    let (a, b, c) = MUON_NS_COEFFICIENTS;
+    for _ in 0..steps {
+        let gram = if transposed {
+            backend.matmul_stored(&x, &x, true, false)?
+        } else {
+            backend.matmul_stored(&x, &x, false, true)?
+        };
+        let gram2 = backend.matmul(&gram, &gram)?;
+        let b_term = backend.scale(&gram, b)?;
+        let c_term = backend.scale(&gram2, c)?;
+        let poly = backend.add(&b_term, &c_term)?;
+        let next = if transposed {
+            let bx = backend.matmul_stored(&x, &poly, false, true)?;
+            let ax = backend.scale(&x, a)?;
+            backend.add(&ax, &bx)?
+        } else {
+            let bx = backend.matmul(&poly, &x)?;
+            let ax = backend.scale(&x, a)?;
+            backend.add(&ax, &bx)?
+        };
+        x = next;
+    }
+    Ok(x)
+}
+
 fn validate_adamw_config(config: AdamWConfig) -> Result<()> {
     if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
         return Err(Error::new(
@@ -475,12 +797,14 @@ fn validate_shape(name: &str, expected: &[usize], actual: &[usize]) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_shape, CudaOptimizerState};
+    use super::{muon_matrix_step, validate_shape, CudaOptimizerState};
     use crate::adamw::{AdamW, AdamWConfig};
     use crate::cuda::gpt::CudaGPT;
     use crate::cuda::tensor::CudaBackend;
     use crate::cuda::CudaRuntime;
     use crate::gpt::GPT;
+    use crate::muon::{MuonAdamW, MuonAdamWConfig};
+    use crate::tensor::Tensor;
 
     #[test]
     fn accepts_matching_parameter_shapes() {
@@ -550,6 +874,131 @@ mod tests {
             worst.0,
             worst.1
         );
+    }
+
+    #[test]
+    fn cuda_muon_matrix_step_matches_cpu_reference_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let config = MuonAdamWConfig::default();
+        let weight_decay = config.adamw.weight_decay;
+        for (rows, cols) in [(6usize, 4usize), (4, 6), (5, 5)] {
+            for nesterov in [true, false] {
+                let config = MuonAdamWConfig { nesterov, ..config };
+                let len = rows * cols;
+                let parameter: Vec<f32> = (0..len)
+                    .map(|i| ((i * 37 % 101) as f32 - 50.0) / 200.0)
+                    .collect();
+                let gradient: Vec<f32> = (0..len)
+                    .map(|i| ((i * 53 % 97) as f32 - 48.0) / 150.0)
+                    .collect();
+                let momentum: Vec<f32> = (0..len)
+                    .map(|i| ((i * 19 % 89) as f32 - 44.0) / 300.0)
+                    .collect();
+                let shape = vec![rows, cols];
+                let parameter_tensor = backend
+                    .upload(&Tensor::new(shape.clone(), parameter.clone()).unwrap())
+                    .unwrap();
+                let gradient_tensor = backend
+                    .upload(&Tensor::new(shape.clone(), gradient.clone()).unwrap())
+                    .unwrap();
+                let momentum_tensor = backend
+                    .upload(&Tensor::new(shape.clone(), momentum.clone()).unwrap())
+                    .unwrap();
+                let (next_parameter, next_momentum) = muon_matrix_step(
+                    &backend,
+                    &parameter_tensor,
+                    &gradient_tensor,
+                    &momentum_tensor,
+                    config,
+                    weight_decay,
+                    true,
+                )
+                .unwrap();
+                backend.synchronize().unwrap();
+                let actual_parameter = backend.to_host(&next_parameter).unwrap();
+                let actual_momentum = backend.to_host(&next_momentum).unwrap();
+
+                let mut expected_momentum = vec![0.0f32; len];
+                let mut update = vec![0.0f32; len];
+                for i in 0..len {
+                    expected_momentum[i] = config.momentum * momentum[i] + gradient[i];
+                    update[i] = if config.nesterov {
+                        gradient[i] + config.momentum * expected_momentum[i]
+                    } else {
+                        expected_momentum[i]
+                    };
+                }
+                let ortho = crate::muon::orthogonalize(
+                    &update,
+                    rows,
+                    cols,
+                    config.ns_steps,
+                    config.epsilon,
+                )
+                .unwrap();
+                let scale =
+                    config.muon_learning_rate * 0.2 * (rows.max(cols) as f32).sqrt();
+                let factor = 1.0 - config.muon_learning_rate * weight_decay;
+                for i in 0..len {
+                    let want_momentum = expected_momentum[i];
+                    let want_parameter = parameter[i] * factor - scale * ortho[i];
+                    assert!(
+                        (actual_momentum.data()[i] - want_momentum).abs() < 2.0e-5,
+                        "momentum {rows}x{cols} nesterov={nesterov} indice {i}: {} vs {}",
+                        actual_momentum.data()[i],
+                        want_momentum
+                    );
+                    assert!(
+                        (actual_parameter.data()[i] - want_parameter).abs() < 2.0e-4,
+                        "parameter {rows}x{cols} nesterov={nesterov} indice {i}: {} vs {}",
+                        actual_parameter.data()[i],
+                        want_parameter
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_muon_state_roundtrip_matches_when_cuda_is_available() {
+        let runtime = match CudaRuntime::discover() {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        let backend = CudaBackend::new(&runtime, 0).expect("CUDA backend");
+        let pristine = GPT::new_gqa_swiglu(32, 8, 4, 2, 2, 16, 8, 11, 1.0e-5).unwrap();
+        let mut gpu_model = CudaGPT::from_cpu(&backend, &pristine).unwrap();
+        let config = MuonAdamWConfig::default();
+        let host_optimizer = MuonAdamW::new(&pristine, config).unwrap();
+        let mut optimizer =
+            CudaOptimizerState::from_muon(&backend, &gpu_model, &host_optimizer).unwrap();
+        let tokens = [1u32, 4, 7, 2, 9, 3];
+        let inputs = &tokens[..tokens.len() - 1];
+        let targets = &tokens[1..];
+        gpu_model
+            .backward(&backend, inputs, 1, inputs.len(), targets, None)
+            .unwrap();
+        optimizer.step(&backend, &mut gpu_model, config.adamw).unwrap();
+        backend.synchronize().unwrap();
+        assert_eq!(optimizer.step_count(), 1);
+
+        let mut exported = MuonAdamW::new(&pristine, config).unwrap();
+        optimizer.export_to_muon(&backend, &mut exported).unwrap();
+        assert_eq!(exported.step_count(), 1);
+        assert!(
+            (0..pristine.parameter_count_refs()).any(|index| exported
+                .muon_momentum(index)
+                .is_some_and(|momentum| momentum.iter().any(|value| *value != 0.0)))
+        );
+        let reimported =
+            CudaOptimizerState::from_muon(&backend, &gpu_model, &exported).unwrap();
+        let mut roundtrip = MuonAdamW::new(&pristine, config).unwrap();
+        reimported.export_to_muon(&backend, &mut roundtrip).unwrap();
+        assert_eq!(exported.to_bytes().unwrap(), roundtrip.to_bytes().unwrap());
     }
 
     #[test]

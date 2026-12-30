@@ -1040,6 +1040,65 @@ impl CudaBackend {
         Ok(output)
     }
 
+    /// Producto matricial 2D FP32 con transposición opcional de operandos.
+    /// `lhs` y `rhs` son las formas almacenadas en memoria row-major.
+    pub fn matmul_stored(
+        &self,
+        lhs: &CudaTensor,
+        rhs: &CudaTensor,
+        transpose_lhs: bool,
+        transpose_rhs: bool,
+    ) -> Result<CudaTensor> {
+        if lhs.shape.len() != 2 || rhs.shape.len() != 2 {
+            return Err(Error::new(
+                "matmul_stored CUDA requiere tensores 2D",
+            ));
+        }
+        let (a_rows, a_cols) = (lhs.shape[0], lhs.shape[1]);
+        let (b_rows, b_cols) = (rhs.shape[0], rhs.shape[1]);
+        let (logical_a_rows, logical_a_cols) = if transpose_lhs {
+            (a_cols, a_rows)
+        } else {
+            (a_rows, a_cols)
+        };
+        let (logical_b_rows, logical_b_cols) = if transpose_rhs {
+            (b_cols, b_rows)
+        } else {
+            (b_rows, b_cols)
+        };
+        if logical_a_cols != logical_b_rows {
+            return Err(Error::new(
+                "Dimensiones incompatibles en matmul_stored CUDA",
+            ));
+        }
+        let mut output = CudaTensor {
+            shape: vec![logical_a_rows, logical_b_cols],
+            buffer: self.context.allocate_f32(
+                logical_a_rows
+                    .checked_mul(logical_b_cols)
+                    .ok_or_else(|| Error::new("Dimensiones de matmul_stored fuera de rango"))?,
+            )?,
+        };
+        self.blas.matmul_row_major_stored(
+            &lhs.buffer,
+            &rhs.buffer,
+            &mut output.buffer,
+            a_rows,
+            a_cols,
+            b_rows,
+            b_cols,
+            transpose_lhs,
+            transpose_rhs,
+        )?;
+        Ok(output)
+    }
+
+    /// Copia el contenido de `source` sobre `target`, ambos en VRAM.
+    pub fn copy_into(&self, target: &mut CudaTensor, source: &CudaTensor) -> Result<()> {
+        self.require_same_shape(target, source)?;
+        target.buffer.copy_from_device(&source.buffer)
+    }
+
     /// Ejecuta una actualización AdamW directamente sobre buffers residentes.
     /// No descarga parámetros, gradientes ni momentos a RAM.
     #[allow(clippy::too_many_arguments)]

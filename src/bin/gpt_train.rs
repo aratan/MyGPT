@@ -287,7 +287,7 @@ enum Trainer {
         model: CudaGPT,
         optimizer: CudaOptimizerState,
         host_model: GPT,
-        host_optimizer: AdamW,
+        host_optimizer: TrainOptimizer,
     },
 }
 
@@ -301,7 +301,11 @@ impl Trainer {
     }
 
     fn is_muon(&self) -> bool {
-        match self { Self::Cpu { optimizer, .. } => optimizer.is_muon(), #[cfg(all(feature = "cuda", target_os = "linux"))] Self::Cuda { .. } => false }
+        match self {
+            Self::Cpu { optimizer, .. } => optimizer.is_muon(),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Cuda { host_optimizer, .. } => host_optimizer.is_muon(),
+        }
     }
 
     fn step_count(&self) -> usize {
@@ -443,7 +447,10 @@ impl Trainer {
                 ..
             } => {
                 model.copy_parameters_to_cpu(backend, host_model)?;
-                optimizer.export_to_adamw(backend, host_optimizer)?;
+                match host_optimizer {
+                    TrainOptimizer::AdamW(value) => optimizer.export_to_adamw(backend, value)?,
+                    TrainOptimizer::Muon(value) => optimizer.export_to_muon(backend, value)?,
+                }
                 Ok((host_model.to_bytes()?, host_optimizer.to_bytes()?))
             }
         }
@@ -491,16 +498,21 @@ fn build_trainer(device: Device, model: GPT, optimizer: TrainOptimizer) -> Resul
                 let runtime = CudaRuntime::discover()?;
                 let backend = CudaBackend::new(&runtime, 0)?;
                 let gpu_model = CudaGPT::from_cpu(&backend, &model)?;
-                let host_optimizer = match optimizer { TrainOptimizer::AdamW(value) => value, TrainOptimizer::Muon(_) => return Err(Error::new("MuonAdamW todavía no está disponible en CUDA")) };
-                let gpu_optimizer =
-                    CudaOptimizerState::from_adamw(&backend, &gpu_model, &host_optimizer)?;
+                let gpu_optimizer = match &optimizer {
+                    TrainOptimizer::AdamW(value) => {
+                        CudaOptimizerState::from_adamw(&backend, &gpu_model, value)?
+                    }
+                    TrainOptimizer::Muon(value) => {
+                        CudaOptimizerState::from_muon(&backend, &gpu_model, value)?
+                    }
+                };
                 Ok(Trainer::Cuda {
                     _runtime: runtime,
                     backend,
                     model: gpu_model,
                     optimizer: gpu_optimizer,
                     host_model: model,
-                    host_optimizer,
+                    host_optimizer: optimizer,
                 })
             }
             #[cfg(not(all(feature = "cuda", target_os = "linux")))]

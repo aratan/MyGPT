@@ -121,6 +121,20 @@ impl MuonAdamW {
     pub fn config(&self) -> &MuonAdamWConfig { &self.config }
     pub fn step_count(&self) -> usize { self.step_count }
     pub fn adamw(&self) -> &AdamW { &self.adamw }
+    pub fn adamw_mut(&mut self) -> &mut AdamW { &mut self.adamw }
+    pub fn is_muon_parameter(&self, index: usize) -> bool {
+        self.states.get(index).is_some_and(Option::is_some)
+    }
+    pub fn muon_momentum(&self, index: usize) -> Option<&[f32]> {
+        self.states.get(index)?.as_ref().map(|state| state.momentum.as_slice())
+    }
+    pub fn muon_momentum_mut(&mut self, index: usize) -> Option<&mut [f32]> {
+        self.states.get_mut(index)?.as_mut().map(|state| state.momentum.as_mut_slice())
+    }
+    pub fn set_step_count(&mut self, step_count: usize) {
+        self.step_count = step_count;
+        self.adamw.set_step_count(step_count);
+    }
     pub fn set_learning_rates(&mut self, muon_lr: f32, adamw_lr: f32) -> Result<()> {
         if !muon_lr.is_finite() || muon_lr <= 0.0 { return Err(Error::new("Muon learning rate must be finite and positive")); }
         self.adamw.set_learning_rate(adamw_lr)?;
@@ -176,7 +190,7 @@ fn is_muon_matrix(name:&str, shape:&[usize])->bool {
         || name.ends_with("mlp.down") || name.ends_with("mlp.fc1") || name.ends_with("mlp.fc2")
 }
 
-fn orthogonalize(input:&[f32],rows:usize,cols:usize,steps:usize,epsilon:f32)->Result<Vec<f32>> {
+pub(crate) fn orthogonalize(input:&[f32],rows:usize,cols:usize,steps:usize,epsilon:f32)->Result<Vec<f32>> {
     if rows==0 || cols==0 || input.len()!=rows.checked_mul(cols).ok_or_else(||Error::new("Muon matrix size overflow"))? {
         return Err(Error::new("Invalid Muon matrix dimensions"));
     }
