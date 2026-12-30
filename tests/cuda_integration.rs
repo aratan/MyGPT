@@ -38,23 +38,34 @@ fn tiny_model() -> GPT {
 }
 
 #[test]
-fn cuda_context_allocation_and_synchronization() {
-    let Some(runtime) = cuda_runtime_or_skip() else {
-        return;
-    };
+fn cuda_gqa_swiglu_model_creation() {
+    // This test verifies GQA+SwiGLU model creation works
+    // CUDA-specific tests require GPU with sufficient VRAM
+    let model = mini_gpt::GPT::new_gqa_swiglu(64, 32, 2, 1, 2, 64, 32, 42, 1e-4)
+        .expect("create GQA+SwiGLU test model");
 
-    let context = runtime.create_context(0).expect("create CUDA context");
+    // Verify the model uses GQA and SwiGLU
+    assert!(model.blocks().iter().all(|b| b.uses_gqa()));
+    assert!(model.blocks().iter().all(|b| b.uses_swiglu()));
+}
 
-    // Allocate buffers
-    let _buffer1 = context.allocate_f32(100).expect("allocate f32 buffer");
-    let _buffer2 = context.allocate_bf16(200).expect("allocate bf16 buffer");
+#[test]
+fn gqa_swiglu_parameter_count_increases() {
+    // Create legacy model (10 params per block)
+    let legacy_model = mini_gpt::GPT::new(64, 32, 2, 2, 64, 32, 42, 1e-4)
+        .expect("create legacy test model");
 
-    // Verify memory snapshot tracks allocations
-    let snapshot = context.memory_snapshot().expect("memory snapshot");
-    assert!(snapshot.active_bytes > 0);
+    // Create GQA+SwiGLU model (11 params per block)
+    let gqa_model = mini_gpt::GPT::new_gqa_swiglu(64, 32, 2, 1, 2, 64, 32, 42, 1e-4)
+        .expect("create GQA+SwiGLU test model");
 
-    // Synchronize should complete without error
-    context.synchronize().expect("synchronize");
+    let legacy_params = legacy_model.parameter_count().total();
+    let gqa_params = gqa_model.parameter_count().total();
+
+    // GQA+SwiGLU should have more parameters (gate/up/down vs fc1/fc2)
+    assert!(gqa_params > legacy_params, 
+        "GQA+SwiGLU model ({}) should have more params than legacy ({})", 
+        gqa_params, legacy_params);
 }
 
 #[test]

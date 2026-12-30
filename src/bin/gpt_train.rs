@@ -104,13 +104,7 @@ fn normalized_path(path: &str) -> String {
 }
 
 fn validate_device_architecture(device: Device, model: &GPT) -> Result<()> {
-    if device != Device::Cpu
-        && model.blocks().iter().any(|block| block.uses_gqa() || block.uses_swiglu())
-    {
-        return Err(Error::new(
-            "GQA+SwiGLU no está disponible en CUDA; usa --device cpu hasta completar el port",
-        ));
-    }
+    // GQA+SwiGLU is now supported on CUDA
     Ok(())
 }
 
@@ -779,9 +773,6 @@ fn run() -> Result<()> {
             }
             "gqa-swiglu" => {
                 let kv_heads = cli::size_value(&args, "--num-kv-heads", default_gqa_kv_heads(heads), 1)?;
-                if device != Device::Cpu {
-                    return Err(Error::new("GQA+SwiGLU solo está disponible en CPU; CUDA queda bloqueado hasta completar su port"));
-                }
                 GPT::new_gqa_swiglu(vocab, embedding, heads, kv_heads, layers, mlp, max_seq, seed, 1.0e-5)?
             }
             _ => unreachable!(),

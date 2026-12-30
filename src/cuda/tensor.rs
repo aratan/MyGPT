@@ -526,6 +526,22 @@ impl CudaBackend {
         Ok(output)
     }
 
+    /// SiLU (Swish-Gated Linear Unit): output[i] = input[i] * sigmoid(input[i]).
+    pub fn silu(&self, input: &CudaTensor) -> Result<CudaTensor> {
+        let mut output = self.allocate_like(input)?;
+        self.kernels
+            .silu(&input.buffer, &mut output.buffer, input.len(), None)?;
+        Ok(output)
+    }
+
+    /// SiLU backward: d(SiLU(x))/dx = sigmoid(x) * (1 + x * (1 - sigmoid(x))).
+    pub fn silu_backward(&self, input: &CudaTensor, gradient: &CudaTensor) -> Result<CudaTensor> {
+        let mut output = self.allocate_like(input)?;
+        self.kernels
+            .silu_backward(&input.buffer, &gradient.buffer, &mut output.buffer, input.len(), None)?;
+        Ok(output)
+    }
+
     pub fn add(&self, lhs: &CudaTensor, rhs: &CudaTensor) -> Result<CudaTensor> {
         self.require_same_shape(lhs, rhs)?;
         let mut output = self.allocate_like(lhs)?;
@@ -728,6 +744,48 @@ impl CudaBackend {
             &mut output.buffer,
             batch,
             heads,
+            seq_len,
+            head_dim,
+            None,
+        )?;
+        Ok(output)
+    }
+
+    /// GQA causal attention: grouped query attention with fewer KV heads than query heads.
+    pub fn gqa_causal_attention(
+        &self,
+        queries: &CudaTensor,
+        keys: &CudaTensor,
+        values: &CudaTensor,
+        q_heads: usize,
+        kv_heads: usize,
+    ) -> Result<CudaTensor> {
+        if queries.shape.len() != 4 || queries.shape != keys.shape || queries.shape != values.shape
+        {
+            return Err(Error::new(
+                "Q, K y V deben compartir shape [batch, heads, seq_len, head_dim]",
+            ));
+        }
+        let [batch, _, seq_len, head_dim] = [
+            queries.shape[0],
+            queries.shape[1],
+            queries.shape[2],
+            queries.shape[3],
+        ];
+        if batch == 0 || q_heads == 0 || kv_heads == 0 || seq_len == 0 || head_dim == 0 {
+            return Err(Error::new(
+                "Las dimensiones de atención deben ser mayores que cero",
+            ));
+        }
+        let mut output = self.allocate_like(queries)?;
+        self.kernels.gqa_causal_attention(
+            &queries.buffer,
+            &keys.buffer,
+            &values.buffer,
+            &mut output.buffer,
+            batch,
+            q_heads,
+            kv_heads,
             seq_len,
             head_dim,
             None,

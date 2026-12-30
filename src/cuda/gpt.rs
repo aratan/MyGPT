@@ -11,6 +11,26 @@ use crate::looped::LoopedTopology;
 use crate::tensor::Tensor;
 
 const BLOCK_PARAMETERS: usize = 10;
+const GQA_SWIGLU_BLOCK_PARAMETERS: usize = 11;
+
+/// Calculate the number of parameters for a specific block.
+fn block_parameters(block: &CudaTransformerBlock) -> usize {
+    if block.uses_gqa() && block.uses_swiglu() {
+        GQA_SWIGLU_BLOCK_PARAMETERS
+    } else {
+        BLOCK_PARAMETERS
+    }
+}
+
+/// Calculate total parameters across all blocks.
+fn total_block_parameters(blocks: &[CudaTransformerBlock]) -> usize {
+    blocks.iter().map(block_parameters).sum()
+}
+
+/// Calculate the cumulative parameter offset for a specific block index.
+fn block_parameter_offset(blocks: &[CudaTransformerBlock], block_index: usize) -> usize {
+    blocks[..block_index].iter().map(block_parameters).sum()
+}
 
 /// Modelo GPT residente en VRAM. Ejecuta forward, backward y mantiene los
 /// gradientes en buffers del dispositivo con el mismo orden canónico de
@@ -235,7 +255,7 @@ impl CudaGPT {
 
     /// Número de tensores de parámetros (y de gradientes residentes).
     pub fn parameter_count_refs(&self) -> usize {
-        2 + self.blocks.len() * BLOCK_PARAMETERS + 3
+        2 + total_block_parameters(&self.blocks) + 3
     }
 
     /// Gradiente residente del parámetro indicado.
@@ -369,11 +389,19 @@ impl CudaGPT {
         if index == 1 {
             return Some((&self.positional_embeddings, gradient));
         }
-        let final_base = 2 + self.blocks.len() * BLOCK_PARAMETERS;
+        let final_base = 2 + total_block_parameters(&self.blocks);
         if index < final_base {
             let relative = index - 2;
-            let block = &self.blocks[relative / BLOCK_PARAMETERS];
-            return Some((block.parameter(relative % BLOCK_PARAMETERS)?, gradient));
+            // Find which block this parameter belongs to using cumulative offsets
+            let mut offset = 0;
+            for (block_idx, block) in self.blocks.iter().enumerate() {
+                let params_in_block = block_parameters(block);
+                if relative < offset + params_in_block {
+                    let slot = relative - offset;
+                    return Some((block.parameter(slot)?, gradient));
+                }
+                offset += params_in_block;
+            }
         }
         Some(match index - final_base {
             0 => (&self.final_norm_gamma, gradient),
@@ -385,7 +413,7 @@ impl CudaGPT {
 
     /// `(parámetro mutable, gradiente)` del índice indicado.
     pub fn parameter_mut(&mut self, index: usize) -> Option<(&mut CudaTensor, &CudaTensor)> {
-        let final_base = 2 + self.blocks.len() * BLOCK_PARAMETERS;
+        let final_base = 2 + total_block_parameters(&self.blocks);
         let Self {
             token_embeddings,
             positional_embeddings,
@@ -404,11 +432,19 @@ impl CudaGPT {
         }
         if index < final_base {
             let relative = index - 2;
-            let block = &mut blocks[relative / BLOCK_PARAMETERS];
-            return Some((
-                block.parameter_mut(relative % BLOCK_PARAMETERS)?,
-                &gradients[index],
-            ));
+            // Find which block this parameter belongs to using cumulative offsets
+            let mut offset = 0;
+            for (block_idx, block) in blocks.iter_mut().enumerate() {
+                let params_in_block = block_parameters(block);
+                if relative < offset + params_in_block {
+                    let slot = relative - offset;
+                    return Some((
+                        block.parameter_mut(slot)?,
+                        &gradients[index],
+                    ));
+                }
+                offset += params_in_block;
+            }
         }
         Some(match index - final_base {
             0 => (&mut *final_norm_gamma, &gradients[index]),
@@ -426,24 +462,34 @@ impl CudaGPT {
         if index == 1 {
             return Some(("embedding.position".to_string(), true));
         }
-        let final_base = 2 + self.blocks.len() * BLOCK_PARAMETERS;
+        let final_base = 2 + total_block_parameters(&self.blocks);
         if index < final_base {
             let relative = index - 2;
-            let block_index = relative / BLOCK_PARAMETERS;
-            let slot = relative % BLOCK_PARAMETERS;
-            let name = match slot {
-                0 => "norm1.gamma",
-                1 => "norm1.beta",
-                2 => "norm2.gamma",
-                3 => "norm2.beta",
-                4 => "q",
-                5 => "k",
-                6 => "v",
-                7 => "attention.output",
-                8 => "fc1",
-                _ => "fc2",
-            };
-            return Some((format!("block{block_index}.{name}"), slot >= 4));
+            // Find which block this parameter belongs to using cumulative offsets
+            let mut offset = 0;
+            let mut block_index = 0;
+            for (idx, block) in self.blocks.iter().enumerate() {
+                let params_in_block = block_parameters(block);
+                if relative < offset + params_in_block {
+                    block_index = idx;
+                    let slot = relative - offset;
+                    let name = match slot {
+                        0 => "norm1.gamma",
+                        1 => "norm1.beta",
+                        2 => "norm2.gamma",
+                        3 => "norm2.beta",
+                        4 => "q",
+                        5 => "k",
+                        6 => "v",
+                        7 => "attention.output",
+                        8 => if block.uses_swiglu() { "swiglu.gate" } else { "fc1" },
+                        9 => if block.uses_swiglu() { "swiglu.up" } else { "fc2" },
+                        _ => if block.uses_swiglu() { "swiglu.down" } else { unreachable!("invalid slot") },
+                    };
+                    return Some((format!("block{block_index}.{name}"), slot >= 4));
+                }
+                offset += params_in_block;
+            }
         }
         Some(match index - final_base {
             0 => ("final_norm.gamma".to_string(), false),
@@ -549,7 +595,7 @@ impl CudaGPT {
                 *epsilon,
             )?;
 
-        let final_base = 2 + blocks.len() * BLOCK_PARAMETERS;
+        let final_base = 2 + total_block_parameters(blocks);
         accumulate(backend, gradients, final_base, &final_gamma_gradient)?;
         accumulate(backend, gradients, final_base + 1, &final_beta_gradient)?;
         accumulate(backend, gradients, final_base + 2, &output_weights_gradient)?;
@@ -568,7 +614,7 @@ impl CudaGPT {
             let (input_gradient, block_gradients) =
                 blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
             hidden_gradient = input_gradient;
-            let base = 2 + layer * BLOCK_PARAMETERS;
+            let base = 2 + block_parameter_offset(blocks, layer);
             accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
             accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
             accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
@@ -592,7 +638,7 @@ impl CudaGPT {
                 let (input_gradient, block_gradients) =
                     blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
                 hidden_gradient = input_gradient;
-                let base = 2 + layer * BLOCK_PARAMETERS;
+                let base = 2 + block_parameter_offset(blocks, layer);
                 accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
                 accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
                 accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
@@ -619,7 +665,7 @@ impl CudaGPT {
             let (input_gradient, block_gradients) =
                 blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
             hidden_gradient = input_gradient;
-            let base = 2 + layer * BLOCK_PARAMETERS;
+            let base = 2 + block_parameter_offset(blocks, layer);
             accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
             accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
             accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
@@ -800,7 +846,7 @@ impl CudaGPT {
                 let (input_gradient, block_gradients) =
                     block.backward(backend, tape, &block_tapes[block_index], &hidden_gradient)?;
                 hidden_gradient = input_gradient;
-                let base = 2 + block_index * BLOCK_PARAMETERS;
+                let base = 2 + block_parameter_offset(blocks, block_index);
                 accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
                 accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
                 accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
@@ -832,7 +878,7 @@ impl CudaGPT {
         accumulate(backend, gradients, 0, &token_gradient)?;
         accumulate(backend, gradients, 1, &position_gradient)?;
 
-        let final_base = 2 + blocks.len() * BLOCK_PARAMETERS;
+        let final_base = 2 + total_block_parameters(blocks);
         accumulate(backend, gradients, final_base, &final_gamma_gradient)?;
         accumulate(backend, gradients, final_base + 1, &final_beta_gradient)?;
         accumulate(backend, gradients, final_base + 2, &output_weights_gradient)?;
