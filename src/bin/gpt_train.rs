@@ -2,7 +2,8 @@ use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
 use mini_gpt::muon::{MuonAdamW, MuonAdamWConfig};
 use mini_gpt::cli;
 use mini_gpt::data::{
-    ensure_distinct_corpora, read_utf8_file, split_corpus_utf8, SequenceBatch, TextDataLoader,
+    ensure_distinct_corpora, read_utf8_file, remove_validation_leakage, split_corpus_utf8,
+    SequenceBatch, TextDataLoader,
 };
 use mini_gpt::streaming::{
     is_jsonl_source, SequenceLoader, StreamingDataLoader, DEFAULT_BLOCK_SIZE,
@@ -11,6 +12,7 @@ use mini_gpt::import::jsonl::DEFAULT_TEXT_POINTER;
 use mini_gpt::device::{self, Device, DevicePreference};
 use mini_gpt::loss::{cross_entropy, mean_softmax_entropy, perplexity};
 use mini_gpt::monitor::{MonitorDecision, TrainingMonitor, TrainingMonitorConfig};
+use mini_gpt::live_ui::{LiveUi, TrainMetrics};
 use mini_gpt::rng::Rng;
 use mini_gpt::checkpoint::CheckpointBundle;
 use mini_gpt::serialize::write_bytes_atomic;
@@ -18,6 +20,7 @@ use mini_gpt::training_state::{
     load_training_state, LoaderState, MemoryFingerprint, TrainingState,
 };
 use mini_gpt::{Error, LoopedTopology, Result, Tensor, TestTimeConfig, GPT};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -189,6 +192,7 @@ Optimización:
 
 Monitor:
   --no-monitor                  Desactiva la monitorización
+  --no-ui                       Desactiva el panel de métricas en terminal (ratatui)
   --loss-sigma <N>              Desviaciones para pico de pérdida (defecto: 4.0)
   --grad-limit <x>              Norma anómala de gradientes (defecto: 10.0)
   --min-entropy-ratio <x>       Entropía mínima / ln(vocab) (defecto: 0.05)
@@ -558,7 +562,7 @@ fn run() -> Result<()> {
     }
     cli::validate(
         &args,
-        &["--help", "--overwrite", "--no-monitor"],
+        &["--help", "--overwrite", "--no-monitor", "--no-ui"],
         &[
             "--device",
             "--architecture",
@@ -886,6 +890,16 @@ fn run() -> Result<()> {
                 read_utf8_file(Path::new(&validation_corpus_path))?,
             )
         };
+        let (validation_text, leakage) =
+            remove_validation_leakage(&training_text, &validation_text)?;
+        println!(
+            "Datos: train={} registros ({} únicos), validation={} registros ({} únicos), duplicados eliminados de validation={}",
+            leakage.training_records,
+            leakage.training_unique_records,
+            leakage.validation_records,
+            leakage.validation_unique_records,
+            leakage.removed_validation_records
+        );
         SequenceLoader::Memory(TextDataLoader::new(
             &tokenizer,
             &training_text,
@@ -1017,17 +1031,38 @@ fn run() -> Result<()> {
             monitor_config.min_entropy_ratio * 100.0
         );
     }
+    let ui_enabled = !cli::has(&args, "--no-ui") && std::io::stdout().is_terminal();
+    let mut metrics = TrainMetrics {
+        device: device.label().to_string(),
+        step: trainer.step_count(),
+        total_steps: trainer.step_count() + additional_steps,
+        learning_rate: training_config.learning_rate,
+        ..TrainMetrics::default()
+    };
     if eval_every != 0 {
         let initial_validation = trainer.evaluate(&mut loader, validation_samples)?;
+        let initial_perplexity = perplexity(initial_validation as f32)?;
         println!("Validation Loss inicial: {initial_validation:.6}");
-        println!(
-            "Perplexity inicial: {:.6}",
-            perplexity(initial_validation as f32)?
-        );
+        println!("Perplexity inicial: {initial_perplexity:.6}");
+        metrics.validation_loss = Some(initial_validation);
+        metrics.validation_perplexity = Some(initial_perplexity);
+        metrics.best_validation_loss = Some(initial_validation);
     }
+    let mut ui = LiveUi::new(ui_enabled)?;
+    let log = |ui: &mut LiveUi, message: String| {
+        if ui.is_active() {
+            ui.set_status(message.trim().to_string());
+        } else {
+            println!("{message}");
+        }
+    };
 
     let mut stop_reason: Option<String> = None;
     while completed < additional_steps && stop_reason.is_none() {
+        if ui.cancellation_requested() {
+            stop_reason = Some("cancelado por el usuario".to_string());
+            break;
+        }
         let step_start = Instant::now();
         trainer.zero_grad()?;
         let mut accumulated_loss = 0.0f64;
@@ -1060,7 +1095,7 @@ fn run() -> Result<()> {
                 if let Some(monitor) = monitor.as_mut() {
                     match monitor.observe_step(loss, f64::INFINITY) {
                         MonitorDecision::SkipStep { reason } => {
-                            println!("  Paso omitido sin actualizar pesos: {reason}");
+                            log(&mut ui, format!("  Paso omitido sin actualizar pesos: {reason}"));
                             continue;
                         }
                         MonitorDecision::Abort { reason } => {
@@ -1078,15 +1113,17 @@ fn run() -> Result<()> {
             match monitor.observe_step(loss, norm) {
                 MonitorDecision::Continue => {}
                 MonitorDecision::SkipStep { reason } => {
-                    println!("  Paso omitido sin actualizar pesos: {reason}");
+                    log(&mut ui, format!("  Paso omitido sin actualizar pesos: {reason}"));
                     continue;
                 }
                 MonitorDecision::Rollback {
                     reason,
                     learning_rate,
                 } => {
-                    println!("  ROLLBACK: {reason}. Nuevo learning rate: {learning_rate}");
+                    log(&mut ui, format!("  ROLLBACK: {reason}. Nuevo learning rate: {learning_rate}"));
                     training_config.learning_rate = learning_rate;
+                    metrics.learning_rate = learning_rate;
+                    metrics.rollbacks = monitor.rollback_count();
                     let path = bundle_path(&output.model);
                     let restored_set = if path.exists() {
                         let bundle = CheckpointBundle::load(&path)?;
@@ -1110,7 +1147,7 @@ fn run() -> Result<()> {
                         // coexisten en VRAM durante la restauración.
                         drop(trainer);
                         trainer = build_trainer(device, restored, restored_optimizer)?;
-                        println!("  Restaurado checkpoint seguro: {}", path.display());
+                        log(&mut ui, format!("  Restaurado checkpoint seguro: {}", path.display()));
                         match saved {
                             Some(saved)
                                 if same_dataset
@@ -1123,10 +1160,10 @@ fn run() -> Result<()> {
                                     Ok(()) => {
                                         processed_tokens = saved.processed_tokens;
                                         epoch = saved.epoch;
-                                        println!(
+                                        log(&mut ui, format!(
                                             "  Estado de datos restaurado: {} tokens procesados.",
                                             saved.processed_tokens
-                                        );
+                                        ));
                                     }
                                     Err(error) => {
                                         // El checkpoint de pesos/optimizador sigue siendo válido aunque
@@ -1136,9 +1173,9 @@ fn run() -> Result<()> {
                                         loader.reset_validation();
                                         processed_tokens = 0;
                                         epoch = 1;
-                                        println!(
+                                        log(&mut ui, format!(
                                             "  Aviso: checkpoint de modelo/optimizador recuperado, pero el estado de datos no es compatible ({error}); se reinicia el muestreo."
-                                        );
+                                        ));
                                     }
                                 }
                             }
@@ -1147,16 +1184,12 @@ fn run() -> Result<()> {
                                 loader.reset_validation();
                                 processed_tokens = 0;
                                 epoch = 1;
-                                println!(
-                                    "  Aviso: dataset/tokenizador distinto; se recuperan pesos y el optimizador, pero se reinicia el muestreo."
-                                );
+                                log(&mut ui, "  Aviso: dataset/tokenizador distinto; se recuperan pesos y el optimizador, pero se reinicia el muestreo.".to_string());
                             }
-                            None => println!(
-                                "  Aviso: checkpoint sin estado de datos; el muestreo continúa desde el paso actual."
-                            ),
+                            None => log(&mut ui, "  Aviso: checkpoint sin estado de datos; el muestreo continúa desde el paso actual.".to_string()),
                         }
                     } else {
-                        println!("  Sin checkpoint seguro en disco; se descarta el paso.");
+                        log(&mut ui, "  Sin checkpoint seguro en disco; se descarta el paso.".to_string());
                     }
                     continue;
                 }
@@ -1179,26 +1212,50 @@ fn run() -> Result<()> {
         let step_seconds = step_start.elapsed().as_secs_f64();
         let elapsed = start_time.elapsed().as_secs_f64();
 
+        let step_tokens_per_second = accumulated_tokens as f64 / step_seconds.max(1.0e-9);
         if completed % log_every == 0 || completed == additional_steps {
-            println!(
-                "Paso {} (+{}): loss={:.6} perplexity={:.6} tokens/s={:.2} tiempo_paso={:.4}s total={:.2}s",
-                trainer.step_count(),
-                completed,
-                loss,
-                perplexity(loss)?,
-                accumulated_tokens as f64 / step_seconds.max(1.0e-9),
-                step_seconds,
-                elapsed
-            );
+            let train_perplexity = perplexity(loss)?;
+            if ui.is_active() {
+                metrics.step = trainer.step_count();
+                metrics.loss = loss;
+                metrics.train_perplexity = train_perplexity;
+                metrics.loss_ema = monitor.as_ref().and_then(|value| value.loss_ema());
+                metrics.gradient_norm = norm;
+                metrics.learning_rate = training_config.learning_rate;
+                metrics.tokens_per_second = session_tokens as f64 / elapsed.max(1.0e-9);
+                metrics.elapsed_seconds = elapsed;
+                metrics.rollbacks = monitor.as_ref().map_or(0, |value| value.rollback_count());
+                metrics.history.push((loss.max(0.0) * 1000.0) as u64);
+                if metrics.history.len() > 240 {
+                    metrics.history.remove(0);
+                }
+                ui.draw(&metrics, false);
+            } else {
+                println!(
+                    "Paso {} (+{}): loss={:.6} perplexity={:.6} tokens/s={:.2} tiempo_paso={:.4}s total={:.2}s",
+                    trainer.step_count(),
+                    completed,
+                    loss,
+                    train_perplexity,
+                    step_tokens_per_second,
+                    step_seconds,
+                    elapsed
+                );
+            }
         }
         if eval_every != 0 && completed % eval_every == 0 {
             let validation = trainer.evaluate(&mut loader, validation_samples)?;
             let validation_perplexity = perplexity(validation as f32)?;
-            println!("  Validation Loss: {validation:.6} perplexity={validation_perplexity:.6}");
+            metrics.validation_loss = Some(validation);
+            metrics.validation_perplexity = Some(validation_perplexity);
+            metrics.best_validation_loss = Some(
+                metrics.best_validation_loss.map_or(validation, |best| best.min(validation)),
+            );
+            log(&mut ui, format!("  Validation Loss: {validation:.6} perplexity={validation_perplexity:.6}"));
             if let Some(monitor) = monitor.as_mut() {
                 match monitor.observe_validation(perplexity(loss)?, validation_perplexity) {
                     MonitorDecision::EarlyStop { reason } => {
-                        println!("  EARLY STOP: {reason}");
+                        log(&mut ui, format!("  EARLY STOP: {reason}"));
                         stop_reason = Some(reason);
                     }
                     MonitorDecision::Abort { reason } => {
@@ -1212,15 +1269,19 @@ fn run() -> Result<()> {
                     loader.reset_validation();
                     if let Some(batch) = loader.next_validation_batch()? {
                         let entropy = trainer.softmax_entropy(&batch)?;
-                        println!("  Entropía softmax final: {entropy:.4} nats");
+                        metrics.entropy = Some(entropy);
+                        log(&mut ui, format!("  Entropía softmax final: {entropy:.4} nats"));
                         if let MonitorDecision::EarlyStop { reason } =
                             monitor.observe_entropy(entropy, tokenizer.vocab_size())
                         {
-                            println!("  EARLY STOP: {reason}");
+                            log(&mut ui, format!("  EARLY STOP: {reason}"));
                             stop_reason = Some(reason);
                         }
                     }
                 }
+            }
+            if ui.is_active() {
+                ui.draw(&metrics, true);
             }
         }
         if save_every != 0 && completed % save_every == 0 {
@@ -1237,14 +1298,20 @@ fn run() -> Result<()> {
                     loaders: loader.state(),
                 },
             )?;
-            println!(
+            log(&mut ui, format!(
                 "  Checkpoint guardado en {} (bundle {})",
                 output.model.display(),
                 bundle_path(&output.model).display()
-            );
+            ));
         }
     }
 
+    if ui.is_active() {
+        metrics.step = trainer.step_count();
+        metrics.elapsed_seconds = start_time.elapsed().as_secs_f64();
+        ui.draw(&metrics, true);
+    }
+    drop(ui);
     if let Some(reason) = &stop_reason {
         println!("Parada anticipada: {reason}");
     }
@@ -1298,6 +1365,9 @@ fn run() -> Result<()> {
     println!("Bundle transaccional: {}", bundle_path(&output.model).display());
     println!("Estado del optimizador: {}", output.optimizer.display());
     println!("Datos: {}", output.state.display());
+    if let Some(reason) = stop_reason {
+        return Err(Error::new(format!("Entrenamiento detenido: {reason}")));
+    }
     Ok(())
 }
 

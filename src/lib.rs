@@ -22,6 +22,7 @@ pub mod gpt;
 pub mod gqa;
 pub mod inference;
 pub mod layer_norm;
+pub mod live_ui;
 pub mod loss;
 pub mod looped;
 pub mod checkpoint;

@@ -97,6 +97,7 @@ pub struct TrainingMonitor {
     ema_samples: usize,
     previous_train_perplexity: Option<f32>,
     previous_validation_perplexity: Option<f32>,
+    best_validation_perplexity: Option<f32>,
     validation_increases: usize,
     entropy_streak: usize,
     anomaly_streak: usize,
@@ -120,6 +121,7 @@ impl TrainingMonitor {
             ema_samples: 0,
             previous_train_perplexity: None,
             previous_validation_perplexity: None,
+            best_validation_perplexity: None,
             validation_increases: 0,
             entropy_streak: 0,
             anomaly_streak: 0,
@@ -215,9 +217,9 @@ impl TrainingMonitor {
         MonitorDecision::Continue
     }
 
-    /// Compara perplejidades de entrenamiento y validación. El early stopping
-    /// solo se activa si la validación empeora mientras el entrenamiento sigue
-    /// mejorando, para no confundir divergencia con una meseta global.
+    /// Detecta sobreajuste: si la perplejidad de validación no supera su
+    /// mejor valor durante `early_stopping_patience` evaluaciones seguidas,
+    /// se detiene el entrenamiento aunque la pérdida de train siga bajando.
     pub fn observe_validation(
         &mut self,
         train_perplexity: f32,
@@ -232,24 +234,23 @@ impl TrainingMonitor {
                 "perplejidades inválidas: train={train_perplexity} validation={validation_perplexity}"
             ));
         }
-        let train_improved = self
-            .previous_train_perplexity
-            .is_some_and(|previous| train_perplexity < previous);
-        let validation_worsened = self.previous_validation_perplexity.is_some_and(|previous| {
-            validation_perplexity > previous * (1.0 + self.config.perplexity_divergence)
-        });
-        if validation_worsened && train_improved {
-            self.validation_increases += 1;
-        } else if !validation_worsened {
+        let improved = self
+            .best_validation_perplexity
+            .map_or(true, |best| validation_perplexity < best);
+        if improved {
+            self.best_validation_perplexity = Some(validation_perplexity);
             self.validation_increases = 0;
+        } else {
+            self.validation_increases += 1;
         }
         self.previous_train_perplexity = Some(train_perplexity);
         self.previous_validation_perplexity = Some(validation_perplexity);
         if self.validation_increases >= self.config.early_stopping_patience {
             return MonitorDecision::EarlyStop {
                 reason: format!(
-                    "divergencia de validación durante {} evaluaciones (train {train_perplexity:.4}, validación {validation_perplexity:.4})",
-                    self.validation_increases
+                    "sobreajuste detectado: la perplejidad de validación no mejora desde hace {} evaluaciones (mejor {:.4}, actual {validation_perplexity:.4}, train {train_perplexity:.4})",
+                    self.validation_increases,
+                    self.best_validation_perplexity.unwrap_or(validation_perplexity)
                 ),
             };
         }

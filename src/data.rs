@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 use crate::rng::Rng;
 use crate::sha256;
 use crate::tokenizer::BpeTokenizer;
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -46,15 +47,85 @@ pub fn split_corpus_utf8(text: &str, validation_ratio: f64) -> Result<CorpusSpli
     if training_count == 0 || training_count == count {
         return Err(Error::new("Both corpus splits must be non-empty"));
     }
-    let byte_offset = text
+    let fallback_offset = text
         .char_indices()
         .nth(training_count)
         .map(|(offset, _)| offset)
         .unwrap_or(text.len());
+    // Preferir un límite de línea para no partir una conversación entre
+    // train y validation. Si el texto no tiene saltos de línea, se conserva
+    // el corte por puntos de código.
+    let byte_offset = text[fallback_offset..]
+        .find('\n')
+        .map(|offset| fallback_offset + offset + 1)
+        .or_else(|| text[..fallback_offset].rfind('\n').map(|offset| offset + 1))
+        .filter(|&offset| offset > 0 && offset < text.len())
+        .unwrap_or(fallback_offset);
     Ok(CorpusSplit {
         training: text[..byte_offset].to_string(),
         validation: text[byte_offset..].to_string(),
     })
+}
+
+/// Resultado de auditar y limpiar duplicados entre train y validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeakageReport {
+    pub training_records: usize,
+    pub training_unique_records: usize,
+    pub validation_records: usize,
+    pub validation_unique_records: usize,
+    pub removed_validation_records: usize,
+}
+
+/// Elimina de validation las líneas idénticas (normalizadas por espacios
+/// externos) que ya aparecen en train. Así una métrica de validación no se
+/// infla por copias exactas del conjunto de entrenamiento.
+pub fn remove_validation_leakage(
+    training: &str,
+    validation: &str,
+) -> Result<(String, LeakageReport)> {
+    let training_lines: Vec<&str> = training
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let training_set: HashSet<&str> = training_lines.iter().copied().collect();
+    let validation_lines: Vec<&str> = validation
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let validation_unique: HashSet<&str> = validation_lines.iter().copied().collect();
+    let mut cleaned = String::with_capacity(validation.len());
+    let mut kept = 0usize;
+    let mut removed = 0usize;
+    for line in validation.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && training_set.contains(trimmed) {
+            removed += 1;
+            continue;
+        }
+        cleaned.push_str(line);
+        cleaned.push('\n');
+        if !trimmed.is_empty() {
+            kept += 1;
+        }
+    }
+    if kept == 0 {
+        return Err(Error::new(
+            "Validation queda vacío tras eliminar registros duplicados de train",
+        ));
+    }
+    Ok((
+        cleaned,
+        LeakageReport {
+            training_records: training_lines.len(),
+            training_unique_records: training_set.len(),
+            validation_records: validation_lines.len(),
+            validation_unique_records: validation_unique.len(),
+            removed_validation_records: removed,
+        },
+    ))
 }
 
 /// Rechaza que train y validation apunten al mismo archivo (incluidos symlinks).
