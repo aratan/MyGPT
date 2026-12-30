@@ -18,7 +18,7 @@ pub fn parse_chat_mode(mode: &str) -> Result<ChatMode> {
 
 pub fn build_chat_prompt(mode: ChatMode, input: &str) -> String {
     match mode {
-        ChatMode::Chat => format!("<|user|> {input} <|eot|>\n<|assistant|>"),
+        ChatMode::Chat => format!("<|user|>{input}<|eot|><|assistant|>"),
         ChatMode::Completion => input.to_string(),
     }
 }

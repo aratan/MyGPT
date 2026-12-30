@@ -319,9 +319,9 @@ fn synthetic_corpus_is_deterministic_and_well_formed() {
     assert_eq!(first, second);
     assert_eq!(first.len(), 300);
     for conversation in &first {
-        assert!(conversation.starts_with("<|user|> "));
-        assert!(conversation.contains(" <|eot|>\n<|assistant|> "));
-        assert!(conversation.ends_with(" <|eot|>\n"));
+        assert!(conversation.starts_with("<|user|>"));
+        assert!(conversation.contains("<|eot|><|assistant|>"));
+        assert!(conversation.ends_with("<|eot|>\n"));
     }
     let unique: std::collections::BTreeSet<&String> = first.iter().collect();
     assert!(unique.len() > 120, "solo {} únicas", unique.len());

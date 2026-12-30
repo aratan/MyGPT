@@ -55,12 +55,20 @@ pub fn split_corpus_utf8(text: &str, validation_ratio: f64) -> Result<CorpusSpli
     // Preferir un límite de línea para no partir una conversación entre
     // train y validation. Si el texto no tiene saltos de línea, se conserva
     // el corte por puntos de código.
-    let byte_offset = text[fallback_offset..]
+    let mut byte_offset = text[fallback_offset..]
         .find('\n')
         .map(|offset| fallback_offset + offset + 1)
         .or_else(|| text[..fallback_offset].rfind('\n').map(|offset| offset + 1))
         .filter(|&offset| offset > 0 && offset < text.len())
         .unwrap_or(fallback_offset);
+    // En corpus con etiquetas, cortar siempre al inicio de una conversación.
+    if text.contains("<|user|>") {
+        if let Some(relative) = text[byte_offset..].find("<|user|>") {
+            byte_offset += relative;
+        } else if let Some(previous) = text[..byte_offset].rfind("<|user|>") {
+            byte_offset = previous;
+        }
+    }
     Ok(CorpusSplit {
         training: text[..byte_offset].to_string(),
         validation: text[byte_offset..].to_string(),
@@ -632,6 +640,33 @@ impl TextDataLoader {
 }
 
 fn make_sequences(tokens: &[u32], seq_len: usize) -> (Vec<Sequence>, usize) {
+    let starts: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &token)| (token == crate::tokenizer::USER_ID).then_some(index))
+        .collect();
+    if !starts.is_empty() {
+        // Cada conversación empieza en la posición 0 para que el prompt de
+        // inferencia quede alineado con las posiciones absolutas aprendidas.
+        let mut sequences = Vec::new();
+        let mut dropped_tokens = 0usize;
+        for (index, &start) in starts.iter().enumerate() {
+            let limit = starts.get(index + 1).copied().unwrap_or(tokens.len());
+            let end = tokens[start..limit]
+                .iter()
+                .rposition(|&token| token == crate::tokenizer::EOT_ID)
+                .map(|relative| start + relative + 1)
+                .unwrap_or(limit);
+            let mut offset = start;
+            while offset + 1 < end {
+                let length = seq_len.min(end - 1 - offset);
+                sequences.push(Sequence { offset, length });
+                offset += length;
+            }
+            dropped_tokens += limit.saturating_sub(end);
+        }
+        return (sequences, dropped_tokens);
+    }
     let mut sequences = Vec::new();
     let mut dropped_tokens = 0usize;
     let mut offset = 0usize;

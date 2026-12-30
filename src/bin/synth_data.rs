@@ -15,8 +15,7 @@ fn print_help() {
            --overwrite       Autoriza sobrescribir el archivo de salida\n\
            --help            Muestra esta ayuda\n\n\
          El formato es el mismo que usa gpt_chat en modo chat:\n\
-           <|user|> pregunta <|eot|>\n\
-           <|assistant|> respuesta <|eot|>"
+           <|user|>pregunta<|eot|><|assistant|>respuesta<|eot|>"
     );
 }
 

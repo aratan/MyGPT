@@ -1,7 +1,7 @@
 //! Generador de conversaciones sintéticas en español para entrenar el modelo.
 //!
 //! Cada muestra usa exactamente el mismo formato que `gpt_chat` en modo chat:
-//! `<|user|> pregunta <|eot|>` seguido de `<|assistant|> respuesta <|eot|>`.
+//! `<|user|>pregunta<|eot|><|assistant|>respuesta<|eot|>` en una línea.
 
 use crate::rng::Rng;
 
@@ -82,7 +82,7 @@ fn pick<'a, T>(rng: &mut Rng, values: &'a [T]) -> &'a T {
 }
 
 fn conversation(question: &str, answer: &str) -> String {
-    format!("<|user|> {question} <|eot|>\n<|assistant|> {answer} <|eot|>\n")
+    format!("<|user|>{question}<|eot|><|assistant|>{answer}<|eot|>\n")
 }
 
 fn greeting(rng: &mut Rng) -> String {
