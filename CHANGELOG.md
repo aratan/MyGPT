@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.1.16] - 2026-12-30
+
+### What's Changed
+* feat(cuda): integrate GQA+SwiGLU into CUDA backend
+* Add SiLU and GQA attention kernels for CUDA
+* Extend CudaTransformerBlock to support GQA and SwiGLU architectures
+* Implement dynamic parameter counting (10 vs 11 params per block)
+* Remove CPU-only restrictions in gpt_train binary
+* Add integration tests for GQA+SwiGLU model creation
+
+**Full Changelog**: https://github.com/aratan/MyGPT/compare/v0.1.15...v0.1.16
+
 ## [v0.1.15] - 2026-12-09
 
 ## What's Changed
