@@ -11,7 +11,7 @@ transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado de tecnologías:** Rust está implementado. CUDA dispone de backend experimental con tensores FP32 residentes, operaciones cuBLAS/NVRTC, atención multi-cabeza, `CudaTransformerBlock`, `CudaGPT::forward`, generación autoregresiva y entrenamiento diferenciable en GPU: cinta de activaciones en VRAM, backward completo y AdamW residente. `gpt_train` y `gpt_chat` aceptan `--device auto|cpu|cuda`; la generación usa KV cache en CPU y CUDA, y `gpt_chat` puede gastar cómputo extra por token con profundidad recurrente (`--ttc-cycles`) o best-of-N. Hay tests de paridad CPU/CUDA condicionados a disponibilidad de GPU, pero todavía no se ha completado la aceptación física reproducible de la RTX 4060. El checklist de aceptación final y sus evidencias están en [la issue #2](https://github.com/aratan/MyGPT/issues/2); esa validación permanece pendiente.
+**Estado del proyecto: funcional.** MyGPT es una implementación propia de GPT en Rust con entrenamiento, checkpoints reanudables e inferencia por CLI. La ruta CPU incorpora GQA/MQA + SwiGLU como arquitectura predeterminada para modelos nuevos, mantiene compatibilidad con checkpoints MHA + GELU y ofrece el optimizador híbrido MuonAdamW como opción. Incluye BPE byte-level, importación de texto y JSONL, procesamiento streaming, generación de datos sintéticos, chat/completion y herramientas de interpretabilidad. La ruta CUDA FP32 también está implementada para la arquitectura compatible; la compatibilidad CUDA de GQA/SwiGLU y Muon se mantiene separada y no debe darse por habilitada hasta integrar el port correspondiente. La aceptación física de la combinación más reciente en la RTX 4060 se documenta por separado en [issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente CUDA Driver API, NVRTC y cuBLAS, y compila kernels en runtime:
@@ -94,16 +94,17 @@ flowchart TB
     OUT --> LOGITS[logits por token]
     LOGITS --> SM[softmax + muestreo]
 
-    subgraph Bloque["Transformer Block"]
+    subgraph Bloque["Transformer Block — arquitectura nueva"]
         direction TB
         X[entrada] --> N1[LayerNorm]
-        N1 --> A[Self-attention causal<br/>Q, K, V + softmax]
+        N1 --> A[Atención causal GQA / MQA]
         A --> R1[+ residual]
         R1 --> N2[LayerNorm]
-        N2 --> MLP[MLP: Linear → GELU → Linear]
+        N2 --> MLP[SwiGLU: gate × SiLU × up → down]
         MLP --> R2[+ residual]
         R2 --> Y[salida]
     end
+    LEGACY[Checkpoints legacy: MHA + GELU] -. compatibilidad .-> Y
 ```
 
 ## 3. Ciclo de entrenamiento
@@ -777,7 +778,7 @@ Se comprobó además:
 
 ## 12. Limitaciones
 
-- El backend CUDA experimental ofrece operaciones FP32 residentes en VRAM
+- La ruta CUDA FP32 implementa operaciones residentes en VRAM
   (embeddings, linear/cuBLAS, bias, embeddings posicionales, elementwise,
   softmax, entropía, LayerNorm, GELU, backward y AdamW). `CudaGPT` ejecuta
   forward, loss, backward y entrenamiento en GPU, y `gpt_train`/`gpt_chat`
