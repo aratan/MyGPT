@@ -1596,6 +1596,96 @@ impl CudaKernelModule {
         unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
     }
 
+    /// Backward de atención causal con GQA (Grouped Query Attention).
+    /// Los gradientes de K/V se acumulan con atomicAdd desde múltiples query heads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_causal_attention_backward(
+        &self,
+        queries: &CudaBuffer,
+        keys: &CudaBuffer,
+        values: &CudaBuffer,
+        gradient: &CudaBuffer,
+        query_gradient: &mut CudaBuffer,
+        key_gradient: &mut CudaBuffer,
+        value_gradient: &mut CudaBuffer,
+        batch: usize,
+        query_heads: usize,
+        kv_heads: usize,
+        seq: usize,
+        head_dim: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let rows = batch
+            .checked_mul(query_heads)
+            .and_then(|n| n.checked_mul(seq))
+            .ok_or_else(|| Error::new("Filas de atención GQA backward fuera de rango"))?;
+        let q_total = rows
+            .checked_mul(head_dim)
+            .ok_or_else(|| Error::new("Dimensiones Q de atención GQA backward fuera de rango"))?;
+        let kv_total = batch
+            .checked_mul(kv_heads)
+            .and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::new("Dimensiones KV de atención GQA backward fuera de rango"))?;
+        if batch == 0
+            || query_heads == 0
+            || kv_heads == 0
+            || seq == 0
+            || head_dim == 0
+            || queries.len < q_total
+            || keys.len < kv_total
+            || values.len < kv_total
+            || gradient.len < q_total
+            || query_gradient.len < q_total
+            || key_gradient.len < kv_total
+            || value_gradient.len < kv_total
+        {
+            return Err(Error::new(
+                "Buffers o dimensiones incompatibles en atención GQA backward CUDA",
+            ));
+        }
+        self.validate_contexts(
+            &[
+                queries,
+                keys,
+                values,
+                gradient,
+                query_gradient,
+                key_gradient,
+                value_gradient,
+            ],
+            stream,
+        )?;
+        let mut q = queries.pointer;
+        let mut k = keys.pointer;
+        let mut v = values.pointer;
+        let mut g = gradient.pointer;
+        let mut dq = query_gradient.pointer;
+        let mut dk = key_gradient.pointer;
+        let mut dv = value_gradient.pointer;
+        let mut b = batch as u64;
+        let mut qh = query_heads as u64;
+        let mut kvh = kv_heads as u64;
+        let mut s = seq as u64;
+        let mut d = head_dim as u64;
+        let mut args = [
+            (&mut q as *mut u64).cast::<c_void>(),
+            (&mut k as *mut u64).cast::<c_void>(),
+            (&mut v as *mut u64).cast::<c_void>(),
+            (&mut g as *mut u64).cast::<c_void>(),
+            (&mut dq as *mut u64).cast::<c_void>(),
+            (&mut dk as *mut u64).cast::<c_void>(),
+            (&mut dv as *mut u64).cast::<c_void>(),
+            (&mut b as *mut u64).cast::<c_void>(),
+            (&mut qh as *mut u64).cast::<c_void>(),
+            (&mut kvh as *mut u64).cast::<c_void>(),
+            (&mut s as *mut u64).cast::<c_void>(),
+            (&mut d as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("gqa_causal_attention_backward_f32")?;
+        unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
     /// Cross-entropy con máscara: escribe la pérdida por posición y dlogits.
     /// La pérdida ya viene dividida por el número de posiciones válidas.
     #[allow(clippy::too_many_arguments)]
@@ -2609,6 +2699,68 @@ extern "C" __global__ void layer_norm_backward_f32(
         float dnorm = gradient[row * columns + col] * gamma[col];
         input_gradient[row * columns + col] = inverse_std * inverse_columns
             * ((float)columns * dnorm - gradient_sum - normalized * normalized_gradient_sum);
+    }
+}
+extern "C" __global__ void gqa_causal_attention_backward_f32(
+    const float* q, const float* k, const float* v, const float* gradient,
+    float* query_gradient, float* key_gradient, float* value_gradient,
+    unsigned long long batch, unsigned long long query_heads,
+    unsigned long long kv_heads, unsigned long long seq,
+    unsigned long long head_dim
+) {
+    unsigned long long row = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= batch * query_heads * seq) return;
+    unsigned long long query = row % seq;
+    unsigned long long query_head = (row / seq) % query_heads;
+    unsigned long long batch_idx = row / (seq * query_heads);
+    // Map query head to KV head: kv_head = qh * (kv_heads / q_heads)
+    unsigned long long kv_head = query_head * (kv_heads / query_heads);
+    unsigned long long base = batch_idx * seq * head_dim;
+    unsigned long long query_offset = base + query_head * seq * head_dim + query * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    float maximum = -3.402823466e+38F;
+    for (unsigned long long key = 0; key <= query; ++key) {
+        unsigned long long key_offset = base + kv_head * seq * head_dim + key * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d)
+            score += q[query_offset + d] * k[key_offset + d];
+        maximum = fmaxf(maximum, score * scale);
+    }
+    float denominator = 0.0f;
+    for (unsigned long long key = 0; key <= query; ++key) {
+        unsigned long long key_offset = base + kv_head * seq * head_dim + key * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d)
+            score += q[query_offset + d] * k[key_offset + d];
+        denominator += expf(score * scale - maximum);
+    }
+    float weighted = 0.0f;
+    for (unsigned long long key = 0; key <= query; ++key) {
+        unsigned long long key_offset = base + kv_head * seq * head_dim + key * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d)
+            score += q[query_offset + d] * k[key_offset + d];
+        float probability = expf(score * scale - maximum) / denominator;
+        float probability_gradient = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d)
+            probability_gradient += gradient[query_offset + d] * v[key_offset + d];
+        weighted += probability * probability_gradient;
+    }
+    for (unsigned long long key = 0; key <= query; ++key) {
+        unsigned long long key_offset = base + kv_head * seq * head_dim + key * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d)
+            score += q[query_offset + d] * k[key_offset + d];
+        float probability = expf(score * scale - maximum) / denominator;
+        float probability_gradient = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d)
+            probability_gradient += gradient[query_offset + d] * v[key_offset + d];
+        float score_gradient = probability * (probability_gradient - weighted) * scale;
+        for (unsigned long long d = 0; d < head_dim; ++d) {
+            query_gradient[query_offset + d] += score_gradient * k[key_offset + d];
+            atomicAdd(key_gradient + key_offset + d, score_gradient * q[query_offset + d]);
+            atomicAdd(value_gradient + key_offset + d, probability * gradient[query_offset + d]);
+        }
     }
 }
 extern "C" __global__ void causal_attention_backward_f32(
