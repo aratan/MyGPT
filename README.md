@@ -161,7 +161,7 @@ flowchart TD
     PICK -->|sampling| SAMPLE[muestreo multinomial]
     ARGMAX --> NEXT[siguiente token]
     SAMPLE --> NEXT
-    NEXT --> STOP{¿<|eot|> o límite?}
+    NEXT --> STOP["¿fin de turno o límite?"]
     STOP -->|no| F
     STOP -->|sí| OUT[detokenizar y mostrar]
 ```
