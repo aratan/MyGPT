@@ -115,7 +115,7 @@ sequenceDiagram
     participant DL as DataLoader
     participant M as GPT
     participant BP as Backprop
-    participant OPT as AdamW
+    participant Optimizer as AdamW
     participant CK as Checkpoints
 
     CLI->>DL: next_batch()
@@ -126,8 +126,8 @@ sequenceDiagram
     CLI->>BP: backward()
     BP-->>M: gradientes
     CLI->>BP: clip_gradients(norma global)
-    CLI->>OPT: step(model)
-    OPT-->>M: pesos actualizados
+    CLI->>Optimizer: step(model)
+    Optimizer-->>M: pesos actualizados
     alt cada eval_every
         CLI->>M: evaluar subset de validación
     end
