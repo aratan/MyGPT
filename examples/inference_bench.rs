@@ -113,7 +113,8 @@ fn main() -> Result<()> {
             let mut decode_elapsed = std::time::Duration::ZERO;
             for _ in 0..DECODE_REPETITIONS {
                 cache.clear();
-                let _ = gpu_model.forward_cached(&backend, &context, 1, context.len(), &mut cache)?;
+                let _ =
+                    gpu_model.forward_cached(&backend, &context, 1, context.len(), &mut cache)?;
                 backend.synchronize()?;
                 let decode_start = Instant::now();
                 for _ in 0..32 {

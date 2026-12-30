@@ -213,11 +213,11 @@ impl ContextInner {
     }
 
     fn record_release(&self, bytes: usize) {
-        let _ = self.active_bytes.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |active| Some(active.saturating_sub(bytes)),
-        );
+        let _ = self
+            .active_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                Some(active.saturating_sub(bytes))
+            });
     }
 
     fn take_pooled(&self, bytes: usize) -> Option<u64> {
@@ -753,7 +753,6 @@ mod tests {
         assert_ne!(different.pointer, first_pointer);
     }
 
-    #[test]
     #[cfg(feature = "cuda")]
     #[test]
     fn memory_snapshot_tracks_live_and_pooled_context_bytes() {
