@@ -3,7 +3,7 @@
 **Fecha de revisión:** 2026-12-30  
 **Rama estable:** `main`  
 **Versión declarada en Cargo.toml:** `0.1.15`  
-**Estado:** funcional para entrenamiento e inferencia CPU; backend CUDA FP32 disponible para la ruta compatible.
+**Estado:** funcional para entrenamiento e inferencia CPU; entrenamiento e inferencia CUDA FP32 disponibles para MHA + GELU + AdamW.
 
 ## Resumen ejecutivo
 
@@ -25,12 +25,13 @@ La arquitectura CPU actual para modelos nuevos es GQA/MQA + SwiGLU. Los checkpoi
 - [x] MuonAdamW híbrido opcional y AdamW.
 - [x] Topología recurrente Prelude/Core/Coda y Test-Time Compute.
 - [x] KV cache, sampling, evaluación y herramientas de interpretabilidad.
-- [x] Backend CUDA FP32 para la ruta de arquitectura compatible, con entrenamiento e inferencia residentes en GPU.
+- [x] Backend CUDA FP32 para MHA + GELU + AdamW, con entrenamiento e inferencia residentes en GPU.
+- [x] Inferencia CUDA BF16 para proyecciones lineales, con pesos maestros y acumulación FP32.
 - [x] CI y generación automatizada de releases Linux x86_64.
 
 ## Límites que deben mantenerse explícitos
 
-- **CUDA GQA/MQA + SwiGLU y Muon:** el port sigue en desarrollo en [PR #41](https://github.com/aratan/MyGPT/pull/41). No presentar esas rutas como habilitadas en CUDA ni permitir fallback silencioso a MHA/GELU hasta completar integración y pruebas.
+- **CUDA GQA/MQA + SwiGLU y Muon:** no están integrados en CUDA. La PR #41 se cerró sin fusionar porque solo contenía kernels auxiliares; la rama se conserva, pero no constituye un port funcional. El trabajo restante se mantiene en [issue #39](https://github.com/aratan/MyGPT/issues/39). El código debe rechazar estas combinaciones, sin fallback silencioso.
 - **Aceptación RTX 4060 de la arquitectura más reciente:** permanece en [issue #2](https://github.com/aratan/MyGPT/issues/2). La validación CUDA histórica de la ruta anterior no sustituye la aceptación de la arquitectura nueva.
 - **BF16:** disponible para determinadas proyecciones de inferencia CUDA; el entrenamiento continúa en FP32.
 - **AdamW 8-bit, offload del optimizador y FP16 de entrenamiento:** no están implementados.
