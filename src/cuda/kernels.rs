@@ -803,6 +803,50 @@ impl CudaKernelModule {
         }
     }
 
+    /// Grouped-Query Attention: query heads share key/value heads in contiguous groups.
+    pub fn gqa_causal_attention(
+        &self,
+        queries: &CudaBuffer,
+        keys: &CudaBuffer,
+        values: &CudaBuffer,
+        output: &mut CudaBuffer,
+        batch: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        seq: usize,
+        head_dim: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        let total = batch
+            .checked_mul(q_heads)
+            .and_then(|n| n.checked_mul(seq))
+            .ok_or_else(|| Error::new("Dimensiones GQA fuera de rango"))?;
+        let rows = total;
+        if rows == 0 { return Ok(()); }
+        let mut q_arg = queries.pointer;
+        let mut k_arg = keys.pointer;
+        let mut v_arg = values.pointer;
+        let mut o_arg = output.pointer;
+        let mut b = batch as u64;
+        let mut qh = q_heads as u64;
+        let mut kvh = kv_heads as u64;
+        let mut s = seq as u64;
+        let mut d = head_dim as u64;
+        let mut args = [
+            (&mut q_arg as *mut u64).cast::<c_void>(),
+            (&mut k_arg as *mut u64).cast::<c_void>(),
+            (&mut v_arg as *mut u64).cast::<c_void>(),
+            (&mut o_arg as *mut u64).cast::<c_void>(),
+            (&mut b as *mut u64).cast::<c_void>(),
+            (&mut qh as *mut u64).cast::<c_void>(),
+            (&mut kvh as *mut u64).cast::<c_void>(),
+            (&mut s as *mut u64).cast::<c_void>(),
+            (&mut d as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("gqa_causal_attention_f32")?;
+        unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
     pub fn causal_attention(
         &self,
         queries: &CudaBuffer,
