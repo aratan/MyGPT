@@ -7,6 +7,8 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 
 STEPS="${STEPS:-1000}"
 BIN="target/release"
+DEDUP_CORPUS="$(mktemp "${TMPDIR:-/tmp}/mygpt_tokenizer_corpus.XXXXXX")"
+trap 'rm -f "$DEDUP_CORPUS"' EXIT
 
 echo "== 1/4 synth_data (CPU) =="
 "$BIN/synth_data" \
@@ -16,8 +18,9 @@ echo "== 1/4 synth_data (CPU) =="
   --overwrite
 
 echo "== 2/4 tokenizer_train (CPU) =="
+awk '!seen[$0]++' data/synthetic.txt > "$DEDUP_CORPUS"
 "$BIN/tokenizer_train" \
-  --corpus data/synthetic.txt \
+  --corpus "$DEDUP_CORPUS" \
   --vocab-size 512 \
   --output artifacts/tokenizer.bpe \
   --progress-every 100 \

@@ -77,6 +77,25 @@ pub struct LeakageReport {
     pub removed_validation_records: usize,
 }
 
+/// Deduplica líneas completas de un corpus antes de dividirlo en train y
+/// validation. Devuelve el texto limpio y el número de líneas repetidas
+/// eliminadas.
+pub fn deduplicate_corpus_lines(text: &str) -> (String, usize) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut cleaned = String::with_capacity(text.len());
+    let mut removed = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !seen.insert(trimmed) {
+            removed += 1;
+            continue;
+        }
+        cleaned.push_str(line);
+        cleaned.push('\n');
+    }
+    (cleaned, removed)
+}
+
 /// Elimina de validation las líneas idénticas (normalizadas por espacios
 /// externos) que ya aparecen en train. Así una métrica de validación no se
 /// infla por copias exactas del conjunto de entrenamiento.

@@ -2,8 +2,8 @@ use mini_gpt::adamw::{clip_gradients, scale_gradients, AdamW, AdamWConfig};
 use mini_gpt::muon::{MuonAdamW, MuonAdamWConfig};
 use mini_gpt::cli;
 use mini_gpt::data::{
-    ensure_distinct_corpora, read_utf8_file, remove_validation_leakage, split_corpus_utf8,
-    SequenceBatch, TextDataLoader,
+    deduplicate_corpus_lines, ensure_distinct_corpora, read_utf8_file, remove_validation_leakage,
+    split_corpus_utf8, SequenceBatch, TextDataLoader,
 };
 use mini_gpt::streaming::{
     is_jsonl_source, SequenceLoader, StreamingDataLoader, DEFAULT_BLOCK_SIZE,
@@ -882,7 +882,11 @@ fn run() -> Result<()> {
         }
         let training_corpus = read_utf8_file(Path::new(&corpus_path))?;
         let (training_text, validation_text) = if validation_corpus_path.is_empty() {
-            let split = split_corpus_utf8(&training_corpus, 0.1)?;
+            let (deduplicated, removed_duplicates) = deduplicate_corpus_lines(&training_corpus);
+            println!(
+                "Deduplicación del corpus: líneas duplicadas eliminadas={removed_duplicates}"
+            );
+            let split = split_corpus_utf8(&deduplicated, 0.1)?;
             (split.training, split.validation)
         } else {
             (

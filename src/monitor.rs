@@ -53,7 +53,9 @@ impl Default for TrainingMonitorConfig {
             ema_decay: 0.9,
             warmup_steps: 5,
             loss_sigma_threshold: 4.0,
-            loss_tolerance: 0.0,
+            // Margen absoluto para no confundir la variación normal entre
+            // batches pequeños con un pico anómalo.
+            loss_tolerance: 1.0,
             gradient_norm_limit: 10.0,
             perplexity_divergence: 0.05,
             early_stopping_patience: 3,
@@ -234,23 +236,31 @@ impl TrainingMonitor {
                 "perplejidades inválidas: train={train_perplexity} validation={validation_perplexity}"
             ));
         }
-        let improved = self
-            .best_validation_perplexity
-            .map_or(true, |best| validation_perplexity < best);
+        let best = self.best_validation_perplexity;
+        let improved = best.map_or(true, |best| validation_perplexity < best);
         if improved {
             self.best_validation_perplexity = Some(validation_perplexity);
             self.validation_increases = 0;
         } else {
-            self.validation_increases += 1;
+            let reference = best.unwrap_or(validation_perplexity);
+            let worsened = validation_perplexity
+                > reference * (1.0 + self.config.perplexity_divergence);
+            if worsened {
+                self.validation_increases += 1;
+            } else {
+                self.validation_increases = 0;
+            }
         }
         self.previous_train_perplexity = Some(train_perplexity);
         self.previous_validation_perplexity = Some(validation_perplexity);
         if self.validation_increases >= self.config.early_stopping_patience {
+            let best = self.best_validation_perplexity.unwrap_or(validation_perplexity);
             return MonitorDecision::EarlyStop {
                 reason: format!(
-                    "sobreajuste detectado: la perplejidad de validación no mejora desde hace {} evaluaciones (mejor {:.4}, actual {validation_perplexity:.4}, train {train_perplexity:.4})",
+                    "sobreajuste detectado: la perplejidad de validación empeora más de {:.0}% sobre su mejor valor durante {} evaluaciones (mejor {:.4}, actual {validation_perplexity:.4}, train {train_perplexity:.4})",
+                    self.config.perplexity_divergence * 100.0,
                     self.validation_increases,
-                    self.best_validation_perplexity.unwrap_or(validation_perplexity)
+                    best
                 ),
             };
         }
