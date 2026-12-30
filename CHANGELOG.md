@@ -50,6 +50,11 @@
 ## [Unreleased]
 
 ### Documentation
+- Cerrada sin fusionar la PR #41: sus kernels auxiliares no completaban el port CUDA de GQA/SwiGLU ni MuonAdamW; la rama se conserva para rescatar trabajo.
+- README y documentos de estado alineados con el código de `main`: CUDA MHA/GELU + AdamW para entrenamiento FP32 e inferencia FP32/BF16; GQA/SwiGLU y MuonAdamW siguen limitados a CPU.
+- Issue #39 mantiene el trabajo pendiente; la issue #2 conserva la aceptación física final en RTX 4060.
+
+### Documentation
 - Actualizado el README para describir MyGPT como una aplicación funcional, documentar GQA/MQA + SwiGLU como arquitectura CPU predeterminada y separar claramente el alcance CUDA.
 - Revisados el estado del proyecto y la matriz de compatibilidad para distinguir las funciones integradas de los trabajos CUDA aún abiertos.
 - Added the Prelude/Core/Coda Looped Transformer roadmap and architecture addendum, including CPU benchmark methodology and measured results.
