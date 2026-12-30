@@ -103,7 +103,7 @@ fn normalized_path(path: &str) -> String {
         .to_string()
 }
 
-fn validate_device_architecture(device: Device, model: &GPT) -> Result<()> {
+fn validate_device_architecture(_device: Device, _model: &GPT) -> Result<()> {
     // GQA+SwiGLU is now supported on CUDA
     Ok(())
 }
@@ -1351,13 +1351,13 @@ mod tests {
     }
 
     #[test]
-    fn cuda_rejects_restored_gqa_swiglu_models_instead_of_falling_back() {
+    fn cuda_accepts_gqa_swiglu_models() {
         let legacy = super::GPT::new(16, 8, 2, 1, 16, 8, 1, 1.0e-5).unwrap();
         assert!(validate_device_architecture(super::Device::Cuda, &legacy).is_ok());
 
         let advanced = super::GPT::new_gqa_swiglu(16, 8, 2, 1, 1, 12, 8, 1, 1.0e-5).unwrap();
         assert!(validate_device_architecture(super::Device::Cpu, &advanced).is_ok());
-        assert!(validate_device_architecture(super::Device::Cuda, &advanced).is_err());
+        assert!(validate_device_architecture(super::Device::Cuda, &advanced).is_ok());
     }
 
     #[test]

@@ -45,6 +45,9 @@ pub struct TransformerBlockGradients {
     pub output_weights: CudaTensor,
     pub fc1_weights: CudaTensor,
     pub fc2_weights: CudaTensor,
+    pub gate_weights: Option<CudaTensor>,
+    pub up_weights: Option<CudaTensor>,
+    pub down_weights: Option<CudaTensor>,
 }
 
 struct AttentionGradients {
@@ -110,28 +113,46 @@ impl CudaTransformerBlock {
         }
         
         let attention = block.attention();
-        let q_weights = backend.upload(attention.q_weights())?;
-        let k_weights = backend.upload(attention.k_weights())?;
-        let v_weights = backend.upload(attention.v_weights())?;
-        let output_weights = backend.upload(attention.output_weights())?;
-        
-        // For GQA+SwiGLU blocks, use gate/up/down weights instead of fc1/fc2
+        let (q_source, k_source, v_source, o_source) = if uses_gqa {
+            let gqa = block
+                .gqa_attention()
+                .ok_or_else(|| Error::new("GQA attention module missing"))?;
+            (
+                gqa.q_weights(),
+                gqa.k_weights(),
+                gqa.v_weights(),
+                gqa.output_weights(),
+            )
+        } else {
+            (
+                attention.q_weights(),
+                attention.k_weights(),
+                attention.v_weights(),
+                attention.output_weights(),
+            )
+        };
+        let q_weights = backend.upload(q_source)?;
+        let k_weights = backend.upload(k_source)?;
+        let v_weights = backend.upload(v_source)?;
+        let output_weights = backend.upload(o_source)?;
+
+        let swiglu = block.swiglu();
         let (fc1_weights, fc2_weights, gate_weights, up_weights, down_weights) = if uses_swiglu {
-            let swiglu = block.swiglu().ok_or_else(|| Error::new("SwiGLU module missing"))?;
+            let swiglu = swiglu.ok_or_else(|| Error::new("SwiGLU module missing"))?;
             let gate = backend.upload(swiglu.gate_weights())?;
             let up = backend.upload(swiglu.up_weights())?;
             let down = backend.upload(swiglu.down_weights())?;
             // Create dummy fc1/fc2 for compatibility (they won't be used)
-            let dummy_fc1 = backend.zeros([0, 0])?;
-            let dummy_fc2 = backend.zeros([0, 0])?;
+            let dummy_fc1 = backend.zeros([1, 1])?;
+            let dummy_fc2 = backend.zeros([1, 1])?;
             (dummy_fc1, dummy_fc2, gate, up, down)
         } else {
             let fc1 = backend.upload(block.fc1_weights())?;
             let fc2 = backend.upload(block.fc2_weights())?;
             // Create dummy gate/up/down for compatibility
-            let dummy_gate = backend.zeros([0, 0])?;
-            let dummy_up = backend.zeros([0, 0])?;
-            let dummy_down = backend.zeros([0, 0])?;
+            let dummy_gate = backend.zeros([1, 1])?;
+            let dummy_up = backend.zeros([1, 1])?;
+            let dummy_down = backend.zeros([1, 1])?;
             (fc1, fc2, dummy_gate, dummy_up, dummy_down)
         };
         
@@ -152,31 +173,31 @@ impl CudaTransformerBlock {
             norm2_gamma: backend.upload(block.norm2().gamma())?,
             norm2_beta: backend.upload(block.norm2().beta())?,
             q_weights_bf16: if bf16 {
-                Some(backend.upload_bf16(attention.q_weights())?)
+                Some(backend.upload_bf16(q_source)?)
             } else {
                 None
             },
             k_weights_bf16: if bf16 {
-                Some(backend.upload_bf16(attention.k_weights())?)
+                Some(backend.upload_bf16(k_source)?)
             } else {
                 None
             },
             v_weights_bf16: if bf16 {
-                Some(backend.upload_bf16(attention.v_weights())?)
+                Some(backend.upload_bf16(v_source)?)
             } else {
                 None
             },
             output_weights_bf16: if bf16 {
-                Some(backend.upload_bf16(attention.output_weights())?)
+                Some(backend.upload_bf16(o_source)?)
             } else {
                 None
             },
-            fc1_weights_bf16: if bf16 {
+            fc1_weights_bf16: if bf16 && !uses_swiglu {
                 Some(backend.upload_bf16(block.fc1_weights())?)
             } else {
                 None
             },
-            fc2_weights_bf16: if bf16 {
+            fc2_weights_bf16: if bf16 && !uses_swiglu {
                 Some(backend.upload_bf16(block.fc2_weights())?)
             } else {
                 None
@@ -216,6 +237,10 @@ impl CudaTransformerBlock {
 
     pub fn uses_swiglu(&self) -> bool {
         self.uses_swiglu
+    }
+
+    pub fn num_kv_heads(&self) -> usize {
+        self.num_kv_heads
     }
 
     pub fn forward(&self, backend: &CudaBackend, input: &CudaTensor) -> Result<CudaTensor> {
@@ -324,10 +349,21 @@ impl CudaTransformerBlock {
             )
         };
         let queries = backend.split_heads(&q_weights, self.num_heads)?;
-        let keys = backend.split_heads(&k_weights, self.num_heads)?;
-        let values = backend.split_heads(&v_weights, self.num_heads)?;
+        let keys = backend.split_heads(&k_weights, self.num_kv_heads)?;
+        let values = backend.split_heads(&v_weights, self.num_kv_heads)?;
         let offset = cache.append(backend, &keys, &values)?;
-        let attended = backend.cached_attention(&queries, &cache.keys, &cache.values, offset)?;
+        let attended = if self.uses_gqa {
+            backend.gqa_cached_attention(
+                &queries,
+                &cache.keys,
+                &cache.values,
+                offset,
+                self.num_heads,
+                self.num_kv_heads,
+            )?
+        } else {
+            backend.cached_attention(&queries, &cache.keys, &cache.values, offset)?
+        };
         let context = backend.merge_heads(&attended)?;
         let attention_output = self.linear(
             backend,
@@ -342,19 +378,42 @@ impl CudaTransformerBlock {
             &self.norm2_beta,
             self.epsilon,
         )?;
-        let hidden = self.linear(
-            backend,
-            &normalized_mlp,
-            &self.fc1_weights,
-            &self.fc1_weights_bf16,
-        )?;
-        let activated = backend.gelu(&hidden)?;
-        let mlp_output = self.linear(
-            backend,
-            &activated,
-            &self.fc2_weights,
-            &self.fc2_weights_bf16,
-        )?;
+        let mlp_output = if self.uses_swiglu {
+            let gate_hidden = self.linear(
+                backend,
+                &normalized_mlp,
+                &self.gate_weights,
+                &self.gate_weights_bf16,
+            )?;
+            let up_hidden = self.linear(
+                backend,
+                &normalized_mlp,
+                &self.up_weights,
+                &self.up_weights_bf16,
+            )?;
+            let silu_gate = backend.silu(&gate_hidden)?;
+            let product = backend.mul(&silu_gate, &up_hidden)?;
+            self.linear(
+                backend,
+                &product,
+                &self.down_weights,
+                &self.down_weights_bf16,
+            )?
+        } else {
+            let hidden = self.linear(
+                backend,
+                &normalized_mlp,
+                &self.fc1_weights,
+                &self.fc1_weights_bf16,
+            )?;
+            let activated = backend.gelu(&hidden)?;
+            self.linear(
+                backend,
+                &activated,
+                &self.fc2_weights,
+                &self.fc2_weights_bf16,
+            )?
+        };
         backend.add(&residual, &mlp_output)
     }
 
@@ -394,25 +453,23 @@ impl CudaTransformerBlock {
             let k_proj = backend.linear(tape.get(normalized_attention)?, &self.k_weights)?;
             let v_proj = backend.linear(tape.get(normalized_attention)?, &self.v_weights)?;
             
-            let queries_ref = tape.record("attention.queries", q_proj);
-            let keys_ref = tape.record("attention.keys", k_proj);
-            let values_ref = tape.record("attention.values", v_proj);
-            
-            let queries_split = backend.split_heads(tape.get(queries_ref)?, self.num_heads)?;
-            let keys_split = backend.split_heads(tape.get(keys_ref)?, self.num_kv_heads)?;
-            let values_split = backend.split_heads(tape.get(values_ref)?, self.num_kv_heads)?;
+            let queries_split = backend.split_heads(&q_proj, self.num_heads)?;
+            let keys_split = backend.split_heads(&k_proj, self.num_kv_heads)?;
+            let values_split = backend.split_heads(&v_proj, self.num_kv_heads)?;
+            let queries_ref = tape.record("attention.queries", queries_split);
+            let keys_ref = tape.record("attention.keys", keys_split);
+            let values_ref = tape.record("attention.values", values_split);
             
             let attended = backend.gqa_causal_attention(
-                &queries_split,
-                &keys_split,
-                &values_split,
+                tape.get(queries_ref)?,
+                tape.get(keys_ref)?,
+                tape.get(values_ref)?,
                 self.num_heads,
                 self.num_kv_heads,
             )?;
-            let context_ref = tape.record("attention.context", attended);
-            
-            let merged = backend.merge_heads(tape.get(context_ref)?)?;
-            let output = backend.linear(&merged, &self.output_weights)?;
+            let merged = backend.merge_heads(&attended)?;
+            let context_ref = tape.record("attention.context", merged);
+            let output = backend.linear(tape.get(context_ref)?, &self.output_weights)?;
             let attention_output_ref = tape.record("attention.output", output);
             (queries_ref, keys_ref, values_ref, context_ref, attention_output_ref)
         } else {
@@ -515,7 +572,7 @@ impl CudaTransformerBlock {
         let input = tape.get(handles.input)?;
 
         // MLP backward: SwiGLU or legacy GELU
-        let (normalized_mlp_gradient, mlp_grads) = if self.uses_swiglu {
+        let (normalized_mlp_gradient, mlp_grads, swiglu_grads) = if self.uses_swiglu {
             // SwiGLU backward: down(SiLU(gate(x)) * up(x))
             let gate_hidden = tape.get(handles.mlp_gate.ok_or_else(|| Error::new("SwiGLU gate activation missing"))?)?;
             let up_hidden = tape.get(handles.mlp_up.ok_or_else(|| Error::new("SwiGLU up activation missing"))?)?;
@@ -538,9 +595,11 @@ impl CudaTransformerBlock {
             let (_, up_weights) =
                 backend.linear_backward(normalized_mlp, &self.up_weights, &up_gradient)?;
             
-            // Store SwiGLU gradients (TODO: add proper fields to TransformerBlockGradients)
-            let _ = (gate_weights, up_weights, down_weights);
-            (normalized_mlp_gradient, None)
+            (
+                normalized_mlp_gradient,
+                None,
+                Some((gate_weights, up_weights, down_weights)),
+            )
         } else {
             // Legacy GELU backward: fc2(GELU(fc1(x)))
             let (activated_gradient, fc2_weights) =
@@ -549,15 +608,18 @@ impl CudaTransformerBlock {
             let (normalized_mlp_gradient, fc1_weights) =
                 backend.linear_backward(normalized_mlp, &self.fc1_weights, &hidden_gradient)?;
             
-            (normalized_mlp_gradient, Some((fc1_weights, fc2_weights)))
+            (normalized_mlp_gradient, Some((fc1_weights, fc2_weights)), None)
         };
         
-        // Use computed gradients for legacy path, placeholders for SwiGLU
+        // Use computed gradients for the active MLP; unused path gets dummy tensors.
         let (fc1_grad, fc2_grad) = if let Some((fc1, fc2)) = mlp_grads {
             (fc1, fc2)
         } else {
-            // TODO: Implement proper SwiGLU gradient storage
-            (backend.zeros(residual.shape())?, backend.zeros(residual.shape())?)
+            (backend.zeros([1, 1])?, backend.zeros([1, 1])?)
+        };
+        let (gate_grad, up_grad, down_grad) = match swiglu_grads {
+            Some((gate, up, down)) => (Some(gate), Some(up), Some(down)),
+            None => (None, None, None),
         };
         let (norm2_input_gradient, norm2_gamma, norm2_beta) = backend
             .layer_norm_backward_last_dim(
@@ -592,6 +654,9 @@ impl CudaTransformerBlock {
                 output_weights: attention.output_weights,
                 fc1_weights: fc1_grad,
                 fc2_weights: fc2_grad,
+                gate_weights: gate_grad,
+                up_weights: up_grad,
+                down_weights: down_grad,
             },
         ))
     }
@@ -614,8 +679,18 @@ impl CudaTransformerBlock {
             backend.linear_backward(context, &self.output_weights, gradient)?;
         // merge_heads y split_heads son permutaciones inversas.
         let attended_gradient = backend.split_heads(&context_gradient, self.num_heads)?;
-        let (queries_gradient, keys_gradient, values_gradient) =
-            backend.causal_attention_backward(queries, keys, values, &attended_gradient)?;
+        let (queries_gradient, keys_gradient, values_gradient) = if self.uses_gqa {
+            backend.gqa_causal_attention_backward(
+                queries,
+                keys,
+                values,
+                &attended_gradient,
+                self.num_heads,
+                self.num_kv_heads,
+            )?
+        } else {
+            backend.causal_attention_backward(queries, keys, values, &attended_gradient)?
+        };
         let flat_queries = backend.merge_heads(&queries_gradient)?;
         let flat_keys = backend.merge_heads(&keys_gradient)?;
         let flat_values = backend.merge_heads(&values_gradient)?;
@@ -648,8 +723,9 @@ impl CudaTransformerBlock {
             5 => &self.k_weights,
             6 => &self.v_weights,
             7 => &self.output_weights,
-            8 => &self.fc1_weights,
-            9 => &self.fc2_weights,
+            8 => if self.uses_swiglu { &self.gate_weights } else { &self.fc1_weights },
+            9 => if self.uses_swiglu { &self.up_weights } else { &self.fc2_weights },
+            10 if self.uses_swiglu => &self.down_weights,
             _ => return None,
         })
     }
@@ -665,8 +741,9 @@ impl CudaTransformerBlock {
             5 => &mut self.k_weights,
             6 => &mut self.v_weights,
             7 => &mut self.output_weights,
-            8 => &mut self.fc1_weights,
-            9 => &mut self.fc2_weights,
+            8 => if self.uses_swiglu { &mut self.gate_weights } else { &mut self.fc1_weights },
+            9 => if self.uses_swiglu { &mut self.up_weights } else { &mut self.fc2_weights },
+            10 if self.uses_swiglu => &mut self.down_weights,
             _ => return None,
         })
     }

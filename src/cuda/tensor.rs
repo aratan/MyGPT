@@ -760,21 +760,29 @@ impl CudaBackend {
         q_heads: usize,
         kv_heads: usize,
     ) -> Result<CudaTensor> {
-        if queries.shape.len() != 4 || queries.shape != keys.shape || queries.shape != values.shape
-        {
+        if queries.shape.len() != 4 || keys.shape.len() != 4 || values.shape.len() != 4 {
             return Err(Error::new(
-                "Q, K y V deben compartir shape [batch, heads, seq_len, head_dim]",
+                "Q, K y V deben tener rango 4 [batch, heads, seq_len, head_dim]",
             ));
         }
-        let [batch, _, seq_len, head_dim] = [
+        let [batch, q_heads_dim, seq_len, head_dim] = [
             queries.shape[0],
             queries.shape[1],
             queries.shape[2],
             queries.shape[3],
         ];
-        if batch == 0 || q_heads == 0 || kv_heads == 0 || seq_len == 0 || head_dim == 0 {
+        if batch == 0
+            || q_heads == 0
+            || kv_heads == 0
+            || q_heads % kv_heads != 0
+            || q_heads_dim != q_heads
+            || seq_len == 0
+            || head_dim == 0
+            || keys.shape != [batch, kv_heads, seq_len, head_dim]
+            || values.shape != keys.shape
+        {
             return Err(Error::new(
-                "Las dimensiones de atención deben ser mayores que cero",
+                "Shapes o dimensiones incompatibles en atención GQA CUDA",
             ));
         }
         let mut output = self.allocate_like(queries)?;
@@ -791,6 +799,113 @@ impl CudaBackend {
             None,
         )?;
         Ok(output)
+    }
+
+    /// Atención GQA cacheada: consultas nuevas y cache K/V con menos cabezales KV.
+    pub fn gqa_cached_attention(
+        &self,
+        queries: &CudaTensor,
+        keys: &CudaTensor,
+        values: &CudaTensor,
+        offset: usize,
+        q_heads: usize,
+        kv_heads: usize,
+    ) -> Result<CudaTensor> {
+        if queries.shape.len() != 4 || keys.shape.len() != 4 || values.shape != keys.shape {
+            return Err(Error::new(
+                "Q y cache K/V deben tener rango 4 [batch, heads, tokens, head_dim]",
+            ));
+        }
+        let [batch, q_heads_dim, query_len, head_dim] = [
+            queries.shape[0],
+            queries.shape[1],
+            queries.shape[2],
+            queries.shape[3],
+        ];
+        if q_heads == 0
+            || kv_heads == 0
+            || q_heads % kv_heads != 0
+            || q_heads_dim != q_heads
+            || keys.shape[0] != batch
+            || keys.shape[1] != kv_heads
+            || keys.shape[3] != head_dim
+        {
+            return Err(Error::new("La cache K/V GQA no coincide con las consultas"));
+        }
+        let capacity = keys.shape[2];
+        let mut output = self.allocate_like(queries)?;
+        self.kernels.gqa_cached_attention(
+            &queries.buffer,
+            &keys.buffer,
+            &values.buffer,
+            &mut output.buffer,
+            batch,
+            q_heads,
+            kv_heads,
+            query_len,
+            capacity,
+            offset,
+            head_dim,
+            None,
+        )?;
+        Ok(output)
+    }
+
+    /// Backward de atención causal GQA; Q/K/V y el gradiente son residentes.
+    pub fn gqa_causal_attention_backward(
+        &self,
+        queries: &CudaTensor,
+        keys: &CudaTensor,
+        values: &CudaTensor,
+        gradient: &CudaTensor,
+        q_heads: usize,
+        kv_heads: usize,
+    ) -> Result<(CudaTensor, CudaTensor, CudaTensor)> {
+        if queries.shape.len() != 4
+            || keys.shape.len() != 4
+            || values.shape != keys.shape
+            || gradient.shape != queries.shape
+        {
+            return Err(Error::new("Shapes incompatibles en atención GQA backward CUDA"));
+        }
+        let [batch, q_heads_dim, seq, head_dim] = [
+            queries.shape[0],
+            queries.shape[1],
+            queries.shape[2],
+            queries.shape[3],
+        ];
+        if q_heads == 0
+            || kv_heads == 0
+            || q_heads % kv_heads != 0
+            || q_heads_dim != q_heads
+            || batch == 0
+            || seq == 0
+            || head_dim == 0
+            || keys.shape != [batch, kv_heads, seq, head_dim]
+        {
+            return Err(Error::new(
+                "Shapes o dimensiones incompatibles en atención GQA backward CUDA",
+            ));
+        }
+        let mut query_gradient = self.zeros_like(queries)?;
+        let mut key_gradient = self.zeros_like(keys)?;
+        let mut value_gradient = self.zeros_like(values)?;
+        self.kernels.gqa_causal_attention_backward(
+            &queries.buffer,
+            &keys.buffer,
+            &values.buffer,
+            &gradient.buffer,
+            &mut query_gradient.buffer,
+            &mut key_gradient.buffer,
+            &mut value_gradient.buffer,
+            batch,
+            q_heads,
+            kv_heads,
+            seq,
+            head_dim,
+            None,
+        )?;
+        Ok((query_gradient, key_gradient, value_gradient))
     }
 
     /// Softmax sobre la última dimensión de un tensor row-major.
@@ -1336,7 +1451,9 @@ fn bf16_round(value: f32) -> u16 {
 
 fn checked_numel(shape: &[usize]) -> Result<usize> {
     if shape.is_empty() || shape.contains(&0) {
-        return Err(Error::new("La forma CUDA debe tener dimensiones no vacías"));
+        return Err(Error::new(format!(
+            "La forma CUDA debe tener dimensiones no vacías: {shape:?}"
+        )));
     }
     shape.iter().try_fold(1usize, |total, dimension| {
         total

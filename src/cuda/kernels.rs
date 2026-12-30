@@ -601,6 +601,82 @@ impl CudaKernelModule {
         unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
     }
 
+    /// Atención GQA cacheada: consultas nuevas y cache K/V con menos cabezales KV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_cached_attention(
+        &self,
+        queries: &CudaBuffer,
+        keys: &CudaBuffer,
+        values: &CudaBuffer,
+        output: &mut CudaBuffer,
+        batch: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        query_len: usize,
+        capacity: usize,
+        offset: usize,
+        head_dim: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        if q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0 {
+            return Err(Error::new("Cabezales GQA inválidos"));
+        }
+        let rows = batch
+            .checked_mul(q_heads)
+            .and_then(|n| n.checked_mul(query_len))
+            .ok_or_else(|| Error::new("Filas de atención GQA cacheadas fuera de rango"))?;
+        let total = rows
+            .checked_mul(head_dim)
+            .ok_or_else(|| Error::new("Dimensiones de atención GQA cacheadas fuera de rango"))?;
+        let cache_len = batch
+            .checked_mul(kv_heads)
+            .and_then(|n| n.checked_mul(capacity))
+            .and_then(|n| n.checked_mul(head_dim))
+            .ok_or_else(|| Error::new("Cache K/V GQA fuera de rango"))?;
+        if batch == 0
+            || query_len == 0
+            || head_dim == 0
+            || offset
+                .checked_add(query_len)
+                .map_or(true, |end| end > capacity)
+            || queries.len < total
+            || keys.len < cache_len
+            || values.len < cache_len
+            || output.len < total
+        {
+            return Err(Error::new(
+                "Buffers o dimensiones incompatibles en atención GQA cacheada CUDA",
+            ));
+        }
+        self.validate_contexts(&[queries, keys, values, output], stream)?;
+        let mut q = queries.pointer;
+        let mut k = keys.pointer;
+        let mut v = values.pointer;
+        let mut o = output.pointer;
+        let mut b = batch as u64;
+        let mut qh = q_heads as u64;
+        let mut kvh = kv_heads as u64;
+        let mut ql = query_len as u64;
+        let mut cap = capacity as u64;
+        let mut off = offset as u64;
+        let mut d = head_dim as u64;
+        let mut args = [
+            (&mut q as *mut u64).cast::<c_void>(),
+            (&mut k as *mut u64).cast::<c_void>(),
+            (&mut v as *mut u64).cast::<c_void>(),
+            (&mut o as *mut u64).cast::<c_void>(),
+            (&mut b as *mut u64).cast::<c_void>(),
+            (&mut qh as *mut u64).cast::<c_void>(),
+            (&mut kvh as *mut u64).cast::<c_void>(),
+            (&mut ql as *mut u64).cast::<c_void>(),
+            (&mut cap as *mut u64).cast::<c_void>(),
+            (&mut off as *mut u64).cast::<c_void>(),
+            (&mut d as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("gqa_cached_attention_f32")?;
+        unsafe { kernel.launch([blocks_for(rows)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
     /// GELU aproximada usada habitualmente en GPT, aplicada elemento a elemento.
     pub fn gelu(
         &self,
@@ -2055,6 +2131,24 @@ extern "C" __global__ void gelu_erf_f32(
     const float erf_value = x < 0.0f ? -erf_abs : erf_abs;
     output[i] = 0.5f * x * (1.0f + erf_value);
 }
+extern "C" __global__ void silu_f32(
+    const float* input, float* output, unsigned long long n
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = input[i];
+    const float s = 1.0f / (1.0f + expf(-x));
+    output[i] = x * s;
+}
+extern "C" __global__ void silu_backward_f32(
+    const float* input, const float* gradient, float* output, unsigned long long n
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = input[i];
+    const float s = 1.0f / (1.0f + expf(-x));
+    output[i] = gradient[i] * s * (1.0f + x * (1.0f - s));
+}
 extern "C" __global__ void elementwise_add_f32(
     const float* a, const float* b, float* output, unsigned long long n
 ) {
@@ -2161,7 +2255,7 @@ extern "C" __global__ void gqa_causal_attention_f32(
  unsigned long long query=row%seq;
  unsigned long long qh=(row/seq)%q_heads;
  unsigned long long b=row/(seq*q_heads);
- unsigned long long kvh=qh*(kv_heads/q_heads);
+ unsigned long long kvh=qh/(q_heads/kv_heads);
  float scale=rsqrtf((float)head_dim), maximum=-3.402823466e+38F;
  for(unsigned long long key=0;key<=query;++key){
   unsigned long long kidx=((b*kv_heads+kvh)*seq+key)*head_dim;
@@ -2227,6 +2321,46 @@ extern "C" __global__ void cached_attention_f32(
             accumulator += (expf(score * scale - maximum) / denominator) * v[key_offset + d];
         }
         output[query_offset + d] = accumulator;
+    }
+}
+extern "C" __global__ void gqa_cached_attention_f32(
+    const float* q, const float* k, const float* v, float* output,
+    unsigned long long batch, unsigned long long q_heads, unsigned long long kv_heads,
+    unsigned long long query_len, unsigned long long capacity,
+    unsigned long long offset, unsigned long long head_dim
+) {
+    unsigned long long row = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= batch * q_heads * query_len) return;
+    unsigned long long query = row % query_len;
+    unsigned long long qh = (row / query_len) % q_heads;
+    unsigned long long b = row / (query_len * q_heads);
+    unsigned long long kvh = qh / (q_heads / kv_heads);
+    unsigned long long visible = offset + query;
+    unsigned long long q_offset = ((b * q_heads + qh) * query_len + query) * head_dim;
+    float scale = rsqrtf((float)head_dim);
+    float maximum = -3.402823466e+38F;
+    for (unsigned long long key = 0; key <= visible; ++key) {
+        unsigned long long k_offset = ((b * kv_heads + kvh) * capacity + key) * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d) score += q[q_offset + d] * k[k_offset + d];
+        maximum = fmaxf(maximum, score * scale);
+    }
+    float denominator = 0.0f;
+    for (unsigned long long key = 0; key <= visible; ++key) {
+        unsigned long long k_offset = ((b * kv_heads + kvh) * capacity + key) * head_dim;
+        float score = 0.0f;
+        for (unsigned long long d = 0; d < head_dim; ++d) score += q[q_offset + d] * k[k_offset + d];
+        denominator += expf(score * scale - maximum);
+    }
+    for (unsigned long long d = 0; d < head_dim; ++d) {
+        float accumulator = 0.0f;
+        for (unsigned long long key = 0; key <= visible; ++key) {
+            unsigned long long k_offset = ((b * kv_heads + kvh) * capacity + key) * head_dim;
+            float score = 0.0f;
+            for (unsigned long long j = 0; j < head_dim; ++j) score += q[q_offset + j] * k[k_offset + j];
+            accumulator += (expf(score * scale - maximum) / denominator) * v[k_offset + d];
+        }
+        output[q_offset + d] = accumulator;
     }
 }
 #define MYGPT_MAX_TOPK 1024
@@ -2713,14 +2847,15 @@ extern "C" __global__ void gqa_causal_attention_backward_f32(
     unsigned long long query = row % seq;
     unsigned long long query_head = (row / seq) % query_heads;
     unsigned long long batch_idx = row / (seq * query_heads);
-    // Map query head to KV head: kv_head = qh * (kv_heads / q_heads)
-    unsigned long long kv_head = query_head * (kv_heads / query_heads);
-    unsigned long long base = batch_idx * seq * head_dim;
-    unsigned long long query_offset = base + query_head * seq * head_dim + query * head_dim;
+    // Map query head to KV head: kv_head = qh / (q_heads / kv_heads)
+    unsigned long long kv_head = query_head / (query_heads / kv_heads);
+    unsigned long long q_base = batch_idx * query_heads * seq * head_dim;
+    unsigned long long kv_base = batch_idx * kv_heads * seq * head_dim;
+    unsigned long long query_offset = q_base + query_head * seq * head_dim + query * head_dim;
     const float scale = rsqrtf((float)head_dim);
     float maximum = -3.402823466e+38F;
     for (unsigned long long key = 0; key <= query; ++key) {
-        unsigned long long key_offset = base + kv_head * seq * head_dim + key * head_dim;
+        unsigned long long key_offset = kv_base + kv_head * seq * head_dim + key * head_dim;
         float score = 0.0f;
         for (unsigned long long d = 0; d < head_dim; ++d)
             score += q[query_offset + d] * k[key_offset + d];
@@ -2728,7 +2863,7 @@ extern "C" __global__ void gqa_causal_attention_backward_f32(
     }
     float denominator = 0.0f;
     for (unsigned long long key = 0; key <= query; ++key) {
-        unsigned long long key_offset = base + kv_head * seq * head_dim + key * head_dim;
+        unsigned long long key_offset = kv_base + kv_head * seq * head_dim + key * head_dim;
         float score = 0.0f;
         for (unsigned long long d = 0; d < head_dim; ++d)
             score += q[query_offset + d] * k[key_offset + d];
@@ -2736,7 +2871,7 @@ extern "C" __global__ void gqa_causal_attention_backward_f32(
     }
     float weighted = 0.0f;
     for (unsigned long long key = 0; key <= query; ++key) {
-        unsigned long long key_offset = base + kv_head * seq * head_dim + key * head_dim;
+        unsigned long long key_offset = kv_base + kv_head * seq * head_dim + key * head_dim;
         float score = 0.0f;
         for (unsigned long long d = 0; d < head_dim; ++d)
             score += q[query_offset + d] * k[key_offset + d];
@@ -2747,7 +2882,7 @@ extern "C" __global__ void gqa_causal_attention_backward_f32(
         weighted += probability * probability_gradient;
     }
     for (unsigned long long key = 0; key <= query; ++key) {
-        unsigned long long key_offset = base + kv_head * seq * head_dim + key * head_dim;
+        unsigned long long key_offset = kv_base + kv_head * seq * head_dim + key * head_dim;
         float score = 0.0f;
         for (unsigned long long d = 0; d < head_dim; ++d)
             score += q[query_offset + d] * k[key_offset + d];

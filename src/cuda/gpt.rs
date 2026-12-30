@@ -4,7 +4,7 @@ use super::kv_cache::CudaKvCache;
 use super::sampling::CudaSamplingWorkspace;
 use super::tape::ActivationTape;
 use super::tensor::{CudaBackend, CudaBf16Tensor, CudaTensor};
-use super::transformer::{CudaTransformerBlock, TransformerBlockTape};
+use super::transformer::{CudaTransformerBlock, TransformerBlockGradients, TransformerBlockTape};
 use crate::error::{Error, Result};
 use crate::gpt::{relative_hidden_change, GenerationConfig, StopCondition, TestTimeConfig, GPT};
 use crate::looped::LoopedTopology;
@@ -127,11 +127,22 @@ impl CudaGPT {
                 "Dimensión incompatible con el número de cabezales",
             ));
         }
+        let kv_heads = self
+            .blocks
+            .first()
+            .map(|block| {
+                if block.uses_gqa() {
+                    block.num_kv_heads()
+                } else {
+                    self.num_heads
+                }
+            })
+            .unwrap_or(self.num_heads);
         CudaKvCache::new(
             backend,
             self.blocks.len(),
             batch_size,
-            self.num_heads,
+            kv_heads,
             self.embedding_dim / self.num_heads,
             self.max_seq_len,
         )
@@ -482,9 +493,9 @@ impl CudaGPT {
                         5 => "k",
                         6 => "v",
                         7 => "attention.output",
-                        8 => if block.uses_swiglu() { "swiglu.gate" } else { "fc1" },
-                        9 => if block.uses_swiglu() { "swiglu.up" } else { "fc2" },
-                        _ => if block.uses_swiglu() { "swiglu.down" } else { unreachable!("invalid slot") },
+                        8 => if block.uses_swiglu() { "mlp.gate" } else { "mlp.fc1" },
+                        9 => if block.uses_swiglu() { "mlp.up" } else { "mlp.fc2" },
+                        _ => if block.uses_swiglu() { "mlp.down" } else { unreachable!("invalid slot") },
                     };
                     return Some((format!("block{block_index}.{name}"), slot >= 4));
                 }
@@ -615,16 +626,7 @@ impl CudaGPT {
                 blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
             hidden_gradient = input_gradient;
             let base = 2 + block_parameter_offset(blocks, layer);
-            accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
-            accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
-            accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
-            accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
-            accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
-            accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
-            accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
-            accumulate(backend, gradients, base + 7, &block_gradients.output_weights)?;
-            accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
-            accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
+            accumulate_block_gradients(backend, gradients, base, &blocks[layer], &block_gradients)?;
         }
 
         for (cycle_index, inputs) in core_inputs.iter().enumerate().rev() {
@@ -639,16 +641,7 @@ impl CudaGPT {
                     blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
                 hidden_gradient = input_gradient;
                 let base = 2 + block_parameter_offset(blocks, layer);
-                accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
-                accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
-                accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
-                accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
-                accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
-                accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
-                accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
-                accumulate(backend, gradients, base + 7, &block_gradients.output_weights)?;
-                accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
-                accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
+                accumulate_block_gradients(backend, gradients, base, &blocks[layer], &block_gradients)?;
             }
             if cycle_index > 0 {
                 backend.add_assign(&mut injection_gradient, &hidden_gradient)?;
@@ -666,16 +659,7 @@ impl CudaGPT {
                 blocks[layer].backward(backend, &tape, &forward.tape, &hidden_gradient)?;
             hidden_gradient = input_gradient;
             let base = 2 + block_parameter_offset(blocks, layer);
-            accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
-            accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
-            accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
-            accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
-            accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
-            accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
-            accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
-            accumulate(backend, gradients, base + 7, &block_gradients.output_weights)?;
-            accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
-            accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
+            accumulate_block_gradients(backend, gradients, base, &blocks[layer], &block_gradients)?;
         }
 
         let embedding_gradient = backend.add(&hidden_gradient, &injection_gradient)?;
@@ -847,21 +831,7 @@ impl CudaGPT {
                     block.backward(backend, tape, &block_tapes[block_index], &hidden_gradient)?;
                 hidden_gradient = input_gradient;
                 let base = 2 + block_parameter_offset(blocks, block_index);
-                accumulate(backend, gradients, base, &block_gradients.norm1_gamma)?;
-                accumulate(backend, gradients, base + 1, &block_gradients.norm1_beta)?;
-                accumulate(backend, gradients, base + 2, &block_gradients.norm2_gamma)?;
-                accumulate(backend, gradients, base + 3, &block_gradients.norm2_beta)?;
-                accumulate(backend, gradients, base + 4, &block_gradients.q_weights)?;
-                accumulate(backend, gradients, base + 5, &block_gradients.k_weights)?;
-                accumulate(backend, gradients, base + 6, &block_gradients.v_weights)?;
-                accumulate(
-                    backend,
-                    gradients,
-                    base + 7,
-                    &block_gradients.output_weights,
-                )?;
-                accumulate(backend, gradients, base + 8, &block_gradients.fc1_weights)?;
-                accumulate(backend, gradients, base + 9, &block_gradients.fc2_weights)?;
+                accumulate_block_gradients(backend, gradients, base, block, &block_gradients)?;
             }
             if stage_index > 0 {
                 backend.add_assign(&mut injection_gradient, &hidden_gradient)?;
@@ -1076,6 +1046,44 @@ fn accumulate(
         .get_mut(index)
         .ok_or_else(|| Error::new(format!("Índice de gradiente CUDA fuera de rango: {index}")))?;
     backend.add_assign(target, value)
+}
+
+fn accumulate_block_gradients(
+    backend: &CudaBackend,
+    gradients: &mut [CudaTensor],
+    base: usize,
+    block: &CudaTransformerBlock,
+    grads: &TransformerBlockGradients,
+) -> Result<()> {
+    accumulate(backend, gradients, base, &grads.norm1_gamma)?;
+    accumulate(backend, gradients, base + 1, &grads.norm1_beta)?;
+    accumulate(backend, gradients, base + 2, &grads.norm2_gamma)?;
+    accumulate(backend, gradients, base + 3, &grads.norm2_beta)?;
+    accumulate(backend, gradients, base + 4, &grads.q_weights)?;
+    accumulate(backend, gradients, base + 5, &grads.k_weights)?;
+    accumulate(backend, gradients, base + 6, &grads.v_weights)?;
+    accumulate(backend, gradients, base + 7, &grads.output_weights)?;
+    if block.uses_swiglu() {
+        let gate = grads
+            .gate_weights
+            .as_ref()
+            .ok_or_else(|| Error::new("Faltan gradientes SwiGLU gate"))?;
+        let up = grads
+            .up_weights
+            .as_ref()
+            .ok_or_else(|| Error::new("Faltan gradientes SwiGLU up"))?;
+        let down = grads
+            .down_weights
+            .as_ref()
+            .ok_or_else(|| Error::new("Faltan gradientes SwiGLU down"))?;
+        accumulate(backend, gradients, base + 8, gate)?;
+        accumulate(backend, gradients, base + 9, up)?;
+        accumulate(backend, gradients, base + 10, down)?;
+    } else {
+        accumulate(backend, gradients, base + 8, &grads.fc1_weights)?;
+        accumulate(backend, gradients, base + 9, &grads.fc2_weights)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
