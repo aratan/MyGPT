@@ -1972,6 +1972,46 @@ extern "C" __global__ void append_kv_f32(
         ((batch_index * heads + head) * capacity + offset + token_index) * head_dim + dimension;
     destination[destination_index] = source[index];
 }
+
+extern "C" __global__ void gqa_causal_attention_f32(
+ const float* q,const float* k,const float* v,float* output,
+ unsigned long long batch,unsigned long long q_heads,unsigned long long kv_heads,
+ unsigned long long seq,unsigned long long head_dim) {
+ unsigned long long row=(unsigned long long)blockIdx.x*blockDim.x+threadIdx.x;
+ if(row>=batch*q_heads*seq)return;
+ unsigned long long query=row%seq;
+ unsigned long long qh=(row/seq)%q_heads;
+ unsigned long long b=row/(seq*q_heads);
+ unsigned long long kvh=qh*(kv_heads/q_heads);
+ float scale=rsqrtf((float)head_dim), maximum=-3.402823466e+38F;
+ for(unsigned long long key=0;key<=query;++key){
+  unsigned long long kidx=((b*kv_heads+kvh)*seq+key)*head_dim;
+  unsigned long long qidx=((b*q_heads+qh)*seq+query)*head_dim;
+  float dot=0.0f;
+  for(unsigned long long d=0;d<head_dim;++d){dot+=q[qidx+d]*k[kidx+d];}
+  maximum=fmaxf(maximum,dot*scale);
+ }
+ float sum=0.0f;
+ for(unsigned long long key=0;key<=query;++key){
+  unsigned long long kidx=((b*kv_heads+kvh)*seq+key)*head_dim;
+  unsigned long long qidx=((b*q_heads+qh)*seq+query)*head_dim;
+  float dot=0.0f;
+  for(unsigned long long d=0;d<head_dim;++d){dot+=q[qidx+d]*k[kidx+d];}
+  sum+=expf(dot*scale-maximum);
+ }
+ unsigned long long oidx=((b*q_heads+qh)*seq+query)*head_dim;
+ for(unsigned long long d=0;d<head_dim;++d){output[oidx+d]=0.0f;}
+ for(unsigned long long key=0;key<=query;++key){
+  unsigned long long kidx=((b*kv_heads+kvh)*seq+key)*head_dim;
+  unsigned long long vidx=((b*kv_heads+kvh)*seq+key)*head_dim;
+  unsigned long long qidx=((b*q_heads+qh)*seq+query)*head_dim;
+  float dot=0.0f;
+  for(unsigned long long d=0;d<head_dim;++d){dot+=q[qidx+d]*k[kidx+d];}
+  float weight=expf(dot*scale-maximum)/sum;
+  for(unsigned long long d=0;d<head_dim;++d){output[oidx+d]+=weight*v[vidx+d];}
+ }
+}
+
 extern "C" __global__ void cached_attention_f32(
     const float* q, const float* k, const float* v, float* output,
     unsigned long long batch, unsigned long long heads, unsigned long long query_len,
