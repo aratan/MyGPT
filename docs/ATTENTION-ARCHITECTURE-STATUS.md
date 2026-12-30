@@ -13,14 +13,14 @@ El optimizador híbrido **MuonAdamW** está integrado en CPU como opción. AdamW
 | Capacidad | CPU | CUDA |
 |---|---|---|
 | MHA + GELU (legacy) | Integrada | Ruta CUDA FP32 integrada |
-| GQA/MQA + SwiGLU | Integrada | Port en desarrollo; no habilitar |
+| GQA/MQA + SwiGLU | Integrada | No integrado; rechazo explícito |
 | AdamW | Integrado | Integrado en la ruta CUDA compatible |
-| MuonAdamW híbrido | Integrado, opt-in | Port en desarrollo; no habilitar |
+| MuonAdamW híbrido | Integrado, opt-in | No integrado; rechazo explícito |
 | Checkpoints legacy | Compatibles | Sujetos a la ruta de arquitectura compatible |
 
 ## CUDA: estado del port
 
-La [PR #41](https://github.com/aratan/MyGPT/pull/41) contiene trabajo incremental para GQA/MQA y SwiGLU en CUDA, incluidos kernels auxiliares de mapeo de cabezas KV y SiLU. Ese trabajo no equivale por sí solo a integrar GQA en el forward/cached forward/backward de `CudaTransformerBlock`, completar SwiGLU y sus gradientes, extender el inventario de parámetros/checkpoints e integrar MuonAdamW CUDA.
+La [PR #41](https://github.com/aratan/MyGPT/pull/41) se cerró sin fusionar. Su rama `feature/cuda-gqa-swiglu-muon` se conserva como material de trabajo: contiene kernels auxiliares de mapeo de cabezas KV y SiLU, pero no integra GQA en el forward/cached forward/backward de `CudaTransformerBlock`, no completa SwiGLU y sus gradientes, no extiende el inventario de parámetros/checkpoints y no integra MuonAdamW CUDA. El código de `main` es la única fuente de verdad sobre compatibilidad ejecutable.
 
 Hasta que esos pasos estén completos y verificados:
 - La CLI y la conversión CUDA deben rechazar explícitamente arquitecturas u optimizadores no soportados.
