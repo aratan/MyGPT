@@ -1,10 +1,13 @@
-MINI_GPT_TRAINING_STATE 1
-corpus "/home/victor/proyecto/MyGPT/data/conversations.txt"
-tokenizer "/home/victor/proyecto/MyGPT/artifacts/tokenizer.bpe"
-epoch 4
-processed_tokens 2404
-generator "1022594259892198953,5328361003135280027,6804607789119451269,13303617563858684997"
-training_cursor 4
-validation_cursor 3
-training_order 3 5 7 8 0 9 1 11 6 2 4 10
+MINI_GPT_TRAINING_STATE 4
+corpus "/home/victor/Escritorio/Nueva carpeta/MyGPT/data/conversations.txt"
+validation_corpus ""
+tokenizer "/home/victor/Escritorio/Nueva carpeta/MyGPT/artifacts/tokenizer.bpe"
+epoch 250
+processed_tokens 733000
+memory_fingerprint 12a4322a770b29d29fff0396ed4aa94bf26bb34365570b0fc21f0338836708c2 12a4322a770b29d29fff0396ed4aa94bf26bb34365570b0fc21f0338836708c2 8fb784e63a3cdffc3ca1ea4f5aea00f2d9668cdf2a64b25f042ccec4646f5f88
+loader memory
+generator "7792815300767300460,16587888891361216565,12109029460096976997,16173353938485124595"
+training_cursor 24
+validation_cursor 2
+training_order 22 15 14 1 23 19 16 0 21 2 7 17 8 4 3 13 12 6 18 5 20 9 10 11
 validation_order 0 1 2
