@@ -1,6 +1,6 @@
 # Backend CUDA y entrenamiento GPU
 
-Estado: backend experimental integrado en la PR #19. La CI estándar se ejecuta
+Estado: backend CUDA integrado para entrenamiento e inferencia MHA + GELU + AdamW. La inferencia admite BF16 en proyecciones lineales; el entrenamiento es FP32. GQA/MQA + SwiGLU y MuonAdamW no están integrados en CUDA y se rechazan explícitamente. La CI estándar se ejecuta
 en runners host sin GPU NVIDIA garantizada; sus resultados no sustituyen las
 pruebas físicas en una GPU compatible.
 
@@ -14,7 +14,7 @@ La ruta de entrenamiento CUDA conserva en VRAM pesos, activaciones, gradientes
 y los dos momentos de AdamW. El backward cubre proyecciones lineales, GELU,
 LayerNorm, atención causal, cross-entropy con máscara y embeddings. El
 `CudaOptimizerState` aplica clipping global y AdamW sobre los buffers del
-modelo. Las transferencias host/device se reservan para importar pesos,
+modelo. MuonAdamW es una implementación CPU y no está disponible en CUDA. Las transferencias host/device se reservan para importar pesos,
 exportar checkpoints y operaciones explícitas de interoperabilidad.
 
 La ruta de inferencia está más optimizada que la guía histórica anterior:
