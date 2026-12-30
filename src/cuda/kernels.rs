@@ -623,6 +623,51 @@ impl CudaKernelModule {
         unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
     }
 
+    /// SiLU (Swish-Gated Linear Unit): output[i] = input[i] * sigmoid(input[i]).
+    pub fn silu(
+        &self,
+        input: &CudaBuffer,
+        output: &mut CudaBuffer,
+        len: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        self.validate_buffers(&[input, output], stream, len, false)?;
+        let mut input_arg = input.pointer;
+        let mut output_arg = output.pointer;
+        let mut n_arg = u64::try_from(len).map_err(|_| Error::new("Longitud SiLU fuera de rango"))?;
+        let mut args = [
+            (&mut input_arg as *mut u64).cast::<c_void>(),
+            (&mut output_arg as *mut u64).cast::<c_void>(),
+            (&mut n_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("silu_f32")?;
+        unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
+    /// SiLU backward: gradient de silu(x) respecto a x.
+    pub fn silu_backward(
+        &self,
+        input: &CudaBuffer,
+        gradient: &CudaBuffer,
+        output: &mut CudaBuffer,
+        len: usize,
+        stream: Option<&CudaStream>,
+    ) -> Result<()> {
+        self.validate_buffers(&[input, gradient, output], stream, len, false)?;
+        let mut input_arg = input.pointer;
+        let mut grad_arg = gradient.pointer;
+        let mut output_arg = output.pointer;
+        let mut n_arg = u64::try_from(len).map_err(|_| Error::new("Longitud SiLU backward fuera de rango"))?;
+        let mut args = [
+            (&mut input_arg as *mut u64).cast::<c_void>(),
+            (&mut grad_arg as *mut u64).cast::<c_void>(),
+            (&mut output_arg as *mut u64).cast::<c_void>(),
+            (&mut n_arg as *mut u64).cast::<c_void>(),
+        ];
+        let kernel = self.function("silu_backward_f32")?;
+        unsafe { kernel.launch([blocks_for(len)?, 1, 1], [256, 1, 1], 0, stream, &mut args) }
+    }
+
     /// Suma dos vectores residentes en VRAM: output[i] = a[i] + b[i].
     pub fn elementwise_add(
         &self,
