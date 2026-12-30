@@ -10,7 +10,7 @@ Motor GPT propio escrito desde cero en Rust, con entrenamiento, inferencia y her
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
-**Estado del proyecto: funcional.** MyGPT es una implementación propia de GPT en Rust con entrenamiento, checkpoints reanudables e inferencia por CLI. La ruta CPU incorpora GQA/MQA + SwiGLU como arquitectura predeterminada para modelos nuevos, mantiene compatibilidad con checkpoints MHA + GELU y ofrece el optimizador híbrido MuonAdamW como opción. Incluye BPE byte-level, importación de texto y JSONL, procesamiento streaming, generación de datos sintéticos, chat/completion y herramientas de interpretabilidad. La ruta CUDA FP32 también está implementada para la arquitectura compatible; la compatibilidad CUDA de GQA/SwiGLU y Muon se mantiene separada y no debe darse por habilitada hasta integrar el port correspondiente. La aceptación física de la combinación más reciente en la RTX 4060 se documenta por separado en [issue #2](https://github.com/aratan/MyGPT/issues/2).
+**Estado del proyecto: funcional.** MyGPT es una implementación propia de GPT en Rust con entrenamiento, checkpoints reanudables e inferencia por CLI. La ruta CPU incorpora GQA/MQA + SwiGLU como arquitectura predeterminada para modelos nuevos, mantiene compatibilidad con checkpoints MHA + GELU y ofrece el optimizador híbrido MuonAdamW como opción. Incluye BPE byte-level, importación de texto y JSONL, procesamiento streaming, generación de datos sintéticos, chat/completion y herramientas de interpretabilidad. La ruta CUDA FP32 de entrenamiento e inferencia está implementada para MHA + GELU, con AdamW; la inferencia también admite BF16 en proyecciones. GQA/MQA + SwiGLU y MuonAdamW están implementados en CPU, pero no están integrados en CUDA. El código rechaza esas combinaciones explícitamente: no hay conversión ni fallback silencioso. La aceptación física de la combinación más reciente en la RTX 4060 se documenta por separado en [issue #2](https://github.com/aratan/MyGPT/issues/2).
 
 El código de aplicación y las herramientas están escritos en Rust. El backend CUDA
 carga dinámicamente CUDA Driver API, NVRTC y cuBLAS, y compila kernels en runtime:
@@ -174,15 +174,15 @@ primer paso, con los logits originales o ajustados (`--show-adjusted`).
 
 ## 5. Requisitos
 
-**CPU (funcionamiento completo actual)**
+**CPU (arquitectura actual completa)**
 
 - Rust estable reciente (`cargo`, `rustc`).
 
-**CUDA (experimental)**
+**CUDA (entrenamiento e inferencia implementados para MHA + GELU + AdamW)**
 
 - GPU NVIDIA compatible con CUDA; objetivo de validación: RTX 4060 de 8 GB (compute capability 8.9).
 - Driver NVIDIA y bibliotecas CUDA Driver API, NVRTC y cuBLAS disponibles en runtime.
-- La CI estándar usa `ubuntu-latest` sin GPU garantizada: comprueba compilación, Clippy y tests host; no demuestra ejecución CUDA física.
+- La CI estándar usa `ubuntu-latest` sin GPU garantizada: comprueba compilación, Clippy y tests host; no demuestra ejecución CUDA física. La ruta GPU no implica que todas las arquitecturas u optimizadores estén disponibles en CUDA.
 - La inferencia CPU sigue disponible como referencia y fallback.
 - El entrenamiento GPU mantiene pesos, activaciones, gradientes y momentos AdamW en VRAM; solo salen de la GPU el escalar de pérdida y, explícitamente, los checkpoints.
 - La generación usa KV cache residente en VRAM: el prompt se procesa una vez y cada paso evalúa solo el token nuevo. El sampling se ejecuta en GPU (penalización, temperatura y top-k) y solo devuelve el ID elegido; no se descargan los logits del vocabulario.
