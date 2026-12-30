@@ -3,11 +3,10 @@
 [![CI](https://github.com/aratan/MyGPT/actions/workflows/ci.yml/badge.svg)](https://github.com/aratan/MyGPT/actions/workflows/ci.yml)
 
 [![Rust](https://img.shields.io/badge/Rust-implemented-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![CUDA](https://img.shields.io/badge/CUDA-experimental-CA8A04?logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
+[![CUDA](https://img.shields.io/badge/CUDA-FP32-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
 [![NVIDIA RTX 4060](https://img.shields.io/badge/NVIDIA-RTX%204060%20target-76B900?logo=nvidia&logoColor=white)](https://www.nvidia.com/geforce/graphics-cards/40-series/rtx-4060-4060ti/)
 
-Mini GPT escrito desde cero en Rust para aprender cómo funcionan un
-transformer, el tokenizador BPE y el entrenamiento. Incluye la librería, cuatro
+Motor GPT propio escrito desde cero en Rust, con entrenamiento, inferencia y herramientas CLI para experimentar y ejecutar modelos pequeños. Incluye la librería, cuatro
 herramientas de CLI (`synth_data`, `tokenizer_train`, `gpt_train`, `gpt_chat`)
 y un visor de interpretabilidad.
 
@@ -104,7 +103,7 @@ flowchart TB
         MLP --> R2[+ residual]
         R2 --> Y[salida]
     end
-    LEGACY[Checkpoints legacy: MHA + GELU] -. compatibilidad .-> Y
+
 ```
 
 ## 3. Ciclo de entrenamiento
